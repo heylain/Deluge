@@ -409,3 +409,49 @@ def test_the_table_reports_the_non_finite_in_run_count(tmp_path):
     head, _, row = table.splitlines()
     column = head.split(" | ").index("non-finite in-run")
     assert row.split(" | ")[column] == "1"
+
+
+# ---- --early-baseline: a cross-hardware rerun of cfc-s1 (Vast design) ----------- #
+
+def early_baseline_root(tmp_path):
+    root = tmp_path / "runs"
+    for name, loss in [("m1-a0-cfc-s1", 6.50), ("m1-a0-cfc-s2", 6.52), ("m1-a0-xfmr", 6.60),
+                       (EARLY_RUNS[0], 6.44),
+                       *zip(A1_CFC, (3.00, 3.01, 3.02)), *zip(A1_CONV, (3.05, 3.06, 3.07))]:
+        export(root, name, loss, in_run=(loss + 0.1, loss + 0.05))
+    export(root, "m1-a0-cfc-s1-t4", 6.40, in_run=(6.5, 6.45), role="m1-a0-cfc-s1")
+    return root
+
+
+def test_early_baseline_replaces_cfc_in_early_read_only(tmp_path):
+    root, page = early_baseline_root(tmp_path), page_in(tmp_path)
+    assert m1_verdict.main(["a1", "--early-baseline", "m1-a0-cfc-s1-t4"],
+                           root=root, page=page) == 0
+    text = page.read_text()
+    assert f"`{EARLY_RUNS[0]}` - CfC: +2.00 noise0" in text
+    assert "| `m1-a0-cfc-s1-t4` |" in text           # the baseline is named
+    # noise0 stayed |6.50 - 6.52| = 0.02; swapping cfc-s1 would have made it 0.12.
+    assert m1_verdict.main(["a1"], root=root, page=page) == 0
+    assert f"`{EARLY_RUNS[0]}` - CfC: -3.00 noise0" in page.read_text()
+
+
+def test_early_baseline_must_match_cfc_s1_role(tmp_path):
+    root, page = early_baseline_root(tmp_path), page_in(tmp_path)
+    export(root, "m1-a0-cfc-s1-bad", 6.40, in_run=(6.5, 6.45), role="m1-a0-cfc-s1", seed=99)
+    with pytest.raises(SystemExit, match="m1-a0-cfc-s1-bad"):
+        m1_verdict.main(["a1", "--early-baseline", "m1-a0-cfc-s1-bad"], root=root, page=page)
+
+
+def test_early_baseline_must_be_m1_run(tmp_path, capsys):
+    root, page = early_baseline_root(tmp_path), page_in(tmp_path)
+    export(root, "rehearse-m1", 6.40)
+    with pytest.raises(SystemExit):
+        m1_verdict.main(["a1", "--early-baseline", "rehearse-m1"], root=root, page=page)
+    assert "must be an m1-* run" in capsys.readouterr().err
+
+
+def test_early_baseline_only_with_a1(tmp_path, capsys):
+    root, page = early_baseline_root(tmp_path), page_in(tmp_path)
+    with pytest.raises(SystemExit):
+        m1_verdict.main(["a0", "--early-baseline", "m1-a0-cfc-s1-t4"], root=root, page=page)
+    assert "only with a1" in capsys.readouterr().err

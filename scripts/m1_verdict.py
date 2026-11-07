@@ -21,6 +21,12 @@ Before judging, every run read must be what its role was pre-registered as
 the runs a verdict judges must share one dataset. Otherwise nothing is judged
 and nothing written, and each problem is named.
 
+--early-baseline RUN (a1 only) reads RUN as the CfC baseline of the early read
+and the conv's-worth line, and nowhere else: noise0 still comes from the A0
+roles. For a rerun of m1-a0-cfc-s1 on batch 2's hardware (Vast design, "The
+hardware check"); --run m1-a0-cfc-s1=RUN would also corrupt noise0. RUN must be
+an m1-* run and pass as role m1-a0-cfc-s1 (mixer, budget, seed).
+
 The early read is not binding, so an early run that never exported is left
 out of its table rather than holding up the binding verdict.
 """
@@ -66,7 +72,15 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
     parser.add_argument("--run", action="append", default=[], metavar="ROLE=RUN",
                         help="read RUN in place of ROLE's run, e.g. "
                              "m1-a0-xfmr=m1-a0-xfmr-2; repeatable")
+    parser.add_argument("--early-baseline", metavar="RUN",
+                        help="a1 only: RUN replaces m1-a0-cfc-s1 as the early read's "
+                             "CfC baseline; noise0 is unchanged")
     args = parser.parse_args(argv)
+    if args.early_baseline:
+        if args.verdict != "a1":
+            parser.error("--early-baseline is valid only with a1")
+        if not args.early_baseline.startswith("m1-"):
+            parser.error(f"--early-baseline {args.early_baseline}: must be an m1-* run")
     if args.dry_run:
         [run] = load(root, [args.dry_run])
         print(run)
@@ -103,11 +117,16 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
         for role in sorted(set(EARLY_RUNS) - set(exported)):
             print(f"early read: {resolved[role]} is not exported; left out")
         early, binding = read(exported), read((*A1_CFC, *A1_CONV))
-        refuse(role_problems({**judged, **early, **binding})
+        baseline = cfc_s1
+        baseline_problems = []
+        if args.early_baseline:
+            [baseline] = load(root, [args.early_baseline])
+            baseline_problems = role_problems({A0_RUNS[0]: baseline})
+        refuse(role_problems({**judged, **early, **binding}) + baseline_problems
                + data_problems(list(binding.values())))
         a0 = a0_verdict(cfc_s1, cfc_s2, xfmr)
         if a0.noise0 is not None and early:     # in units of A0's noise
-            blocks["early"] = render_early(cfc_s1, list(early.values()), a0.noise0)
+            blocks["early"] = render_early(baseline, list(early.values()), a0.noise0)
         cfc, conv = [binding[role] for role in A1_CFC], [binding[role] for role in A1_CONV]
         a1 = a1_verdict(cfc, conv)
         blocks["a1"] = render_a1([*cfc, *conv], a1)
