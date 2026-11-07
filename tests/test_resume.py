@@ -319,6 +319,14 @@ def test_extra_loss_terms_are_logged_alongside_the_total(tmp_path):
     assert steps[0]["ce"] == 0.9 and steps[0]["mtp"] == 0.1
 
 
+def test_start_event_env_is_null_when_none_was_given(tmp_path):
+    loop, *_ = build(tmp_path / "noenv", TrainConfig(**BUDGET))
+    records = []
+    loop.log_fn = records.append
+    loop.run()
+    assert next(r for r in records if r["event"] == "start")["env"] is None
+
+
 def test_a_step_that_reports_no_loss_fails_loudly(tmp_path):
     cfg = TrainConfig(**BUDGET)
     loop, *_ = build(tmp_path / "noloss", cfg)

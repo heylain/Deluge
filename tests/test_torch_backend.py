@@ -547,3 +547,11 @@ def test_a_trained_run_exports_into_a_verdict_the_rules_can_judge(tmp_path):
     assert loaded.decay_max and loaded.decay_min
     assert loaded.best_in_run_subset is not None and loaded.steps == 4
     assert loaded.mixer == "cfc" and loaded.seq_len == 32
+
+
+def test_start_event_carries_env(tmp_path):
+    assert main(write_run_inputs(tmp_path)) == 0
+    records = [json.loads(line) for line in (tmp_path / "run" / "log.jsonl").read_text().splitlines()]
+    start = next(r for r in records if r["event"] == "start")
+    assert start["env"]["micro_batch"] == BUDGET["micro_batch"]
+    assert start["env"]["gpu_count"] == 0
