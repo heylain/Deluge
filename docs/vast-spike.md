@@ -6,8 +6,7 @@ Date: 2026-12-01 · vastai 1.12.0 · image
 
 Part A was free: a local dry run on the user's 5070 Ti, read-only calls and an
 HF test. Part B rented two short RTX 5070 Ti instances, for US$0.044 in all.
-Everything ran on 2026-12-01. One item is still open: the bucket-scoped HF token
-(V8).
+Everything ran on 2026-12-01, and nothing is left open.
 
 The Vast design (`docs/superpowers/specs/2026-11-07-vast-runs-design.md`)
 rests on behaviour that Vast's docs and the image don't state. Each claim below
@@ -23,7 +22,7 @@ steps, and later tasks take their constants from here.
 | V5 | A Python self-destroy in an EXIT trap fires on every exit path | **holds** on all six paths locally; on Vast the DELETE returns `200 {"success": true}` and the instance is gone within ~30 s |
 | V6 | The repo installs in the image without git, leaving torch alone | **holds**: GitHub tarball plus `--break-system-packages` |
 | V7 | An HF Storage Bucket frees storage on overwrite and delete | **holds** |
-| V8 | A fine-grained HF token can be scoped to one bucket | pending (the user creates the token) |
+| V8 | A fine-grained HF token can be scoped to one bucket | **holds**: read and write on the one bucket, nothing account-wide; a private repo outside it is refused |
 | V9 | The offer filters return the offers they claim to | **holds**: 11 offers, none breaks a filter; the balance field is `credit` |
 | V10 | Args mode runs the probe as PID 1 with Vast's env injected | **holds**: `image_runtype` `args`, the image by digest, `CONTAINER_API_KEY` present (64 chars); no machine-id variable |
 | V11 | An exited container stays exited | **fails**: Vast restarts it 6–8 s later, every time, and `actual_status` reads `running` throughout |
@@ -149,6 +148,29 @@ fine-grained token (`repo.write` on HeyLain). Pass `private=True`:
   `uploaded_at`.
 - So a bucket needs no LFS purge, and overwriting a checkpoint in place keeps
   storage bounded.
+
+## V8: a token scoped to one bucket
+
+The user made a fine-grained token on the Hub's token page, choosing
+`HeyLain/deluge-spike-bucket` under repository permissions with read and
+write, and nothing else.
+- **What the Hub reports.** `whoami` lists two scoped entries:
+  - the bucket, with `repo.content.read`, `repo.access.read`, `repo.write`
+    and `discussion.write`;
+  - the user `HeyLain`, with no permissions.
+
+  Global permissions are empty.
+- **The round trip passes with that token alone.** Upload 10 MiB, overwrite,
+  download (it matches the overwrite) and delete (the size returns to 0).
+  Creating the bucket isn't needed: Task 8's workflow does that with a broader
+  token.
+- **It is refused outside its scope.** Listing the private
+  `HeyLain/deluge-runs` raises `RepositoryNotFoundError`.
+- **Not tested:** a single token holding both a bucket and a dataset, as
+  `HF_HOST_TOKEN` will (write the scratch bucket, read `deluge-long4k`). The
+  dataset doesn't exist until Task 8's mirror. The same page offers both kinds
+  of entry, and Task 11's setup checks the real token with `whoami` the same
+  way.
 
 ## V9: the offer filters, and the account
 
@@ -313,8 +335,9 @@ this wins.
 - **The install:** a GitHub tarball, then
   `python3 -m pip install --break-system-packages -e <dir> huggingface_hub==1.33.0`.
   Also pin `hf-xet`: the image got 1.8.0.
-- **The scratch store** is an HF Storage Bucket (V7). The token's scope waits on
-  V8.
+- **The scratch store** is an HF Storage Bucket (V7). `HF_HOST_TOKEN` is a
+  fine-grained token scoped to that bucket (read, write) and to the data repo
+  (read), with nothing account-wide (V8).
 
 ## Market snapshot (anonymous search, 2026-12-01)
 
