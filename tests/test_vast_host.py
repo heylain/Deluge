@@ -208,6 +208,48 @@ def test_resumed_session_without_checkpoint_refuses(tmp_path, hub):
     assert scratch.uploads[-1] == ["session.json"]
 
 
+def test_resume_refuses_when_fetched_checkpoint_missing(tmp_path, hub):
+    # Scratch.fetch lists the bucket again and returns [] for a file no longer
+    # listed; training from step 0 would then overwrite the run's progress.
+    class LosingScratch(FakeScratch):
+        def fetch(self, name, dest, pattern):
+            return []
+
+    scratch = LosingScratch({"step-000000040.pt": b"new"})
+    commands = FakeCommands(trains())
+    assert run_host(tmp_path, make_spec(first=False), scratch, commands) == step.NO_HANDOFF
+    assert commands.calls == []
+    assert scratch.session()["exit_code"] == step.NO_HANDOFF
+    assert scratch.uploads[-1] == ["session.json"]
+    assert not any("step-000000040.pt" in files for files in scratch.uploads)
+
+
+@pytest.mark.parametrize("outcome", ["no new checkpoint", "crash"])
+def test_fetched_checkpoint_is_never_reuploaded(tmp_path, hub, monkeypatch, outcome):
+    # A copy that is partial (an interrupted fetch) must never replace scratch's only
+    # good checkpoint under the same name, from the periodic thread or the final send.
+    monkeypatch.setattr(host, "POLL_SECONDS", 0.01)
+    scratch = FakeScratch({"step-000000040.pt": b"new", "log.jsonl": b"{}\n"})
+    ticks = itertools.count()
+    polled = threading.Event()
+
+    def always_due():
+        tick = next(ticks)
+        if tick >= 2:           # tick 0 is the Uploader's start; tick 2 means poll 1 is done
+            polled.set()
+        return tick * 3600.0
+
+    def train(cmd):
+        assert polled.wait(5), "the upload thread never polled"
+        if outcome == "crash":
+            raise OSError("the trainer could not start")
+        return step.RESUMABLE
+
+    run_host(tmp_path, make_spec(first=False), scratch, FakeCommands(train), clock=always_due)
+    assert scratch.uploads == [["log.jsonl", "provenance.json"], ["session.json"]]
+    assert scratch.session()["checkpoint"] is True
+
+
 @pytest.mark.parametrize("damage", ["sha256", "size", "tokens", "unlisted"])
 def test_checksum_mismatch_fails_before_training(tmp_path, hub, damage):
     sums = json.loads((hub.dir / "checksums.json").read_text())

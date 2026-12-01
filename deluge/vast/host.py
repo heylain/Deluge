@@ -217,6 +217,7 @@ def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
               "tokens_seen": 0, "checkpoint": False,
               "vast": {"instance_id": instance_id(), "machine_id": spec["machine_id"]}}
     uploader = Uploader(scratch, name, out_dir, spec["upload_minutes"] * 60, clock)
+    fetched: Optional[str] = None       # the checkpoint fetched from scratch at resume
     sigterm = SigtermHandler()
     previous = signal.signal(signal.SIGTERM, sigterm)
     try:
@@ -243,7 +244,15 @@ def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
             record["exit_code"] = NO_HANDOFF
             return NO_HANDOFF
         if newest is not None:
+            fetched = newest
             scratch.fetch(name, out_dir, rf"^({re.escape(newest)}|{re.escape(LOG)})$")
+            if not (out_dir / newest).exists():
+                # Scratch.fetch skips a file gone from its fresh listing: the same
+                # refusal as finding no checkpoint at all.
+                log(f"{newest} did not arrive from scratch; refusing to start {name} "
+                    f"from scratch")
+                record["exit_code"] = NO_HANDOFF
+                return NO_HANDOFF
             uploader.uploaded = newest
         log(f"{run['run_id']} session {spec['session']}, resuming from {newest}")
 
@@ -262,9 +271,13 @@ def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
     finally:
         sigterm.raising = False
         uploader.stop()
-        uploader.send([p for p in (newest_checkpoint(out_dir), out_dir / LOG,
-                                   out_dir / FINAL_EVAL, data_dir / "provenance.json")
-                       if p is not None])
+        # Never the checkpoint fetched at resume: scratch has it already, and a copy cut
+        # short by a failed fetch would replace the good one under the same name.
+        checkpoint = newest_checkpoint(out_dir)
+        if checkpoint is not None and checkpoint.name == fetched:
+            checkpoint = None
+        uploader.send([p for p in (checkpoint, out_dir / LOG, out_dir / FINAL_EVAL,
+                                   data_dir / "provenance.json") if p is not None])
         record["tokens_seen"] = tokens_seen(out_dir / LOG)
         # Whether scratch holds a checkpoint of this run: fetched, or sent this session.
         record["checkpoint"] = uploader.uploaded is not None
