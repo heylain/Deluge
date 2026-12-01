@@ -65,11 +65,20 @@ def affordable(state: State, new: List[Tuple[float, float]], balance: float) -> 
 
 
 def _fresh(session: Optional[Dict[str, Any]], run: Run) -> Optional[Dict[str, Any]]:
-    """session.json only counts if it is this session's, as in deluge.chain.step."""
-    if (isinstance(session, dict) and session.get("run_id") == run["run_id"]
+    """session.json only counts if it is this session's, as in deluge.chain.step.
+
+    One that names its instance must also name the run's (Ruling 18). A session
+    number is reused when a launch is lost (its commit, or a `create` that errored
+    after Vast made the instance), and the orphan's file is not the new one's.
+    """
+    if not (isinstance(session, dict) and session.get("run_id") == run["run_id"]
             and session.get("session") == run["session"]):
-        return session
-    return None
+        return None
+    vast = session.get("vast")
+    named = vast.get("instance_id") if isinstance(vast, dict) else None
+    if named is not None and named != run["instance_id"]:
+        return None
+    return session
 
 
 def _release(run: Run) -> None:

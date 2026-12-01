@@ -10,7 +10,9 @@ import pytest
 
 from deluge.chain.step import DONE, MAX_CRASHES, NO_GPU, NO_HANDOFF, RESUMABLE
 from deluge.vast.api import Instance
-from deluge.vast.step import Destroy, Fail, Launch, affordable, decide, initial_state
+from deluge.vast.step import (
+    Destroy, Fail, Launch, _fresh, affordable, decide, initial_state,
+)
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 FIRST_LAUNCH = NOW - timedelta(days=1)
@@ -390,6 +392,38 @@ def test_stale_session_json_is_ignored():
     after = state["runs"]["a0"]
     assert after["crash_streak"] == 1 and after["last_tokens"] == 1000
     assert after["session"] == 3
+
+
+def test_orphan_session_json_with_other_instance_id_is_ignored():
+    # Ruling 18: the launch of instance 201 was lost (its commit, or a create that
+    # errored after Vast made it), so 202 runs the same session number. 201's
+    # session.json is not 202's result.
+    run = launched(session=2, instance_id=202, machine_id=22, last_tokens=1000,
+                   crash_streak=1)
+    start = state_of(run)
+    orphan = report(run, NO_GPU, 0)
+    orphan["vast"] = {"instance_id": 201, "machine_id": 21}
+    state, actions = tick(start, instances=[instance(run, "running")],
+                          sessions={"a0": orphan})
+    assert actions == [] and state == start
+
+
+def test_session_json_naming_an_instance_is_not_fresh_for_a_run_without_one():
+    run = waiting("a0", session=2)
+    named = {**report(run, DONE, 5000), "vast": {"instance_id": 201, "machine_id": 21}}
+    assert _fresh(named, run) is None
+
+
+def test_session_json_without_an_instance_id_keeps_the_run_and_session_rule():
+    run = launched(instance_id=202)
+    for vast in ({"instance_id": None, "machine_id": 22}, {"machine_id": 22}, None):
+        record = report(run, DONE, 5000)
+        if vast is None:
+            del record["vast"]
+        else:
+            record["vast"] = vast
+        assert _fresh(record, run) == record
+    assert _fresh(report(run, DONE, 5000), run) is not None     # names 202 itself
 
 
 def test_session_json_of_another_run_id_is_ignored():
