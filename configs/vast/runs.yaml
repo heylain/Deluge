@@ -1,0 +1,15 @@
+# The Vast queue: runs on rented Vast.ai GPUs, one instance per run, labelled
+# deluge-<name>. A name already done or live in either system (this queue or
+# the Kaggle chain's) is never launched again -- rename to rerun.
+#
+#   name:        [a-z0-9-], becomes the instance label deluge-<name>
+#   model/train: config paths from the repo root
+#   model_impl:  factory, default deluge.model:build
+#   data:        synthetic | <owner>/<repo>:<file> (a Hugging Face dataset repo)
+#   gpu:         the GPU model the run is pinned to, e.g. "RTX 5070 Ti"
+#   num_gpus:    1 (phase 1 runs one GPU per run)
+#   micro_batch: sequences per forward pass; must divide 64 (global batch
+#                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
+#   hours:       expected run length; the limit is 2 x this
+#   export:      true | false: whether the run is exported once it is done
+runs: []

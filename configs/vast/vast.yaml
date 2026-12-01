@@ -1,0 +1,29 @@
+# Settings for runs on Vast.ai. Values come from the Task 0 spike
+# (docs/superpowers/plans, Vast plan) where noted.
+
+# The image is always pinned by digest, never a tag. amd64 only.
+image: pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6
+vast_cli: "1.12.0"
+min_cuda: 13.0
+
+# Offer search (Task 0, V9).
+disk_gb: 40                # also the search's --storage
+max_dph: 0.60              # $/h
+min_reliability: 0.98
+cpu_arch: amd64            # the image is amd64-only
+max_inet_cost: 0.01        # $/GB, applied each way
+exclude_geolocations:      # huggingface.co is unreachable from mainland China
+  - CN
+min_duration_days: 1
+
+# The watcher.
+low_balance: 1.0           # US$ (Task 6 row 5)
+offline_hours: 2
+slack_minutes: 30
+upload_minutes: 30
+max_wrong_gpu: 3
+
+# Names. Instances are labelled deluge-<name>; manual ones use the spike-
+# prefix, so the watcher never matches them.
+scratch_bucket: HeyLain/deluge-scratch
+label: deluge
