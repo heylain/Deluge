@@ -33,9 +33,9 @@ class FakeApi:
 
     def list_bucket_tree(self, bucket_id, prefix=None, *, recursive=None, token=None):
         assert bucket_id == BUCKET and recursive
+        assert prefix is None, "server prefix semantics are unproven; filter client-side"
         for path in sorted(self.files):
-            if path.startswith(prefix or ""):
-                yield SimpleNamespace(type="file", path=path)
+            yield SimpleNamespace(type="file", path=path)
 
     def download_bucket_files(self, bucket_id, files, *, raise_on_missing_files=False, token=None):
         assert bucket_id == BUCKET and raise_on_missing_files

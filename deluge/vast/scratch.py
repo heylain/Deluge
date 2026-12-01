@@ -24,7 +24,9 @@ class Scratch:
     def _files(self, name: str) -> List[str]:
         """Paths of the files under `<name>/`, relative to it."""
         prefix = f"{name}/"
-        entries = self.api.list_bucket_tree(self.bucket, prefix=prefix, recursive=True)
+        # No server-side prefix: only the unprefixed recursive listing was
+        # exercised on the real Hub (Task 0), so filter client-side.
+        entries = self.api.list_bucket_tree(self.bucket, recursive=True)
         return [e.path[len(prefix):] for e in entries
                 if e.type == "file" and e.path.startswith(prefix)]
 
