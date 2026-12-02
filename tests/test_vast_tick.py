@@ -265,6 +265,16 @@ def test_a_fail_from_decide_never_skips_a_destroy(files):
     assert read_state(files)["runs"]["a0"]["exclude_machines"] == [7]
 
 
+def test_an_out_of_credit_sweep_destroys_though_its_fail_comes_first(files):
+    # Row 5 with balance under low_balance: decide lists the Fail before the Destroy.
+    run = live_run("a0", 101)
+    write_state(files, run)
+    vast = FakeVast(balance=0.5, instances=[instance_of(run, "stopped")])
+    code, _ = run_tick(files, vast)
+    assert code == 1 and vast.destroyed() == [101]
+    assert read_state(files)["status"] == "halted"
+
+
 def test_names_live_or_done_in_kaggle_chain_are_taken(files, capsys):
     chain = chain_initial_state()
     chain["done"] = [{"name": "smoke"}]
@@ -427,6 +437,30 @@ def test_read_errors_count_then_fail(files, capsys, vast_error, scratch_error):
     vast.read_error = scratch.error = None
     run_tick(files, vast, scratch)
     assert read_state(files)["api_errors"] == 0
+
+
+@pytest.mark.parametrize("command", ["halt", "resume"])
+def test_a_halt_or_resume_on_a_failed_read_fails_loudly(files, capsys, command):
+    run = live_run("a0", 101)
+    write_state(files, run, status="active" if command == "halt" else "halted")
+    before = read_state(files)
+    vast = FakeVast(instances=[instance_of(run)], read_error=VastError("HTTP 503: down"))
+    code, message = run_tick(files, vast, command=command)
+    assert code == 1
+    state = read_state(files)
+    assert state["api_errors"] == 1
+    assert state["status"] == ("halted" if command == "halt" else before["status"])
+    assert {**state, "status": None, "api_errors": 0} == {**before, "status": None,
+                                                         "api_errors": 0}
+    assert [c for c in vast.calls if c[0] in ("destroy", "create")] == []
+    err = capsys.readouterr().err
+    assert f"{command} not done: Vast/scratch reads failed" in err
+    assert "dispatch it again" in err and "HTTP 503" in err
+
+
+def test_a_tick_on_a_failed_read_still_exits_0_below_the_limit(files):
+    code, _ = run_tick(files, FakeVast(read_error=VastError("HTTP 503")), command="tick")
+    assert code == 0 and read_state(files)["status"] == "active"
 
 
 def test_an_api_error_names_its_count_in_the_message(files):

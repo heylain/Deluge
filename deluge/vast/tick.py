@@ -113,6 +113,12 @@ class _Tick:
             new, fail = api_error(state, reason)
             if fail is not None:
                 self.fails.append(fail)
+            if command != "tick":
+                # Green would hide that nothing was done (Ruling 23).
+                self.fails.append(Fail(f"{command} not done: Vast/scratch reads failed "
+                                       f"({reason}); dispatch it again"))
+                if command == "halt":
+                    new["status"] = "halted"    # no reads needed; ticks launch nothing
             return new
         if state.get("api_errors"):
             state = {**state, "api_errors": 0}
