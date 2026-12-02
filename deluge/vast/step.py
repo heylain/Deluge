@@ -224,8 +224,12 @@ class _Decision:
                             f"{run['limit_hours']} h plus slack after its launch")
         # row 3: within its limit, so wait
 
-    def observe_halted(self, run: Run, sweep: bool) -> None:
-        """A halted tick: rows 13 and 17 only (row 16); `sweep` also ends the rest."""
+    def observe_halted(self, run: Run) -> None:
+        """A halted tick (rows 14 and 16): every held instance present is destroyed.
+
+        Every halted tick, not only the halt's own (Ruling 33): a halt recorded
+        during a read outage destroyed nothing, and a sweep's listing can miss one.
+        """
         inst = self.instances.get(run["instance_id"])
         if inst is None:
             return                      # gone: decided by session.json on resume
@@ -235,7 +239,7 @@ class _Decision:
             self.settle(run, session)   # a relaunch waits for the resume
         elif inst.status == "exited":                               # row 13
             self.destroy(inst.id, "exited")     # decided by session.json on resume
-        elif sweep or inst.status == "stopped":                     # rows 14, 5
+        else:                                                       # rows 14, 16, 5
             self.destroy(inst.id, "halted")
             self.relaunch(run)          # the halt ended this session; not a crash
 
@@ -308,7 +312,7 @@ def decide(state: State, queue: List[Dict[str, Any]], instances: List[Instance],
 
     for run in [run for run in runs.values() if run["instance_id"] is not None]:
         if s["status"] == "halted":
-            d.observe_halted(run, sweep)                            # rows 16, 14
+            d.observe_halted(run)                                   # rows 14, 16
         else:
             d.observe(run)
 

@@ -584,7 +584,9 @@ def test_halted_run_is_not_relaunched_on_tick():
     assert actions == [] and state == start
 
 
-def test_row_16_halted_tick_only_destroys_leftovers():
+def test_row_16_halted_tick_destroys_every_present_instance():
+    # Ruling 33: halted means nothing bills. A halt recorded during a read outage
+    # destroyed nothing, so the next halted tick that can read does it.
     late = launched("a0", instance_id=101, at=NOW - timedelta(hours=12))
     exited = launched("a1", instance_id=102)
     finished = launched("a2", instance_id=103, last_tokens=1000)
@@ -595,13 +597,38 @@ def test_row_16_halted_tick_only_destroys_leftovers():
                           instances=[instance(late), instance(exited, "exited"),
                                      instance(finished), stray(999)],
                           sessions={"a2": report(finished, DONE, 5000)})
-    assert destroyed(actions) == [102, 103, 999]
+    assert destroyed(actions) == [101, 102, 103, 999]
     assert launches(actions) == [] and fails(actions) == []
     assert state["status"] == "halted"
     assert [r["name"] for r in state["done"]] == ["a2"]
-    for run in (late, exited, gone, pending):
+    # The running one: its session ended with the halt, not a crash (as row 14).
+    after = state["runs"]["a0"]
+    assert after["instance_id"] is None and after["session"] == 2
+    assert after["first"] is True and after["crash_streak"] == 0
+    # The exited one is decided by its session.json on resume (row 13).
+    for run in (exited, gone, pending):
         assert state["runs"][run["name"]] == run
     assert "a5" not in state["runs"]
+
+
+@pytest.mark.parametrize("status", ["loading", "running", "unknown", "offline"])
+def test_instance_missed_by_the_halt_sweep_is_destroyed_when_it_reappears(status):
+    # The halt's listing missed instance 101, so the sweep destroyed nothing. A
+    # later halted tick sees it again and destroys it; the session ended with the
+    # halt, which is not a crash.
+    run = launched(last_tokens=1000, crash_streak=1)
+    state, actions = tick(state_of(run), command="halt")
+    assert actions == [] and state["status"] == "halted"
+    assert state["runs"]["a0"]["instance_id"] == 101
+    state, actions = tick(state, instances=[instance(run, status)],
+                          now=NOW + timedelta(hours=1))
+    assert destroyed(actions) == [101]
+    assert launches(actions) == [] and fails(actions) == []
+    after = state["runs"]["a0"]
+    assert state["status"] == "halted"
+    assert after["instance_id"] is None and after["session"] == 2
+    assert after["first"] is False and after["crash_streak"] == 1
+    assert after["exclude_machines"] == []
 
 
 def test_row_16_stopped_instance_seen_while_halted_is_still_destroyed():
