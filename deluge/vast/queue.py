@@ -20,6 +20,10 @@ DEFAULTS = {"model_impl": "deluge.model:build"}
 # global_batch_tokens 262,144 / seq_len 4096: the sequences in one optimizer
 # step, which micro_batch must divide evenly.
 BATCH_SEQUENCES = 64
+# The trainer's deadline is 2 x hours x 60 - 20 minutes (tick.py): at least 10.
+MIN_HOURS = 0.25
+# fetch_data in deluge/vast/host.py fetches a dataset repo's train.bin, always.
+DATA_FILE = "train.bin"
 
 IMAGE_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 STRINGS = ("image", "vast_cli", "cpu_arch", "scratch_bucket", "label")
@@ -66,7 +70,12 @@ def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
         if data != "synthetic" and not (isinstance(data, str) and DATA_RE.match(data)):
             raise ConfigError(
                 f"{where}: data {data!r} must be `synthetic` or "
-                f"`<owner>/<repo>:<file>`")
+                f"`<owner>/<repo>:{DATA_FILE}`")
+        if data != "synthetic" and data.split(":", 1)[1] != DATA_FILE:
+            raise ConfigError(
+                f"{where}: data {data!r} must name {DATA_FILE}: the host always trains "
+                f"on {DATA_FILE} (deluge/vast/host.py, fetch_data), so any other file "
+                f"would be ignored")
         gpu = entry["gpu"]
         if not isinstance(gpu, str) or not gpu.strip():
             raise ConfigError(f"{where}: gpu {gpu!r} must be a non-empty string")
@@ -82,6 +91,10 @@ def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
         hours = entry["hours"]
         if not _is_number(hours) or hours <= 0:
             raise ConfigError(f"{where}: hours {hours!r} must be a positive number")
+        if hours < MIN_HOURS:
+            raise ConfigError(
+                f"{where}: hours {hours!r} must be at least {MIN_HOURS}, so the trainer's "
+                f"deadline (2 x hours x 60 - 20 minutes) is at least 10 minutes")
         if not isinstance(entry["export"], bool):
             raise ConfigError(f"{where}: export must be true or false, got "
                               f"{entry['export']!r}")

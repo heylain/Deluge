@@ -83,6 +83,14 @@ def test_fractional_hours_are_fine(tmp_path):
     assert entry["hours"] == 0.5
 
 
+def test_hours_must_leave_the_trainer_a_deadline(tmp_path):
+    # deadline_minutes = 2 x hours x 60 - 20 must be at least 10.
+    (entry,) = load_queue(write_queue(tmp_path, hours=0.25))
+    assert 2 * entry["hours"] * 60 - 20 == 10
+    with pytest.raises(ConfigError, match="hours 0.2 must be at least 0.25"):
+        load_queue(write_queue(tmp_path, hours=0.2))
+
+
 @pytest.mark.parametrize("num_gpus", [2, 0])
 def test_num_gpus_must_be_1_in_phase_1(tmp_path, num_gpus):
     with pytest.raises(ConfigError, match="num_gpus"):
@@ -106,6 +114,14 @@ def test_data_must_be_synthetic_or_hf_ref(tmp_path):
     load_queue(write_queue(tmp_path, data="synthetic"))
     with pytest.raises(ConfigError, match="data"):
         load_queue(write_queue(tmp_path, data="nonsense"))
+
+
+@pytest.mark.parametrize("data", ["HeyLain/deluge-long4k:heldout.bin",
+                                  "HeyLain/deluge-long4k:train2.bin"])
+def test_data_file_must_be_train_bin(tmp_path, data):
+    # The host always trains on train.bin (deluge/vast/host.py, fetch_data).
+    with pytest.raises(ConfigError, match="always trains on train.bin"):
+        load_queue(write_queue(tmp_path, data=data))
 
 
 def test_export_must_be_bool(tmp_path):

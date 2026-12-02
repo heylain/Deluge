@@ -291,6 +291,7 @@ class _Tick:
         run.update(instance_id=instance_id, machine_id=offer.machine_id, dph=offer.dph,
                    launched_at=launched_at, waiting_since=None, wait_reported=False)
         run["history"].append({"session": run["session"], "instance_id": instance_id,
+                               "offer_id": offer.id,     # the spec: record the offer
                                "machine_id": offer.machine_id, "dph": offer.dph,
                                "image": self.config["image"], "launched_at": launched_at})
         self.say(f"[vast] launched {run['name']} session {run['session']} on instance "

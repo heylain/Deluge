@@ -369,12 +369,15 @@ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime
 def make_scratch(config_path: Path):
     """The scratch bucket named in vast.yaml. HfApi is imported here so a
     Kaggle-only export needs neither huggingface_hub nor HF_TOKEN."""
+    token = os.environ.get("HF_TOKEN")
+    if not token:       # checked first: the more useful message of the two
+        raise ExportError("HF_TOKEN is not set (a repo secret, in the workflow)")
     from huggingface_hub import HfApi
 
     from ..vast.scratch import Scratch
 
     bucket = yaml.safe_load(config_path.read_text())["scratch_bucket"]
-    return Scratch(bucket, HfApi(token=os.environ["HF_TOKEN"]))
+    return Scratch(bucket, HfApi(token=token))
 
 
 def main(argv=None) -> int:

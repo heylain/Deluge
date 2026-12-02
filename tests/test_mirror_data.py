@@ -35,10 +35,12 @@ def fake_kaggle(train=TRAIN, heldout=HELDOUT):
 
 class FakeApi:
     """Remembers uploads. Big files report an LFS sha256; small ones only a
-    git blob id, as the Hub does for JSON."""
+    git blob id, as the Hub does for JSON. `missing` paths are left out of
+    get_paths_info, as the Hub leaves out a path it does not have."""
 
-    def __init__(self, corrupt=None):
-        self.corrupt, self.uploaded, self.calls = corrupt, {}, []
+    def __init__(self, corrupt=None, missing=(), public_repo=False, public_bucket=False):
+        self.corrupt, self.missing, self.uploaded, self.calls = corrupt, missing, {}, []
+        self.public_repo, self.public_bucket = public_repo, public_bucket
 
     def create_repo(self, repo, **kwargs):
         self.calls.append(("create_repo", repo, kwargs))
@@ -46,12 +48,24 @@ class FakeApi:
     def create_bucket(self, bucket, **kwargs):
         self.calls.append(("create_bucket", bucket, kwargs))
 
+    def repo_info(self, repo, *, repo_type):
+        # huggingface_hub 1.33.0: DatasetInfo.private is bool | None.
+        self.calls.append(("repo_info", repo, repo_type))
+        return SimpleNamespace(id=repo, private=not self.public_repo)
+
+    def bucket_info(self, bucket):
+        # huggingface_hub 1.33.0: BucketInfo.private is a bool.
+        self.calls.append(("bucket_info", bucket))
+        return SimpleNamespace(id=bucket, private=not self.public_bucket)
+
     def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type, **kwargs):
         self.uploaded[path_in_repo] = Path(path_or_fileobj).read_bytes()
 
     def get_paths_info(self, repo, paths, *, repo_type):
         out = []
         for path in paths:
+            if path in self.missing:
+                continue
             data = self.uploaded[path]
             if path == self.corrupt:
                 data = data + b"x"
@@ -110,3 +124,50 @@ def test_the_dataset_is_downloaded_with_the_kaggle_cli(tmp_path):
     [cmd] = runner.calls
     assert cmd[:4] == ["kaggle", "datasets", "download", "heylaine/deluge-long4k"]
     assert "--unzip" in cmd
+
+
+def test_a_path_missing_from_the_hub_exits_1(tmp_path, capsys):
+    code, api = run(tmp_path, api=FakeApi(missing=("provenance.json",)))
+    assert code == 1 and "provenance.json" in capsys.readouterr().err
+
+
+def test_git_blob_sha1_streams_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "big.json"
+    data = b"0123456789" * 300_000
+    path.write_bytes(data)
+    expected = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+    def no_whole_read(self):
+        raise AssertionError("read the whole file")
+
+    monkeypatch.setattr(Path, "read_bytes", no_whole_read)
+    assert mirror_data.git_blob_sha1(path) == expected
+
+
+def test_blob_sha1_only_for_files_without_lfs(tmp_path, monkeypatch):
+    hashed = []
+    real = mirror_data.git_blob_sha1
+    monkeypatch.setattr(mirror_data, "git_blob_sha1",
+                        lambda path: hashed.append(path.name) or real(path))
+    code, _ = run(tmp_path)
+    assert code == 0 and sorted(hashed) == ["checksums.json", "provenance.json"]
+
+
+@pytest.mark.parametrize("public", ["repo", "bucket"])
+def test_a_public_repo_or_bucket_exits_1_before_any_upload(tmp_path, capsys, public):
+    # create_* with exist_ok leaves an existing public one public.
+    api = FakeApi(public_repo=public == "repo", public_bucket=public == "bucket")
+    code, api = run(tmp_path, api=api)
+    err = capsys.readouterr().err
+    assert code == 1 and api.uploaded == {}
+    name = "HeyLain/deluge-long4k" if public == "repo" else "HeyLain/deluge-scratch"
+    assert name in err and "not private" in err
+
+
+def test_privacy_is_checked_after_creating(tmp_path):
+    _, api = run(tmp_path)
+    kinds = [call[0] for call in api.calls]
+    assert kinds.index("repo_info") > kinds.index("create_repo")
+    assert kinds.index("bucket_info") > kinds.index("create_bucket")
+    assert ("repo_info", "HeyLain/deluge-long4k", "dataset") in api.calls
+    assert ("bucket_info", "HeyLain/deluge-scratch") in api.calls

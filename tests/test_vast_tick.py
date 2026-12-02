@@ -422,8 +422,10 @@ def test_history_records_each_launch(files):
     vast = FakeVast(offers=[offer(21, 0.25, 2)])
     run_tick(files, vast)
     first = read_state(files)["runs"]["a0"]
-    assert first["history"] == [{"session": 1, "instance_id": 7001, "machine_id": 2,
-                                 "dph": 0.25, "image": IMAGE, "launched_at": iso(NOW)}]
+    # The spec asks for the offer to be recorded: offer_id is the one rented.
+    assert first["history"] == [{"session": 1, "instance_id": 7001, "offer_id": 21,
+                                 "machine_id": 2, "dph": 0.25, "image": IMAGE,
+                                 "launched_at": iso(NOW)}]
     # Session 1 ends resumable with progress, and its instance has gone: relaunch.
     vast.live.clear()
     vast.offer_list = [offer(22, 0.28, 4)]
@@ -433,8 +435,8 @@ def test_history_records_each_launch(files):
     run = read_state(files)["runs"]["a0"]
     assert code == 0 and run["session"] == 2 and run["instance_id"] == 7002
     assert run["history"] == first["history"] + [
-        {"session": 2, "instance_id": 7002, "machine_id": 4, "dph": 0.28, "image": IMAGE,
-         "launched_at": iso(later)}]
+        {"session": 2, "instance_id": 7002, "offer_id": 22, "machine_id": 4, "dph": 0.28,
+         "image": IMAGE, "launched_at": iso(later)}]
     assert message.startswith("vast: launched a0 (session 2)")
 
 
@@ -605,7 +607,7 @@ def test_committed_state_file_has_the_state_schema():
 # ---- the CLI ---------------------------------------------------------------------- #
 
 def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, capsys):
-    import huggingface_hub
+    huggingface_hub = pytest.importorskip("huggingface_hub")
 
     state, queue, chain = files
     write_queue(files, entry("a0"))

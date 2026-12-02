@@ -11,7 +11,8 @@ It downloads the dataset, checks train.bin and heldout.bin against the token
 counts in provenance.json (uint16, so 2 bytes a token), writes checksums.json
 ({file: {size, sha256}} for those two and provenance.json, the three fetch_data
 checks), uploads the four files, and reads each one's checksum back from the
-Hub. Exits 1 on any mismatch. Needs HF_TOKEN (write) and the kaggle CLI's login.
+Hub. Exits 1 on any mismatch, or if the dataset repo or the bucket is not
+private. Needs HF_TOKEN (write) and the kaggle CLI's login.
 """
 
 import argparse
@@ -40,8 +41,12 @@ def sha256(path: Path) -> str:
 
 
 def git_blob_sha1(path: Path) -> str:
-    data = path.read_bytes()
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    """The git blob id: sha1 of a "blob <size>" header and the bytes, streamed."""
+    digest = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def download(kaggle: str, dest: Path, runner: Callable) -> None:
@@ -70,8 +75,14 @@ def write_checksums(folder: Path) -> None:
 
 def verify(api, repo: str, folder: Path) -> None:
     """Each uploaded file against the local copy: by LFS sha256 if the Hub
-    stores it in LFS, else (small JSON, a plain git blob) by git blob id."""
-    for info in api.get_paths_info(repo, list(UPLOADED), repo_type="dataset"):
+    stores it in LFS, else (small JSON, a plain git blob) by git blob id. The
+    Hub leaves a path it does not have out of its answer: each must be there."""
+    infos = api.get_paths_info(repo, list(UPLOADED), repo_type="dataset")
+    listed = {info.path for info in infos}
+    if listed != set(UPLOADED):
+        raise MirrorError(f"the Hub lists {sorted(listed)} after the upload, not "
+                          f"{sorted(UPLOADED)}")
+    for info in infos:
         local = folder / info.path
         if info.lfs is not None:
             ok = info.lfs.sha256 == sha256(local)
@@ -89,6 +100,13 @@ def mirror(kaggle: str, hf: str, scratch: str, api, runner: Callable, work: Path
     write_checksums(folder)
     api.create_repo(hf, repo_type="dataset", private=True, exist_ok=True)
     api.create_bucket(scratch, private=True, exist_ok=True)   # public unless private=True
+    # exist_ok leaves one that already exists as it is, public or not.
+    if api.repo_info(hf, repo_type="dataset").private is not True:
+        raise MirrorError(f"the dataset repo {hf} is not private; make it private "
+                          f"on the Hub, then run this again")
+    if api.bucket_info(scratch).private is not True:
+        raise MirrorError(f"the bucket {scratch} is not private; make it private "
+                          f"on the Hub, then run this again")
     for name in UPLOADED:
         api.upload_file(path_or_fileobj=str(folder / name), path_in_repo=name,
                         repo_id=hf, repo_type="dataset", commit_message=f"mirror {name}")

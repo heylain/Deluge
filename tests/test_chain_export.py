@@ -598,6 +598,21 @@ def test_main_without_hf_token_still_exports_kaggle_records(tmp_path, monkeypatc
     assert "HF_TOKEN" in capsys.readouterr().err
 
 
+def test_make_scratch_names_a_missing_hf_token_before_importing_the_hub(tmp_path,
+                                                                        monkeypatch):
+    # A missing token is the more useful message, also where huggingface_hub is
+    # not installed (sys.modules None makes the import fail, as it would there).
+    import sys
+
+    from deluge.chain import export
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
+    with pytest.raises(export.ExportError, match="HF_TOKEN is not set"):
+        export.make_scratch(tmp_path / "vast.yaml")
+
+
 def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
         tmp_path, monkeypatch):
     from deluge.chain import export
