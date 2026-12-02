@@ -10,7 +10,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set
 
 CHECKPOINT = re.compile(r"step-(\d{9})\.pt")
 SESSION = "session.json"
@@ -29,6 +29,12 @@ class Scratch:
         entries = self.api.list_bucket_tree(self.bucket, recursive=True)
         return [e.path[len(prefix):] for e in entries
                 if e.type == "file" and e.path.startswith(prefix)]
+
+    def run_names(self) -> Set[str]:
+        """The run folders the bucket holds, from one listing."""
+        entries = self.api.list_bucket_tree(self.bucket, recursive=True)
+        return {e.path.split("/", 1)[0] for e in entries
+                if e.type == "file" and "/" in e.path}
 
     def upload(self, name: str, files: List[Path]) -> None:
         """Add the files flat under `<name>/`, then drop superseded checkpoints.

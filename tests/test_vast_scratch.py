@@ -138,3 +138,14 @@ def test_delete_run_removes_only_that_folder(api, scratch):
     scratch.delete_run("a")
     assert sorted(api.files) == ["ab/log.jsonl"]
     scratch.delete_run("a")     # already empty: no error
+
+
+def test_run_names_lists_the_top_level_folders_once():
+    api = FakeApi()
+    api.files = {"a/step-000000001.pt": b"x", "a/log.jsonl": b"y", "b/session.json": b"z",
+                 "stray.txt": b"w"}
+    calls = []
+    real = api.list_bucket_tree
+    api.list_bucket_tree = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    assert Scratch(BUCKET, api).run_names() == {"a", "b"}
+    assert len(calls) == 1

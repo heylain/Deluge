@@ -6,7 +6,9 @@ ledger of its own: the work is read off the done records in
 .github/chain/state.json and .github/vast/state.json, and each of a run's two
 steps is skipped once its marker is in the repo. A Kaggle record's files come
 from its kernel's output; a Vast record's (platform == "vast") from its folder
-in the scratch bucket, which the checkpoint step then deletes.
+in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
+folder is deleted only once its run's export.json is in the checkout, that is
+committed, so a failed marker commit leaves the source for the retry.
 
   results     docs/results/runs/<name>/: final_eval.json (the marker),
               evals.csv, a downsampled train.csv and platform.json (the env of
@@ -82,8 +84,8 @@ def due(state: Dict[str, Any], step: str, root: Path) -> List[Dict[str, Any]]:
     """Done records that asked for export and still lack this step's marker.
 
     A Kaggle record needs its side. A Vast record's checkpoint step waits for
-    its results marker: it ends by deleting the scratch folder, which is the
-    results step's only source.
+    its results marker: the sweep deletes the scratch folder once the
+    checkpoint is exported, and it is the results step's only source.
     """
     def wanted(record: Dict[str, Any]) -> bool:
         if not record.get("export") or record.get("skipped"):
@@ -275,13 +277,43 @@ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Pa
     marker.write_text(json.dumps({
         "hf_repo": hf_repo, "path": f"{name}/{newest.name}", "sha256": digest,
         "size": size, **source}, indent=2) + "\n")
-    if is_vast(record):
-        try:
-            scratch.delete_run(name)       # only now: the checkpoint is safe on HF
-        except Exception:
-            marker.unlink()                # not exported until the folder is gone
-            raise
     return out
+
+
+def sweep_scratch(state: Dict[str, Any], root: Path, scratch, now: datetime) -> int:
+    """Delete the scratch folder of every Vast run whose export.json is already
+    in the checkout (so committed: the workflow commits after this step, and the
+    next hour's run sees it), and which the bucket still holds. Not in the run
+    that exports: if that run's commit failed, the folder is the retry's source.
+    A failure is reported and retried next hour; the exit code is 1 only for a
+    run past GRACE, as for an export."""
+    exported = [r for r in state["done"] if is_vast(r)
+                and (root / r["name"] / MARKERS["checkpoint"]).exists()]
+    if not exported:
+        return 0
+    code = 0
+    try:
+        if scratch is None:
+            raise ExportError("no scratch bucket (is HF_TOKEN set?)")
+        held = scratch.run_names()
+    except Exception as error:  # noqa: BLE001
+        late = any(overdue(r, now) for r in exported)
+        print(f"[export] scratch sweep failed{' (overdue)' if late else ''}: {error!r}",
+              file=sys.stderr)
+        return 1 if late else 0
+    for record in exported:
+        if record["name"] not in held:
+            continue
+        try:
+            scratch.delete_run(record["name"])
+        except Exception as error:  # noqa: BLE001
+            late = overdue(record, now)
+            print(f"[export] {record['name']}: scratch sweep failed"
+                  f"{' (overdue)' if late else ''}: {error!r}", file=sys.stderr)
+            code = 1 if late else code
+            continue
+        print(f"[export] {record['name']}: scratch folder deleted")
+    return code
 
 
 # ---- one run of the workflow step ------------------------------------------- #
@@ -309,7 +341,7 @@ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime
              upload: Callable = hf_upload, hf_repo: Optional[str] = None,
              queue: Path = QUEUE, owner: str = "", show: Callable = git_show,
              scratch=None, vast_queue: Path = VAST_QUEUE) -> int:
-    code = 0
+    code = sweep_scratch(state, root, scratch, now) if step == "checkpoint" else 0
     for record in due(state, step, root):
         name = record["name"]
         try:
@@ -363,8 +395,11 @@ def main(argv=None) -> int:
     config = yaml.safe_load(args.config.read_text()) or {}
     state = read_done(args.state, args.vast_state)
     scratch = None
-    if any(is_vast(record) for record in due(state, args.step, args.root)):
-        scratch = make_scratch(args.vast_config)
+    if any(is_vast(record) for record in state["done"]):
+        try:
+            scratch = make_scratch(args.vast_config)
+        except Exception as error:  # noqa: BLE001 - Kaggle records still export
+            print(f"[export] no scratch bucket: {error!r}", file=sys.stderr)
     return run_step(args.step, state, KaggleCLI(owner), args.root,
                     datetime.now(timezone.utc), hf_repo=config.get("hf_repo"),
                     queue=args.queue, owner=owner, scratch=scratch,

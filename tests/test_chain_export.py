@@ -306,8 +306,13 @@ VAST = {"name": "v1-run", "run_id": "v1-run@t", "commit": "def456", "sessions": 
 class FakeScratch:
     """Serves a run's files from memory, flat, like Scratch.fetch."""
 
-    def __init__(self, files, error=None):
+    def __init__(self, files, error=None, held=None):
         self.files, self.error, self.calls, self.deleted = files, error, [], []
+        self.held, self.listings = {"v1-run"} if held is None else held, 0
+
+    def run_names(self):
+        self.listings += 1
+        return set(self.held)
 
     def fetch(self, name, dest, pattern):
         import re
@@ -399,27 +404,102 @@ def test_a_kaggle_platform_json_has_only_env(tmp_path):
     assert json.loads((out / "platform.json").read_text()) == {"env": [None]}
 
 
-def test_scratch_deleted_only_after_checkpoint_export_succeeds(tmp_path):
-    def broken(*_):
-        raise RuntimeError("HF is down")
-
+def test_the_export_run_does_not_delete_scratch(tmp_path):
     scratch = FakeScratch(vast_files())
-    with pytest.raises(RuntimeError):
-        export_checkpoint(VAST, None, broken, tmp_path, "r/r", None, "o", scratch=scratch)
-    assert scratch.deleted == [] and not (tmp_path / "v1-run" / "export.json").exists()
     export_checkpoint(VAST, None, lambda *a: None, tmp_path, "r/r", None, "o", scratch=scratch)
+    assert scratch.deleted == [] and (tmp_path / "v1-run" / "export.json").exists()
+
+
+def checkpoint_step(tmp_path, records, scratch, kaggle=None, now=NOW):
+    return run_step("checkpoint", state(*records), kaggle or FakeKaggle(kernel_files()),
+                    tmp_path, now, upload=lambda *a: None, hf_repo="r/r", owner="o",
+                    scratch=scratch, show=lambda commit, path: "runs: []")
+
+
+def mark(tmp_path, name, *markers):
+    (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    for marker in markers:
+        (tmp_path / name / marker).write_text("{}")
+
+
+def test_scratch_deleted_only_after_checkpoint_export_succeeds(tmp_path):
+    scratch = FakeScratch(vast_files())
+    mark(tmp_path, "v1-run", "final_eval.json")
+    # The step that exports it leaves the folder alone ...
+    assert checkpoint_step(tmp_path, [VAST], scratch) == 0
+    assert (tmp_path / "v1-run" / "export.json").exists() and scratch.deleted == []
+    # ... a failed export (no marker) never deletes ...
+    (tmp_path / "v1-run" / "export.json").unlink()
+    broken = FakeScratch({})
+    checkpoint_step(tmp_path, [VAST], broken)
+    assert broken.deleted == []
+    # ... and a later step, export.json now in the checkout, does.
+    (tmp_path / "v1-run" / "export.json").write_text("{}")
+    assert checkpoint_step(tmp_path, [VAST], scratch) == 0
     assert scratch.deleted == ["v1-run"]
 
 
-def test_a_failed_scratch_delete_leaves_no_marker(tmp_path):
+def test_the_sweep_only_deletes_folders_scratch_still_holds(tmp_path):
+    scratch = FakeScratch(vast_files(), held=set())
+    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
+    checkpoint_step(tmp_path, [VAST], scratch)
+    assert scratch.deleted == [] and scratch.listings == 1
+
+
+def test_a_record_without_export_json_or_a_kaggle_one_is_never_swept(tmp_path):
+    scratch = FakeScratch(vast_files(), held={"v1-run", DONE["name"]})
+    mark(tmp_path, "v1-run", "final_eval.json")
+    mark(tmp_path, DONE["name"], "final_eval.json", "export.json")
+    checkpoint_step(tmp_path, [VAST, DONE], scratch)
+    assert scratch.deleted == []
+
+
+def test_a_results_step_does_not_sweep(tmp_path):
+    scratch = FakeScratch(vast_files())
+    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
+    run_step("results", state(VAST), FakeKaggle({}), tmp_path, NOW, scratch=scratch)
+    assert scratch.deleted == []
+
+
+def test_a_sweep_failure_does_not_block_a_kaggle_export_and_is_quiet_until_overdue(
+        tmp_path, capsys):
+    class Down(FakeScratch):
+        def run_names(self):
+            raise RuntimeError("HF is down")
+
+    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
+    kaggle = FakeKaggle(kernel_files())
+    assert checkpoint_step(tmp_path, [VAST, DONE], Down({}), kaggle) == 0
+    assert (tmp_path / DONE["name"] / "export.json").exists()
+    assert "sweep" in capsys.readouterr().err
+    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
+    assert checkpoint_step(tmp_path, [late], Down({})) == 1
+
+
+def test_a_failed_delete_is_reported_and_the_rest_are_swept(tmp_path):
     class Stuck(FakeScratch):
         def delete_run(self, name):
-            raise RuntimeError("bucket is down")
+            if name == "v1-run":
+                raise RuntimeError("bucket is down")
+            super().delete_run(name)
 
-    with pytest.raises(RuntimeError):
-        export_checkpoint(VAST, None, lambda *a: None, tmp_path, "r/r", None, "o",
-                          scratch=Stuck(vast_files()))
-    assert not (tmp_path / "v1-run" / "export.json").exists()
+    other = {**VAST, "name": "v2-run"}
+    scratch = Stuck(vast_files(), held={"v1-run", "v2-run"})
+    for name in ("v1-run", "v2-run"):
+        mark(tmp_path, name, "final_eval.json", "export.json")
+    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
+    assert checkpoint_step(tmp_path, [late, other], scratch) == 1
+    assert scratch.deleted == ["v2-run"]
+
+
+def test_no_scratch_with_an_exported_vast_record_fails_only_vast_work(tmp_path):
+    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
+    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
+    kaggle = FakeKaggle(kernel_files())
+    assert checkpoint_step(tmp_path, [DONE], None, kaggle) == 0       # Kaggle only
+    assert checkpoint_step(tmp_path, [late, {**DONE, "name": "k2"}], None,
+                           FakeKaggle(kernel_files())) == 1
+    assert (tmp_path / "k2" / "export.json").exists()
 
 
 def test_vast_checkpoint_waits_for_the_results_marker(tmp_path):
@@ -495,3 +575,42 @@ def test_main_builds_the_scratch_only_for_a_due_vast_record(tmp_path, monkeypatc
                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r"),
                  "--vast-state", str(tmp_path / "none.json")])
     assert built == []
+
+
+def test_main_without_hf_token_still_exports_kaggle_records(tmp_path, monkeypatch, capsys):
+    from deluge.chain import export
+
+    kaggle = FakeKaggle(kernel_files())
+    monkeypatch.setenv("KAGGLE_USERNAME", "o")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(export, "KaggleCLI", lambda owner: kaggle)
+    (tmp_path / "chain.json").write_text(json.dumps(state(DONE)))
+    recent = {**VAST, "finished": datetime.now(timezone.utc).isoformat()}
+    (tmp_path / "vast.json").write_text(json.dumps(state(recent)))
+    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
+    (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
+    code = export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
+                        "--vast-state", str(tmp_path / "vast.json"),
+                        "--config", str(tmp_path / "export.yaml"),
+                        "--vast-config", str(tmp_path / "vast.yaml"),
+                        "--root", str(tmp_path / "r")])
+    assert code == 0 and (tmp_path / "r" / DONE["name"] / "final_eval.json").exists()
+    assert "HF_TOKEN" in capsys.readouterr().err
+
+
+def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
+        tmp_path, monkeypatch):
+    from deluge.chain import export
+
+    built = []
+    monkeypatch.setenv("KAGGLE_USERNAME", "o")
+    monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
+    monkeypatch.setattr(export, "make_scratch", lambda config: built.append(config))
+    (tmp_path / "chain.json").write_text(json.dumps(state()))
+    (tmp_path / "vast.json").write_text(json.dumps(state(VAST)))
+    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
+    mark(tmp_path / "r", "v1-run", "final_eval.json", "export.json")
+    export.main(["--step", "checkpoint", "--state", str(tmp_path / "chain.json"),
+                 "--vast-state", str(tmp_path / "vast.json"),
+                 "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")])
+    assert len(built) == 1
