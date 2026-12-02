@@ -152,6 +152,8 @@ costs roughly 17% more and the all-attention transformer roughly 70% more.
 `log.jsonl` records `tokens_per_second` every step: re-derive this table from
 the first A0 session's number before planning around it.
 
+For runs on rented GPUs, and what they cost, see `docs/vast.md`.
+
 ## Memory
 
 `micro_batch` in `configs/train/base.yaml` is split across the two T4s by

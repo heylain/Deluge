@@ -1,0 +1,209 @@
+# Running on Vast.ai
+
+Runs on rented GPUs, one instance per run, alongside the Kaggle chain
+(`docs/kaggle.md`). A scheduled GitHub Action, `.github/workflows/vast.yml`,
+works through `configs/vast/runs.yaml`: it rents the cheapest allowed offer
+for each queued run, watches it, and destroys the instance when the session
+ends. No machine of yours is involved. What Vast, the image and the Hub
+actually do was measured in `docs/vast-spike.md`; this page is the operating
+manual.
+
+Credit is the only limit. The account is credit-only with no card behind it,
+so the worst case is an empty balance, never a bill.
+
+## One-time setup
+
+Do this after the `vast` branch is merged to `master`. The workflow runs
+only from `master` (a tick dispatched from another branch does nothing), and
+`gh workflow run` cannot dispatch a workflow that is not on the default branch.
+
+1. **Vast account and credit.** Add credit in the Vast console. Do not set up
+   auto top-up: the guard below reads the balance, and an empty balance is the
+   backstop.
+2. **A restricted API key.** In the Vast console, create a key with only these
+   categories: `instance_read`, `instance_write`, `user_read`, `misc` (search
+   is `misc`; create and destroy are `instance_write`; listing is
+   `instance_read`; the balance is `user_read`). The CLI route is
+   `vastai create api-key --permission_file`, see "Restricted keys" in
+   `docs/vast-spike.md`. Then:
+   ```bash
+   gh secret set VAST_API_KEY
+   ```
+3. **Mirror the data.** Instances fetch data from the Hub, not Kaggle. Dispatch
+   once (it needs `KAGGLE_USERNAME`, `KAGGLE_KEY` and `HF_TOKEN`, already set
+   for the chain and export):
+   ```bash
+   gh workflow run mirror-data.yml
+   gh run watch
+   ```
+   It copies `heylaine/deluge-long4k` to the private dataset
+   `HeyLain/deluge-long4k`, checks sizes and checksums, and creates the
+   private scratch bucket `HeyLain/deluge-scratch`. Dispatch only; the three
+   inputs (`kaggle`, `hf`, `scratch`) have those defaults. Do it before step 4:
+   the Hub's token page can only pick the dataset once it exists.
+4. **The instances' token, `HF_HOST_TOKEN`.** This is the only secret an
+   instance receives, so scope it narrowly. On the Hub's token page make a
+   **fine-grained** token with, under repository permissions:
+   - `HeyLain/deluge-scratch` (the bucket): read and write;
+   - `HeyLain/deluge-long4k` (the dataset): read;
+   - nothing account-wide.
+
+   A token scoped like this was refused outside its scope in the spike (V8 in
+   `docs/vast-spike.md`); a single token holding both a bucket and a dataset
+   is the one thing the spike did not test, so check the real token before
+   trusting it: `whoami` should list exactly those two entries and empty
+   global permissions. Then:
+   ```bash
+   gh secret set HF_HOST_TOKEN
+   ```
+5. **Already in place** from the Kaggle side: `HF_TOKEN` (the watcher and the
+   exporter read the scratch bucket with it) and the export setup in
+   `docs/kaggle.md` ("Results and checkpoints").
+
+## Queueing a batch
+
+Append entries to `configs/vast/runs.yaml` and push to `master`. The next tick
+(within 30 min; or dispatch one, below) pins each new run to the commit it
+sees and starts it. Code pushed later affects only later runs. The file's
+header documents every field:
+
+```yaml
+runs:
+  - name: m1-a0-cfc-s1          # [a-z0-9-]; becomes the instance label deluge-<name>
+    model: configs/ablations/A0_scan_only.yaml
+    train: configs/train/dev.yaml
+    data: HeyLain/deluge-long4k:train.bin    # or `synthetic`
+    gpu: RTX 5070 Ti            # Vast's gpu_name; the run is pinned to this model
+    num_gpus: 1                 # must be 1
+    micro_batch: 2              # must divide 64; 2 on a 5070 Ti
+    hours: 16                   # expected length; the limit is 2 x this
+    export: true
+```
+
+(`model_impl` is optional and defaults to `deluge.model:build`.) A bad entry
+is refused with a failed run and a message, and runs already in flight carry
+on.
+
+**Pick `hours` from a measured tokens/s,** not a guess:
+`hours = total_tokens / tokens_per_second / 3600`, rounded up. A session is
+destroyed at `limit_hours = 2 x hours` (plus 30 min slack for a session that
+never reports), and the trainer stops 20 min before that to checkpoint, so a
+too-small `hours` costs a relaunch from the checkpoint, not the run. A
+too-large one raises the guard's worst case below.
+
+**The spend guard.** Before renting anything, the watcher requires
+
+```
+sum over live and new runs of  limit_hours x dph   <=   Vast balance (credit)
+```
+
+where `limit_hours` is 2 x the entry's `hours` and `dph` is the chosen offer's
+`dph_total` (GPU plus disk; bandwidth is billed on top and capped by the offer
+filters, so it is not in the sum). All or none: if the batch does not fit,
+nothing launches and the workflow fails ("balance $X, but $Y needed ... Top
+up; the next tick tries again"). Example, with the cheapest 5070 Ti offer
+seen, $0.1711/h (`docs/vast-spike.md`, Part B): three runs of `hours: 16` is
+3 x 32 x 0.1711 = $16.43, so the credit must be at least that, even though
+the runs are expected to cost half. The real `dph` is whatever offer is
+cheapest when it launches, up to `max_dph` in `configs/vast/vast.yaml`
+($0.60); a run waits if nothing is under that.
+
+**Names are global, but only the Vast side enforces it.** The watcher refuses
+a queue name that is done or live in the Kaggle chain. The Kaggle chain does
+not read `.github/vast/state.json`, so **never queue on Kaggle a name the
+vast queue has run or holds.** A name already done never runs again; rename to
+rerun. A refused name is reported once, then stays quiet.
+
+## Watching
+
+- **State:** `.github/vast/state.json`; its `git log` is the watcher's
+  history (commits read `vast: launched <run> (session N)`, `done`,
+  `destroyed`, `now halted`). The bot commits to `master`, so
+  `git pull --rebase` before you push.
+- **Tick now** instead of waiting for the half-hourly schedule (minutes 7 and
+  37):
+  ```bash
+  gh workflow run vast.yml -f command=tick
+  gh run watch
+  ```
+- **Results** arrive in `docs/results/runs/<name>/` (as on Kaggle, plus a
+  `platform.json` with the GPU, image and instance history) from the hourly
+  `export.yml`, which reads Vast runs from the scratch bucket. Hurry it with
+  `gh workflow run export.yml`. Export deletes a run's scratch folder only
+  on the hourly run **after** its `export.json` is committed, about an hour
+  after the export itself, not in the run that exports it.
+- **When it emails you.** A failed `vast` run means something needs you:
+  - *Run halted* (two failed sessions in a row without progress, or no GPU
+    of the right model on three machines in a row): look at the run's
+    `log.jsonl` in the scratch bucket, fix it, then
+    `gh workflow run vast.yml -f command=resume`.
+  - *Stopped with a low balance* (below `low_balance`, $1.00): Vast stopped
+    an instance, so every instance is destroyed and the queue is halted. Top
+    up, then `-f command=resume`.
+  - *Balance too low for the batch*: top up; the next tick retries.
+  - *Destroy not confirmed*: an instance is still listed; the next tick
+    tries again. If it persists, see the last resort below.
+  - *Reads failing for 6 ticks* (about 3 h): Vast or the Hub is down; it
+    recovers on its own.
+  - *Queue did not load*, or *name taken in the Kaggle chain*: fix the entry.
+- Every instance destroys itself on every exit path of its own bootstrap, and
+  the watcher destroys any instance it does not hold in its state, so an
+  instance outliving its run is a bug to report, not a state to expect.
+
+## Stopping everything
+
+```bash
+gh workflow run vast.yml -f command=halt
+```
+
+This destroys every instance labelled `deluge-` and sets the status to
+halted, so scheduled ticks launch nothing. A halted run keeps its checkpoint
+in scratch; `-f command=resume` carries on from it (a run refuses to start
+from step 0 once it has trained).
+
+**Check the run went green.** If Vast or the scratch bucket could not be read
+when the halt ran, it exits 1 (a red run) with `halt not done: ... dispatch it
+again`. It records the halted status, so nothing new launches, **but it
+destroys nothing**: dispatch the halt again. A `resume` on a failed read also
+exits 1 and changes nothing.
+
+**Last resort,** if the workflow cannot do it:
+```bash
+vastai destroy instance <id> -y
+```
+Without `-y` it prints `Aborted.`, exits 0 and destroys nothing (V3 in
+`docs/vast-spike.md`). Or use the Vast console. Confirm with
+`vastai show instances`; a destroyed instance is simply absent from the list.
+The CLI reads `VAST_API_KEY` from the environment.
+
+## What a run costs
+
+| | tokens/s | $/h | source |
+|---|---|---|---|
+| 5070 Ti, `A0_scan_only` | 40,768 | | `docs/kaggle.md`, "Memory" (local smoke, 2026-11-05, fp16, `seq_len` 4096) |
+| 5070 Ti, `A1_conv_baseline` | 51,199 | | same |
+| 5070 Ti, `A1_lru_baseline` | 43,038 | | same |
+| 5070 Ti, `A0_transformer_baseline` | 31,680 | | same |
+| Kaggle 2xT4, `A0_scan_only` | ~9.5k | free tier | batch 0, `docs/results/runs/rehearse-m1/train.csv` (median of 80 steps; 6.4k to 10.6k, warm-up included) |
+| Vast RTX 5070 Ti, rented | | 0.171 to 0.30 | `docs/vast-spike.md`, market snapshot 2026-12-01: 17 of 23 verified single-GPU offers; the rest 0.41 to 1.49; includes 40 GB disk; bandwidth on top at $2.6 to 80/TB |
+
+The 5070 Ti rates are from the owner's own card, not a rented one: **a rented
+5070 Ti's rate is confirmed by Task 12's `rehearse-m1-5070ti` run and filled
+in then.** Until then, treat the cost below as an estimate. As arithmetic on
+the table's numbers, the 2.26B-token dev budget (`configs/train/dev.yaml`) at
+the local `A0_scan_only` rate is 2.26e9 / 40,768 / 3600 = 15.4 h, about
+$2.63 at $0.171/h and $4.62 at $0.30/h; on 2xT4 at ~9.5k it would be about 66 h.
+`log.jsonl` and `train.csv` record `tokens_per_second` every step: re-derive
+this table from the rented run before sizing a batch.
+
+## The hardware rule
+
+Batch 1 runs on rented RTX 5070 Tis and batch 2 may run on a Kaggle T4, so the
+early A1 read can compare runs from different hardware. The rule is in the M1
+design's amendment of 2026-11-07
+(`docs/superpowers/specs/2026-10-01-m1-design.md`, the Early A1 read):
+`rehearse-m1-5070ti` against batch 0's loss gives
+`Δ_hw = |full_loss(rehearse-m1-5070ti) - 6.455224567232022|`, and batch 2
+gains a `cfc-s1` rerun iff its GPU model differs from batch 1's and
+`Δ_hw > 0.25 x noise₀`. So pin `gpu:` per batch and do not mix models inside
+one. See also `docs/superpowers/specs/2026-11-07-vast-runs-design.md`.
