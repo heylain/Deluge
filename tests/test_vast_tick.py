@@ -536,6 +536,46 @@ def test_an_api_error_names_its_count_in_the_message(files):
     assert message == f"vast: Vast API error 1/{MAX_API_ERRORS}"
 
 
+READER = "hf_readerTokenThatMustNeverLeak0123"
+VAST_KEY = "vastKeyThatMustNeverLeak0123456789abcdef"
+
+
+@pytest.mark.parametrize("command", ["tick", "halt"])
+@pytest.mark.parametrize("secret, vast_error, scratch_error", [
+    (READER, None, OSError(f"401 Unauthorized for Bearer {READER}")),
+    (VAST_KEY, VastError(f"vastai show user exited 1: bad key {VAST_KEY}"), None),
+], ids=["hf_token", "vast_api_key"])
+def test_read_errors_never_leak_a_secret(files, capsys, monkeypatch, command, secret,
+                                         vast_error, scratch_error):
+    # Ruling 35: the commit message goes to a public repo, and the log is public too.
+    monkeypatch.setenv("HF_TOKEN", READER)
+    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
+    monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
+    run = live_run("a0", 101)
+    write_state(files, run, api_errors=MAX_API_ERRORS - 1)    # this read's Fail is in it
+    vast = FakeVast(instances=[instance_of(run)], read_error=vast_error)
+    code, message = run_tick(files, vast, FakeScratch(error=scratch_error), command=command)
+    out = capsys.readouterr()
+    assert code == 1 and "***" in message and "***" in out.err
+    for text in (out.out, out.err, message, files[0].read_text()):
+        assert secret not in text
+
+
+def test_errors_after_the_reads_never_leak_a_secret(files, capsys, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", READER)
+    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
+    stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
+    write_queue(files, entry("a0"))
+    vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[stray], keep={999},
+                    create_error=VastError(f"HTTP 400 {READER} {VAST_KEY}"),
+                    destroy_error=VastError(f"HTTP 500 {VAST_KEY}"))
+    code, message = run_tick(files, vast)
+    out = capsys.readouterr()
+    assert code == 1
+    for text in (out.out, out.err, message):
+        assert READER not in text and VAST_KEY not in text
+
+
 # ---- the queue ------------------------------------------------------------------ #
 
 def test_a_broken_queue_does_not_stall_live_runs(files, capsys):
@@ -594,6 +634,31 @@ def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, c
     assert message_file.read_text().startswith("vast: launched a0")
     out = capsys.readouterr()
     assert TOKEN not in out.out + out.err and "hf_readerToken" not in out.out + out.err
+
+
+def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatch, capsys):
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    state, queue, chain = files
+    run = live_run("a0", 101)
+    write_state(files, run, api_errors=MAX_API_ERRORS - 1)
+    config = tmp_path / "vast.yaml"
+    config.write_text((ROOT / "configs/vast/vast.yaml").read_text())
+    vast = FakeVast(read_error=VastError(f"bad key {VAST_KEY}, token {READER}"))
+    monkeypatch.setattr(tick_module, "VastCLI", lambda: vast)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda token=None: None)
+    monkeypatch.setattr(tick_module, "Scratch", lambda bucket, api: FakeScratch())
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("HF_TOKEN", READER)
+    monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
+    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
+    message_file = tmp_path / "message"
+    code = tick_module.main(["--state", str(state), "--queue", str(queue),
+                             "--config", str(config), "--chain-state", str(chain),
+                             "--commit", COMMIT, "--message-file", str(message_file)])
+    out = capsys.readouterr()
+    assert code == 1 and "***" in message_file.read_text()
+    for text in (out.out, out.err, message_file.read_text()):
+        assert READER not in text and VAST_KEY not in text
 
 
 @pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"])

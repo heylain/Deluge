@@ -40,6 +40,9 @@ CONFIRM_LISTINGS = 3
 CONFIRM_WAIT_SECONDS = 20
 # The trainer stops this long before the bootstrap's hard limit, to save and upload.
 DEADLINE_MARGIN_MINUTES = 20
+# Every value of these is redacted from what the tick prints and commits (Ruling 35):
+# the repo, its commit messages and its workflow logs are public.
+SECRETS = ("HF_HOST_TOKEN", "HF_TOKEN", "VAST_API_KEY")
 # A run with no allowed offer for this long is reported, once per wait (Ruling 34):
 # a typo in `gpu` matches nothing and would otherwise wait in silence.
 MAX_OFFER_WAIT_HOURS = 6
@@ -82,7 +85,7 @@ def tick(api: VastCLI, scratch: Scratch, state_path: Path, queue_path: Path,
         message = work.redact(describe(state, new, work.launched, work.destroyed,
                                        work.fails))
     for fail in work.fails:
-        print(f"[vast] needs attention: {work.redact(fail.reason)}", file=sys.stderr)
+        work.say(f"[vast] needs attention: {fail.reason}", err=True)
     return (1 if work.fails else 0), message
 
 
@@ -98,7 +101,19 @@ class _Tick:
         self.fails: List[Fail] = []
 
     def redact(self, text: str) -> str:
-        return text.replace(self.host_token, "***") if self.host_token else text
+        """Every secret's value as ***: the host token given, and each of SECRETS.
+
+        Read from the environment at each call, as VastCLI._redact reads its key,
+        so no caller can leave one out. Longest first, in case one holds another.
+        """
+        values = {self.host_token, *(os.environ.get(var) for var in SECRETS)}
+        for value in sorted(filter(None, values), key=len, reverse=True):
+            text = text.replace(value, "***")
+        return text
+
+    def say(self, text: str, err: bool = False) -> None:
+        """Print one line of the tick's log, redacted."""
+        print(self.redact(text), file=sys.stderr if err else sys.stdout)
 
     def run(self, state: dict, queue_path: Path, chain_state_path: Path, command: str,
             commit: Optional[str]) -> dict:
@@ -112,7 +127,7 @@ class _Tick:
             # The state keeps only a count, so the workflow log is the one place
             # the reason for ticks 1..MAX_API_ERRORS-1 survives.
             reason = f"{type(error).__name__}: {error}"
-            print(f"[vast] read failed: {self.redact(reason)}", file=sys.stderr)
+            self.say(f"[vast] read failed: {reason}", err=True)
             new, fail = api_error(state, reason)
             if fail is not None:
                 self.fails.append(fail)
@@ -160,13 +175,12 @@ class _Tick:
         if not destroys:
             return
         for action in destroys:
-            print(f"[vast] destroying {action.instance_id}: {action.why}")
+            self.say(f"[vast] destroying {action.instance_id}: {action.why}")
             try:
                 self.api.destroy(action.instance_id)
             except Exception as error:  # noqa: BLE001 - the list decides
                 # An instance that already destroyed itself may make the call error.
-                print(f"[vast] destroy {action.instance_id} errored: "
-                      f"{self.redact(str(error))}", file=sys.stderr)
+                self.say(f"[vast] destroy {action.instance_id} errored: {error}", err=True)
         pending = {action.instance_id for action in destroys}
         for listing in range(CONFIRM_LISTINGS):
             if listing:
@@ -174,8 +188,7 @@ class _Tick:
             try:
                 listed = {inst.id for inst in self.api.instances(self.config["label"])}
             except Exception as error:  # noqa: BLE001 - unconfirmed, not an outage
-                print(f"[vast] listing to confirm destroys failed: "
-                      f"{self.redact(str(error))}", file=sys.stderr)
+                self.say(f"[vast] listing to confirm destroys failed: {error}", err=True)
                 continue
             pending &= listed
             if not pending:
@@ -226,8 +239,8 @@ class _Tick:
                    and o.machine_id not in run["exclude_machines"]
                    and o.id not in taken_offers]
         if not allowed:
-            print(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
-                  f"${self.config['max_dph']}/h on an allowed machine; it waits")
+            self.say(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
+                     f"${self.config['max_dph']}/h on an allowed machine; it waits")
             self._no_offer(run, offers, taken_offers)
             return None
         return min(allowed, key=lambda o: o.dph)
@@ -280,8 +293,8 @@ class _Tick:
         run["history"].append({"session": run["session"], "instance_id": instance_id,
                                "machine_id": offer.machine_id, "dph": offer.dph,
                                "image": self.config["image"], "launched_at": launched_at})
-        print(f"[vast] launched {run['name']} session {run['session']} on instance "
-              f"{instance_id} (machine {offer.machine_id}, ${offer.dph}/h)")
+        self.say(f"[vast] launched {run['name']} session {run['session']} on instance "
+                 f"{instance_id} (machine {offer.machine_id}, ${offer.dph}/h)")
         self.launched.append(f"{run['name']} (session {run['session']})")
 
     def _spec(self, run: dict, offer: Offer, deadline_minutes: int) -> dict:
