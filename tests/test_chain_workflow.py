@@ -96,11 +96,12 @@ def test_results_are_committed_before_the_checkpoint_step_starts():
     assert names.index("Commit results") < names.index("Checkpoints")
 
 
-def test_only_the_checkpoint_step_sees_the_hf_token():
+def test_the_export_steps_see_the_hf_token():
+    # Both: a Vast run's results are read from the HF scratch bucket (Task 8).
     workflow, _ = load_export()
     steps = {s.get("id"): s for s in workflow["jobs"]["export"]["steps"] if s.get("id")}
     assert "HF_TOKEN" in steps["checkpoint"]["env"]
-    assert "HF_TOKEN" not in steps["results"]["env"]
+    assert "HF_TOKEN" in steps["results"]["env"]
 
 
 def test_export_pins_the_clis_it_parses():

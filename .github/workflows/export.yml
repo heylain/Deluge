@@ -41,6 +41,7 @@ jobs:
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}     # a Vast run's results come from the scratch bucket
         run: |
           set +e
           python -m deluge.chain.export --step results
