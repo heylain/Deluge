@@ -269,7 +269,8 @@ class _Decision:
                 "launched_at": None, "limit_hours": 2 * entry["hours"],
                 "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
                 "offline_since": None, "exclude_machines": [], "history": [],
-                "halted": False, "handed_off": False}
+                "halted": False, "handed_off": False,
+                "waiting_since": None, "wait_reported": False}   # the tick's (Ruling 34)
 
 
 # ---- the decision ----------------------------------------------------------------- #

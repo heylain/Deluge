@@ -53,7 +53,7 @@ def live_run(name, instance_id, machine_id=7, dph=0.35, session=1, at=NOW - time
            "machine_id": machine_id, "dph": dph, "launched_at": iso(at),
            "limit_hours": 7.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
            "offline_since": None, "exclude_machines": [], "halted": False,
-           "handed_off": session > 1,
+           "handed_off": session > 1, "waiting_since": None, "wait_reported": False,
            "history": [{"session": session, "instance_id": instance_id,
                         "machine_id": machine_id, "dph": dph, "image": IMAGE,
                         "launched_at": iso(at)}]}
@@ -227,10 +227,77 @@ def test_run_without_an_allowed_offer_waits(files, capsys):
     vast = FakeVast(offers=[offer(31, 0.61, 3)])
     code, message = run_tick(files, vast)
     assert code == 0 and vast.created == []
-    assert read_state(files)["runs"]["a0"]["instance_id"] is None
+    run = read_state(files)["runs"]["a0"]
+    assert run["instance_id"] is None
+    assert (run["waiting_since"], run["wait_reported"]) == (iso(NOW), False)
     assert "no RTX 5070 Ti offer" in capsys.readouterr().out
     # Recorded once as started; the next tick asks again and changes nothing.
-    assert run_tick(files, vast) == (0, None)
+    assert run_tick(files, vast, now=NOW + timedelta(minutes=30)) == (0, None)
+
+
+def waiting_run(name="a0", since=None, **overrides):
+    """A run between sessions with no instance yet, waiting for an offer since `since`."""
+    return live_run(name, None, machine_id=None, dph=None, launched_at=None, history=[],
+                    waiting_since=None if since is None else iso(since), **overrides)
+
+
+def test_no_offer_waits_silently_under_max_offer_wait(files):
+    write_state(files, waiting_run(since=NOW))
+    vast = FakeVast(offers=[])
+    later = NOW + timedelta(hours=tick_module.MAX_OFFER_WAIT_HOURS) - timedelta(minutes=1)
+    assert run_tick(files, vast, now=later) == (0, None)
+    assert read_state(files)["runs"]["a0"]["wait_reported"] is False
+
+
+def test_no_offer_for_max_offer_wait_fails_once(files, capsys):
+    assert tick_module.MAX_OFFER_WAIT_HOURS == 6
+    write_state(files, waiting_run(since=NOW))
+    vast = FakeVast(offers=[])
+    at = NOW + timedelta(hours=6)
+    code, message = run_tick(files, vast, now=at)
+    assert code == 1 and vast.created == []
+    err = capsys.readouterr().err
+    assert "a0:" in err and "no RTX 5070 Ti offers on Vast at any price" in err
+    assert "a typo in gpu?" in err and "a typo in gpu?" in message
+    run = read_state(files)["runs"]["a0"]
+    assert (run["waiting_since"], run["wait_reported"]) == (iso(NOW), True)
+    # Said once per wait: the next ticks stay quiet while it keeps waiting.
+    assert run_tick(files, vast, now=at + timedelta(minutes=30)) == (0, None)
+    assert run_tick(files, vast, now=at + timedelta(hours=6)) == (0, None)
+
+
+def test_no_allowed_offer_names_what_ruled_each_out(files, capsys):
+    write_state(files, waiting_run(since=NOW - timedelta(hours=7), exclude_machines=[7, 8]))
+    vast = FakeVast(offers=[offer(31, 0.61, 3), offer(32, 0.90, 4), offer(33, 0.20, 7),
+                            offer(34, 0.30, 8), offer(35, 0.65, 8)])
+    code, _ = run_tick(files, vast)
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "Vast lists 5 RTX 5070 Ti offers" in err
+    assert "3 over max_dph $0.6/h" in err and "2 on machines this run excludes" in err
+    assert "a typo" not in err
+
+
+def test_a_successful_launch_ends_the_wait(files):
+    write_state(files, waiting_run(since=NOW - timedelta(hours=9), wait_reported=True))
+    vast = FakeVast(offers=[offer(21, 0.25, 2)])
+    code, _ = run_tick(files, vast)
+    run = read_state(files)["runs"]["a0"]
+    assert code == 0 and run["instance_id"] == vast.created[0]["id"]
+    assert (run["waiting_since"], run["wait_reported"]) == (None, False)
+
+
+def test_a_failed_offer_search_is_a_fail_and_starts_no_wait(files, capsys):
+    write_state(files, waiting_run())
+    vast = FakeVast()
+
+    def broken(gpu, num_gpus, config):
+        raise VastError("vastai search offers: HTTP 503: down")
+
+    vast.offers = broken
+    code, _ = run_tick(files, vast)
+    assert code == 1 and "the offer search failed" in capsys.readouterr().err
+    assert read_state(files)["runs"]["a0"]["waiting_since"] is None
 
 
 def test_state_unchanged_means_no_message(files):

@@ -20,7 +20,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -40,6 +40,9 @@ CONFIRM_LISTINGS = 3
 CONFIRM_WAIT_SECONDS = 20
 # The trainer stops this long before the bootstrap's hard limit, to save and upload.
 DEADLINE_MARGIN_MINUTES = 20
+# A run with no allowed offer for this long is reported, once per wait (Ruling 34):
+# a typo in `gpu` matches nothing and would otherwise wait in silence.
+MAX_OFFER_WAIT_HOURS = 6
 
 
 def taken_names(chain_state_path: Path) -> Set[str]:
@@ -225,8 +228,33 @@ class _Tick:
         if not allowed:
             print(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
                   f"${self.config['max_dph']}/h on an allowed machine; it waits")
+            self._no_offer(run, offers, taken_offers)
             return None
         return min(allowed, key=lambda o: o.dph)
+
+    def _no_offer(self, run: dict, offers: List[Offer], taken_offers: Set[int]) -> None:
+        """Time the run's wait for an offer; past MAX_OFFER_WAIT_HOURS, Fail once."""
+        if run["waiting_since"] is None:
+            run["waiting_since"] = _iso(self.now)
+        waited = self.now - datetime.fromisoformat(run["waiting_since"])
+        if waited < timedelta(hours=MAX_OFFER_WAIT_HOURS) or run["wait_reported"]:
+            return
+        run["wait_reported"] = True
+        gpu, max_dph = run["entry"]["gpu"], self.config["max_dph"]
+        if not offers:
+            why = f"no {gpu} offers on Vast at any price — a typo in gpu?"
+        else:
+            over = [o for o in offers if o.dph > max_dph]
+            excluded = [o for o in offers if o not in over
+                        and o.machine_id in run["exclude_machines"]]
+            taken = [o for o in offers if o not in over and o not in excluded
+                     and o.id in taken_offers]
+            why = (f"Vast lists {len(offers)} {gpu} offers: {len(over)} over max_dph "
+                   f"${max_dph}/h and {len(excluded)} on machines this run excludes"
+                   + (f", and {len(taken)} taken by other runs this tick" if taken else ""))
+        self.fails.append(Fail(f"{run['name']}: no offer to launch it on for "
+                               f"{waited.total_seconds() / 3600:.1f} h: {why}. It keeps "
+                               f"waiting; this is said once per wait"))
 
     def _create(self, run: dict, offer: Offer) -> None:
         limit_minutes = round(run["limit_hours"] * 60)
@@ -248,7 +276,7 @@ class _Tick:
             return
         launched_at = _iso(self.now)
         run.update(instance_id=instance_id, machine_id=offer.machine_id, dph=offer.dph,
-                   launched_at=launched_at)
+                   launched_at=launched_at, waiting_since=None, wait_reported=False)
         run["history"].append({"session": run["session"], "instance_id": instance_id,
                                "machine_id": offer.machine_id, "dph": offer.dph,
                                "image": self.config["image"], "launched_at": launched_at})

@@ -48,7 +48,8 @@ def launched(name="a0", session=1, instance_id=101, machine_id=7, dph=0.35,
            "instance_id": instance_id, "machine_id": machine_id, "dph": dph,
            "launched_at": iso(at), "limit_hours": 7.8, "last_tokens": 0,
            "crash_streak": 0, "wrong_gpu": 0, "offline_since": None,
-           "exclude_machines": [], "history": history, "halted": False}
+           "exclude_machines": [], "history": history, "halted": False,
+           "waiting_since": None, "wait_reported": False}
     run.update(overrides)
     if "handed_off" not in overrides:
         # Ruling 32: as a run that has trained leaves it, once a checkpoint landed.
@@ -129,7 +130,7 @@ def test_row_1_idle_entries_launch_as_session_1_first():
         "instance_id": None, "machine_id": None, "dph": None, "launched_at": None,
         "limit_hours": 9.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
         "offline_since": None, "exclude_machines": [], "history": [], "halted": False,
-        "handed_off": False}
+        "handed_off": False, "waiting_since": None, "wait_reported": False}
     assert state["runs"]["a0"]["limit_hours"] == 7.8
 
 
