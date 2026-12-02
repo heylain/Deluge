@@ -8,8 +8,11 @@ ends. No machine of yours is involved. What Vast, the image and the Hub
 actually do was measured in `docs/vast-spike.md`; this page is the operating
 manual.
 
-Credit is the only limit. The account is credit-only with no card behind it,
-so the worst case is an empty balance, never a bill.
+Credit is the limit, but not a hard floor. The account is credit-only with
+no card behind it, yet the balance can go negative: at zero Vast stops
+instances rather than destroying them, and a stopped instance keeps billing
+disk (the spec's anti-goals). The spend guard below bounds the worst case, and
+the watcher destroys a stopped instance on its next tick.
 
 ## One-time setup
 
@@ -19,7 +22,7 @@ only from `master` (a tick dispatched from another branch does nothing), and
 
 1. **Vast account and credit.** Add credit in the Vast console. Do not set up
    auto top-up: the guard below reads the balance, and an empty balance is the
-   backstop.
+   backstop (not a hard floor: see above).
 2. **A restricted API key.** In the Vast console, create a key with only these
    categories: `instance_read`, `instance_write`, `user_read`, `misc` (search
    is `misc`; create and destroy are `instance_write`; listing is
@@ -106,7 +109,8 @@ seen, $0.1711/h (`docs/vast-spike.md`, Part B): three runs of `hours: 16` is
 3 x 32 x 0.1711 = $16.43, so the credit must be at least that, even though
 the runs are expected to cost half. The real `dph` is whatever offer is
 cheapest when it launches, up to `max_dph` in `configs/vast/vast.yaml`
-($0.60); a run waits if nothing is under that.
+($0.60); a run waits if nothing is under that, and the workflow fails once if
+it has waited 6 h.
 
 **Names are global, but only the Vast side enforces it.** The watcher refuses
 a queue name that is done or live in the Kaggle chain. The Kaggle chain does
@@ -132,15 +136,29 @@ rerun. A refused name is reported once, then stays quiet.
   `gh workflow run export.yml`. Export deletes a run's scratch folder only
   on the hourly run **after** its `export.json` is committed, about an hour
   after the export itself, not in the run that exports it.
+- **A run with `export: false` keeps its scratch folder:** export never
+  touches it, so delete the folder `<name>/` of the scratch bucket
+  `HeyLain/deluge-scratch` by hand when you are done with it, on the bucket's
+  page on the Hub, or in Python with this repo's
+  `Scratch("HeyLain/deluge-scratch", HfApi()).delete_run("<name>")`
+  (`deluge/vast/scratch.py`; `HfApi()` reads `HF_TOKEN`).
 - **When it emails you.** A failed `vast` run means something needs you:
   - *Run halted* (two failed sessions in a row without progress, or no GPU
     of the right model on three machines in a row): look at the run's
-    `log.jsonl` in the scratch bucket, fix it, then
-    `gh workflow run vast.yml -f command=resume`.
+    `log.jsonl` in the scratch bucket. A run is pinned to the commit it
+    started at, so a resume reruns the same code: it helps only when the
+    cause was outside the code (the market, a bad host, credit), with
+    `gh workflow run vast.yml -f command=resume`. A fix in the code needs
+    the run renamed and queued again, so that it starts at a commit with the
+    fix.
   - *Stopped with a low balance* (below `low_balance`, $1.00): Vast stopped
     an instance, so every instance is destroyed and the queue is halted. Top
     up, then `-f command=resume`.
   - *Balance too low for the batch*: top up; the next tick retries.
+  - *No offer for 6 h*: a run found no allowed offer for 6 h. The message
+    says whether Vast lists no offers of that GPU at all (a typo in `gpu`?)
+    or how many are over `max_dph` or on machines the run excludes. Said once
+    per wait; the run keeps waiting.
   - *Destroy not confirmed*: an instance is still listed; the next tick
     tries again. If it persists, see the last resort below.
   - *Reads failing for 6 ticks* (about 3 h): Vast or the Hub is down; it
@@ -159,13 +177,20 @@ gh workflow run vast.yml -f command=halt
 This destroys every instance labelled `deluge-` and sets the status to
 halted, so scheduled ticks launch nothing. A halted run keeps its checkpoint
 in scratch; `-f command=resume` carries on from it (a run refuses to start
-from step 0 once it has trained).
+from step 0 once a checkpoint of it has reached scratch).
+
+**Check the halt actually ran.** Runs of the workflow wait for each other
+(concurrency group `vast`), and GitHub keeps only the newest pending one: a
+scheduled tick queued while your halt waits cancels the halt. So after
+dispatching, check with `gh run list --workflow vast.yml` that the halt ran
+rather than showing as cancelled, and dispatch it again if it was cancelled.
 
 **Check the run went green.** If Vast or the scratch bucket could not be read
 when the halt ran, it exits 1 (a red run) with `halt not done: ... dispatch it
-again`. It records the halted status, so nothing new launches, **but it
-destroys nothing**: dispatch the halt again. A `resume` on a failed read also
-exits 1 and changes nothing.
+again`. It records the halted status, so nothing new launches, and each later
+tick that can read destroys what the halt could not; dispatching the halt
+again does it sooner. A `resume` on a failed read also exits 1 and changes
+nothing.
 
 **Last resort,** if the workflow cannot do it:
 ```bash
@@ -193,6 +218,9 @@ in then.** Until then, treat the cost below as an estimate. As arithmetic on
 the table's numbers, the 2.26B-token dev budget (`configs/train/dev.yaml`) at
 the local `A0_scan_only` rate is 2.26e9 / 40,768 / 3600 = 15.4 h, about
 $2.63 at $0.171/h and $4.62 at $0.30/h; on 2xT4 at ~9.5k it would be about 66 h.
+That leaves out bandwidth: a long run moves about 20 GB, up to ~$1.40 on the
+priciest hosts in the market snapshot (`docs/vast-spike.md`), less under
+`max_inet_cost` ($0.01/GB each way).
 `log.jsonl` and `train.csv` record `tokens_per_second` every step: re-derive
 this table from the rented run before sizing a batch.
 
