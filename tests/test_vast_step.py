@@ -50,6 +50,9 @@ def launched(name="a0", session=1, instance_id=101, machine_id=7, dph=0.35,
            "crash_streak": 0, "wrong_gpu": 0, "offline_since": None,
            "exclude_machines": [], "history": history, "halted": False}
     run.update(overrides)
+    if "handed_off" not in overrides:
+        # Ruling 32: as a run that has trained leaves it, once a checkpoint landed.
+        run["handed_off"] = run["last_tokens"] > 0
     return run
 
 
@@ -63,7 +66,7 @@ def released(run, **overrides):
 def waiting(name="a0", session=2, **overrides):
     """A run between sessions: relaunch decided, no instance recorded yet."""
     run = launched(name, session=session - 1, **overrides)
-    return released(run, session=session, first=run["last_tokens"] == 0)
+    return released(run, session=session, first=not run["handed_off"])
 
 
 def halted(name="a0", session=2, **overrides):
@@ -125,7 +128,8 @@ def test_row_1_idle_entries_launch_as_session_1_first():
         "entry": entry("a1", hours=4.9), "session": 1, "first": True,
         "instance_id": None, "machine_id": None, "dph": None, "launched_at": None,
         "limit_hours": 9.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
-        "offline_since": None, "exclude_machines": [], "history": [], "halted": False}
+        "offline_since": None, "exclude_machines": [], "history": [], "halted": False,
+        "handed_off": False}
     assert state["runs"]["a0"]["limit_hours"] == 7.8
 
 
@@ -431,6 +435,63 @@ def test_session_json_of_another_run_id_is_ignored():
     other = {**report(run, DONE, 5000), "run_id": "a0@2026-11-01T00:00:00+00:00"}
     state, actions = tick(state_of(run), sessions={"a0": other})
     assert actions == [Launch("a0")] and state["done"] == []
+
+
+# ---- Ruling 32: `first` follows the handoff, not the tokens -------------------- #
+
+def test_a_crash_before_the_first_checkpoint_relaunches_as_first():
+    # Session 1 trained, then crashed before any checkpoint reached scratch. Scratch
+    # is empty, so the next session must be allowed to start from step 0.
+    run = launched(session=1, instance_id=101)
+    crashed = {**report(run, 1, 13_000_000), "checkpoint": False}
+    state, actions = tick(state_of(run), sessions={"a0": crashed})
+    assert actions == [Launch("a0")]
+    after = state["runs"]["a0"]
+    assert after["session"] == 2 and after["first"] is True
+    assert after["handed_off"] is False
+    assert after["last_tokens"] == 13_000_000 and after["crash_streak"] == 1
+
+
+def test_a_run_that_never_handed_off_resumes_as_first():
+    # The reviewer's scenario A, to the end: halted at MAX_CRASHES without ever
+    # landing a checkpoint, the resume must not demand one.
+    run = halted("a0", session=2, crash_streak=MAX_CRASHES, last_tokens=13_000_000,
+                 handed_off=False)
+    state, actions = tick(state_of(run, status="halted"), command="resume")
+    assert actions == [Launch("a0")]
+    after = state["runs"]["a0"]
+    assert after["session"] == 3 and after["first"] is True
+
+
+def test_a_session_with_a_checkpoint_hands_off():
+    run = launched(session=1, instance_id=101)
+    state, _ = tick(state_of(run), sessions={"a0": report(run, 1, 3000)})
+    after = state["runs"]["a0"]
+    assert after["handed_off"] is True and after["first"] is False
+
+
+def test_a_session_json_without_a_checkpoint_field_counts_as_handed_off():
+    # As in the chain (deluge/chain/step.py): a record without the field hands off.
+    run = launched(session=1, instance_id=101)
+    record = report(run, RESUMABLE, 3000)
+    del record["checkpoint"]
+    state, _ = tick(state_of(run), sessions={"a0": record})
+    after = state["runs"]["a0"]
+    assert after["handed_off"] is True and after["first"] is False
+
+
+def test_handed_off_is_never_cleared():
+    # Session 1 landed a checkpoint; session 2 found no GPU and reports none.
+    run = launched(session=1, instance_id=101)
+    state, _ = tick(state_of(run), sessions={"a0": report(run, RESUMABLE, 3000)})
+    run = state["runs"]["a0"]
+    run.update(instance_id=102, machine_id=8, dph=0.35, launched_at=iso(NOW))
+    no_gpu = {**report(run, NO_GPU, 0), "checkpoint": False}
+    state, actions = tick(state, sessions={"a0": no_gpu})
+    assert actions == [Launch("a0")]
+    after = state["runs"]["a0"]
+    assert after["handed_off"] is True and after["first"] is False
+    assert after["session"] == 3
 
 
 # ---- rows 12-13: leftovers -------------------------------------------------------- #

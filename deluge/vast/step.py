@@ -114,7 +114,9 @@ class _Decision:
     def relaunch(self, run: Run) -> None:
         """Decide the run's next session. The tick gives it an instance."""
         run["session"] += 1
-        run["first"] = not run["last_tokens"] > 0
+        # Ruling 32: only a run with a checkpoint in scratch may refuse step 0. Tokens
+        # are no guide: a session can train and crash before its first upload.
+        run["first"] = not run["handed_off"]
         _release(run)
 
     def halt_run(self, run: Run, why: str) -> None:
@@ -144,6 +146,11 @@ class _Decision:
     # ---- rows 8-11: the session ended, and its session.json says how ------------ #
 
     def settle(self, run: Run, session: Dict[str, Any]) -> None:
+        # Sticky, as the chain's handoff (deluge/chain/step.py): once scratch has held
+        # a checkpoint of this run, a later session's empty record never clears it.
+        # A record without the field counts as true there too.
+        if session.get("checkpoint", True):
+            run["handed_off"] = True
         tokens = session.get("tokens_seen") or 0
         progressed = tokens > run["last_tokens"]
         # Never down (Ruling 14): a session that failed before reaching the run
@@ -258,7 +265,7 @@ class _Decision:
                 "launched_at": None, "limit_hours": 2 * entry["hours"],
                 "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
                 "offline_since": None, "exclude_machines": [], "history": [],
-                "halted": False}
+                "halted": False, "handed_off": False}
 
 
 # ---- the decision ----------------------------------------------------------------- #

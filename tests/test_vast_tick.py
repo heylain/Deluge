@@ -53,6 +53,7 @@ def live_run(name, instance_id, machine_id=7, dph=0.35, session=1, at=NOW - time
            "machine_id": machine_id, "dph": dph, "launched_at": iso(at),
            "limit_hours": 7.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
            "offline_since": None, "exclude_machines": [], "halted": False,
+           "handed_off": session > 1,
            "history": [{"session": session, "instance_id": instance_id,
                         "machine_id": machine_id, "dph": dph, "image": IMAGE,
                         "launched_at": iso(at)}]}
