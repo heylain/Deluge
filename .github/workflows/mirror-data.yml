@@ -1,0 +1,40 @@
+# One-off: copies the Kaggle dataset the runs train on to a private Hugging Face
+# dataset repo (Vast instances read it from there) and creates the private
+# scratch bucket. Dispatch only. See scripts/mirror_data.py.
+name: mirror-data
+
+on:
+  workflow_dispatch:
+    inputs:
+      kaggle:
+        description: "Kaggle dataset to copy"
+        default: heylaine/deluge-long4k
+      hf:
+        description: "Hugging Face dataset repo to write"
+        default: HeyLain/deluge-long4k
+      scratch:
+        description: "Scratch bucket to create (private)"
+        default: HeyLain/deluge-scratch
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "kaggle==2.2.4" "six==1.17.0" "huggingface_hub==1.33.0"
+      - name: Mirror
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          KAGGLE_DATASET: ${{ inputs.kaggle }}
+          HF_REPO: ${{ inputs.hf }}
+          SCRATCH: ${{ inputs.scratch }}
+        run: python scripts/mirror_data.py --kaggle "$KAGGLE_DATASET" --hf "$HF_REPO" --scratch "$SCRATCH"

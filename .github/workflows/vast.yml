@@ -1,0 +1,87 @@
+# The Vast watcher's tick (deluge/vast/tick.py), modelled on chain.yml.
+#
+# Every 30 minutes: read .github/vast/state.json, ask Vast about the labelled
+# instances and the scratch bucket about each live run's session.json, destroy
+# what is done or lost, rent what the queue needs, and commit the state file if
+# it changed. There is no pull_request trigger on purpose: the Vast key must
+# never be reachable from a fork's code.
+name: vast
+
+on:
+  schedule:
+    # Off the chain's minutes (0 and 30), so the two ticks' state commits rarely race.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "tick, resume a halted watcher, or halt: destroy every instance"
+        type: choice
+        options: [tick, resume, halt]
+        default: tick
+
+concurrency:
+  group: vast
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tick:
+    # State lives on master; a tick dispatched from another branch would commit
+    # it there, and the next scheduled tick would rent the same run again.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # ref: master, not the triggering SHA -- a tick queued behind another must
+      # see that tick's state commit, or it rents a second instance. Full history,
+      # as in chain.yml.
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Pinned: deluge/vast/api.py parses this vastai's output (docs/vast-spike.md),
+      # and deluge/vast/scratch.py calls this huggingface_hub's bucket API.
+      - run: pip install -e . "vastai==1.12.0" "huggingface_hub==1.33.0"
+      - id: tick
+        name: Tick
+        # The secrets are env values only, never on a command line: the vastai CLI
+        # reads its key from the environment. The key is the restricted one
+        # (instance_read, instance_write, user_read, misc). HF_TOKEN reads the
+        # scratch bucket; HF_HOST_TOKEN is what instances get.
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HOST_TOKEN: ${{ secrets.HF_HOST_TOKEN }}
+          COMMAND: ${{ inputs.command || 'tick' }}
+        run: |
+          set +e
+          python -m deluge.vast.tick --command "$COMMAND" \
+            --commit "$(git rev-parse HEAD)" --message-file "$RUNNER_TEMP/message"
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+      # Commit even when the tick failed: a halt is recorded before it emails.
+      - name: Commit state
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/message" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/vast/state.json
+            git commit --quiet -F "$RUNNER_TEMP/message"
+            # A human push (or the chain's tick) can land between checkout and
+            # here; the state may record a rented instance, so losing it would
+            # leave that instance to row 12 and rent the run again.
+            for attempt in 1 2 3 4 5; do
+              git pull --rebase --quiet && git push --quiet && exit 0
+              sleep $((attempt * 5))
+            done
+            echo "::error::could not push the vast state after 5 attempts"
+            exit 1
+          fi
+      - name: Fail if the watcher needs attention
+        if: steps.tick.outputs.code != '0'
+        run: exit 1

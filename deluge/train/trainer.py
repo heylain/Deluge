@@ -66,6 +66,7 @@ from ..data import (HELDOUT, PROVENANCE, TOKEN_DTYPE, TokenStream, load_provenan
                     piece_batches)
 from .checkpoint import Checkpointer, seed_everything
 from .config import TrainConfig, load_train_config
+from .env import describe_env
 from .loop import Outcome, TrainLoop, jsonl_logger
 from .monitors import SUBSET_PIECES, EvalAccumulator, SkipCounter
 
@@ -360,6 +361,9 @@ def run(args: argparse.Namespace) -> Outcome:
         if cfg.eval_every_steps is not None:
             eval_fn = lambda: in_run_eval(evaluate)  # noqa: E731
 
+    env = describe_env(args.device, cfg.micro_batch, args.data_parallel)
+    print(f"[train] env torch {env['torch']} cuda {env['cuda']} "
+          f"gpus {env['gpu_count']} {env['gpu_names']} driver {env['driver']}")
     loop = TrainLoop(
         cfg=cfg,
         stream=stream,
@@ -372,6 +376,7 @@ def run(args: argparse.Namespace) -> Outcome:
         log_fn=log,
         eval_fn=eval_fn,
         final_eval_fn=final_eval_fn,
+        env=env,
     )
     return loop.run(seed_dirs=[Path(d) for d in args.resume_from])
 

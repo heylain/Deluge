@@ -87,6 +87,7 @@ class TrainLoop:
         log_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
         eval_fn: Optional[EvalFn] = None,
         final_eval_fn: Optional[EvalFn] = None,
+        env: Optional[Dict[str, Any]] = None,
     ):
         self.cfg = cfg
         self.stream = stream
@@ -98,6 +99,7 @@ class TrainLoop:
         self.log_fn = log_fn or (lambda record: None)
         self.eval_fn = eval_fn
         self.final_eval_fn = final_eval_fn
+        self.env = env
         self.step = 0
         self._stop_reason: Optional[str] = None
 
@@ -163,7 +165,8 @@ class TrainLoop:
         resumed = self.resume(seed_dirs)
         self.log_fn({"event": "start", "step": self.step,
                      "total_steps": cfg.total_steps,
-                     "resumed_from": str(resumed) if resumed else None})
+                     "resumed_from": str(resumed) if resumed else None,
+                     "env": self.env})
 
         started = self.clock()
         deadline = (started + cfg.deadline_minutes * 60

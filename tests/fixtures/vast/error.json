@@ -1,0 +1,13 @@
+{
+ "_note": "stderr of a --raw call that failed; the CLI exits 0 and stdout is empty",
+ "no_login": {
+  "error": true,
+  "status_code": 403,
+  "msg": "This action requires login."
+ },
+ "env_too_long": {
+  "error": true,
+  "status_code": 400,
+  "msg": "invalid env arguments, total length > 32KB"
+ }
+}
