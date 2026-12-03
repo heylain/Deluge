@@ -13,4 +13,13 @@
 #                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
 #   hours:       expected run length, at least 0.25; the limit is 2 x this
 #   export:      true | false: whether the run is exported once it is done
-runs: []
+runs:
+  - name: rehearse-m1-5070ti
+    model: configs/ablations/A0_scan_only.yaml
+    train: configs/train/rehearse.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti          # Vast's gpu_name, as Task 0 saw it
+    num_gpus: 1
+    micro_batch: 2
+    hours: 0.5
+    export: true
