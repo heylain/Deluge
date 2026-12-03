@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/vast.yml"
-SECRETS = {"VAST_API_KEY", "HF_TOKEN", "HF_HOST_TOKEN"}
+SECRETS = {"VAST_API_KEY", "HF_TOKEN", "HF_HOST_TOKEN", "HF_DATA_TOKEN"}
 
 
 def load():
