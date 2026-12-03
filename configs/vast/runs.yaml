@@ -23,3 +23,34 @@ runs:
     micro_batch: 2
     hours: 0.5
     export: true
+
+  # Batch 1 (M1 A0). hours from the rented rate rehearse-m1-5070ti measured,
+  # 21,916 tok/s on A0_scan_only: 5e8 / 21,916 / 3600 = 6.3 h, rounded up. The
+  # transformer was not measured on Vast; 9 assumes it slows like the scan arm.
+  - name: m1-a0-cfc-s1
+    model: configs/ablations/A0_scan_only.yaml
+    train: configs/train/screen.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti
+    num_gpus: 1
+    micro_batch: 2
+    hours: 7
+    export: true
+  - name: m1-a0-cfc-s2
+    model: configs/ablations/A0_scan_only.yaml
+    train: configs/train/screen_seed2.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti
+    num_gpus: 1
+    micro_batch: 2
+    hours: 7
+    export: true
+  - name: m1-a0-xfmr
+    model: configs/ablations/A0_transformer_baseline.yaml
+    train: configs/train/screen.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti
+    num_gpus: 1
+    micro_batch: 2
+    hours: 9
+    export: true
