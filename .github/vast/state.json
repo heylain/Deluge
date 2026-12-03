@@ -1,6 +1,139 @@
 {
   "status": "active",
-  "runs": {},
+  "runs": {
+    "m1-a0-cfc-s1": {
+      "name": "m1-a0-cfc-s1",
+      "run_id": "m1-a0-cfc-s1@2026-12-03T22:23:03+00:00",
+      "commit": "dc70ad9071ec6b22d22f89a0731c8787fb07e76f",
+      "entry": {
+        "model_impl": "deluge.model:build",
+        "name": "m1-a0-cfc-s1",
+        "model": "configs/ablations/A0_scan_only.yaml",
+        "train": "configs/train/screen.yaml",
+        "data": "HeyLain/deluge-long4k:train.bin",
+        "gpu": "RTX 5070 Ti",
+        "num_gpus": 1,
+        "micro_batch": 2,
+        "hours": 7,
+        "export": true
+      },
+      "session": 1,
+      "first": true,
+      "instance_id": 63963296,
+      "machine_id": 28852,
+      "dph": 0.1711111111111111,
+      "launched_at": "2026-12-03T22:23:03+00:00",
+      "limit_hours": 14,
+      "last_tokens": 0,
+      "crash_streak": 0,
+      "wrong_gpu": 0,
+      "offline_since": null,
+      "exclude_machines": [],
+      "history": [
+        {
+          "session": 1,
+          "instance_id": 63963296,
+          "offer_id": 62957295,
+          "machine_id": 28852,
+          "dph": 0.1711111111111111,
+          "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
+          "launched_at": "2026-12-03T22:23:03+00:00"
+        }
+      ],
+      "halted": false,
+      "handed_off": false,
+      "waiting_since": null,
+      "wait_reported": false
+    },
+    "m1-a0-cfc-s2": {
+      "name": "m1-a0-cfc-s2",
+      "run_id": "m1-a0-cfc-s2@2026-12-03T22:23:03+00:00",
+      "commit": "dc70ad9071ec6b22d22f89a0731c8787fb07e76f",
+      "entry": {
+        "model_impl": "deluge.model:build",
+        "name": "m1-a0-cfc-s2",
+        "model": "configs/ablations/A0_scan_only.yaml",
+        "train": "configs/train/screen_seed2.yaml",
+        "data": "HeyLain/deluge-long4k:train.bin",
+        "gpu": "RTX 5070 Ti",
+        "num_gpus": 1,
+        "micro_batch": 2,
+        "hours": 7,
+        "export": true
+      },
+      "session": 1,
+      "first": true,
+      "instance_id": 63963298,
+      "machine_id": 28075,
+      "dph": 0.1711111111111111,
+      "launched_at": "2026-12-03T22:23:03+00:00",
+      "limit_hours": 14,
+      "last_tokens": 0,
+      "crash_streak": 0,
+      "wrong_gpu": 0,
+      "offline_since": null,
+      "exclude_machines": [],
+      "history": [
+        {
+          "session": 1,
+          "instance_id": 63963298,
+          "offer_id": 49263616,
+          "machine_id": 28075,
+          "dph": 0.1711111111111111,
+          "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
+          "launched_at": "2026-12-03T22:23:03+00:00"
+        }
+      ],
+      "halted": false,
+      "handed_off": false,
+      "waiting_since": null,
+      "wait_reported": false
+    },
+    "m1-a0-xfmr": {
+      "name": "m1-a0-xfmr",
+      "run_id": "m1-a0-xfmr@2026-12-03T22:23:03+00:00",
+      "commit": "dc70ad9071ec6b22d22f89a0731c8787fb07e76f",
+      "entry": {
+        "model_impl": "deluge.model:build",
+        "name": "m1-a0-xfmr",
+        "model": "configs/ablations/A0_transformer_baseline.yaml",
+        "train": "configs/train/screen.yaml",
+        "data": "HeyLain/deluge-long4k:train.bin",
+        "gpu": "RTX 5070 Ti",
+        "num_gpus": 1,
+        "micro_batch": 2,
+        "hours": 9,
+        "export": true
+      },
+      "session": 1,
+      "first": true,
+      "instance_id": 63963299,
+      "machine_id": 27960,
+      "dph": 0.1711111111111111,
+      "launched_at": "2026-12-03T22:23:03+00:00",
+      "limit_hours": 18,
+      "last_tokens": 0,
+      "crash_streak": 0,
+      "wrong_gpu": 0,
+      "offline_since": null,
+      "exclude_machines": [],
+      "history": [
+        {
+          "session": 1,
+          "instance_id": 63963299,
+          "offer_id": 52605995,
+          "machine_id": 27960,
+          "dph": 0.1711111111111111,
+          "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
+          "launched_at": "2026-12-03T22:23:03+00:00"
+        }
+      ],
+      "halted": false,
+      "handed_off": false,
+      "waiting_since": null,
+      "wait_reported": false
+    }
+  },
   "done": [
     {
       "name": "rehearse-m1-5070ti",
