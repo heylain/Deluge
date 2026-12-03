@@ -42,7 +42,7 @@ CONFIRM_WAIT_SECONDS = 20
 DEADLINE_MARGIN_MINUTES = 20
 # Every value of these is redacted from what the tick prints and commits (Ruling 35):
 # the repo, its commit messages and its workflow logs are public.
-SECRETS = ("HF_HOST_TOKEN", "HF_TOKEN", "VAST_API_KEY")
+SECRETS = ("HF_HOST_TOKEN", "HF_DATA_TOKEN", "HF_TOKEN", "VAST_API_KEY")
 # A run with no allowed offer for this long is reported, once per wait (Ruling 34):
 # a typo in `gpu` matches nothing and would otherwise wait in silence.
 MAX_OFFER_WAIT_HOURS = 6
@@ -72,11 +72,11 @@ def api_error(state: dict, reason: str) -> Tuple[dict, Optional[Fail]]:
 
 def tick(api: VastCLI, scratch: Scratch, state_path: Path, queue_path: Path,
          chain_state_path: Path, config: dict, now: datetime, command: str,
-         commit: Optional[str], host_token: str, *, repo: str,
+         commit: Optional[str], host_token: str, *, data_token: str, repo: str,
          sleep: Callable[[float], None] = time.sleep) -> Tuple[int, Optional[str]]:
     state_path = Path(state_path)
     state = json.loads(state_path.read_text())
-    work = _Tick(api, scratch, config, now, host_token, repo, sleep)
+    work = _Tick(api, scratch, config, now, host_token, data_token, repo, sleep)
     new = work.run(state, queue_path, chain_state_path, command, commit)
 
     message = None
@@ -93,20 +93,21 @@ class _Tick:
     """One tick's I/O, and what it did: the runs launched, the instances destroyed, the Fails."""
 
     def __init__(self, api, scratch, config: dict, now: datetime, host_token: str,
-                 repo: str, sleep: Callable[[float], None]):
+                 data_token: str, repo: str, sleep: Callable[[float], None]):
         self.api, self.scratch, self.config, self.now = api, scratch, config, now
-        self.host_token, self.repo, self.sleep = host_token, repo, sleep
+        self.host_token, self.data_token = host_token, data_token
+        self.repo, self.sleep = repo, sleep
         self.launched: List[str] = []
         self.destroyed: List[str] = []
         self.fails: List[Fail] = []
 
     def redact(self, text: str) -> str:
-        """Every secret's value as ***: the host token given, and each of SECRETS.
+        """Every secret's value as ***: the two instance tokens given, and each of SECRETS.
 
         Read from the environment at each call, as VastCLI._redact reads its key,
         so no caller can leave one out. Longest first, in case one holds another.
         """
-        values = {self.host_token, *(os.environ.get(var) for var in SECRETS)}
+        values = {self.host_token, self.data_token, *(os.environ.get(var) for var in SECRETS)}
         for value in sorted(filter(None, values), key=len, reverse=True):
             text = text.replace(value, "***")
         return text
@@ -276,7 +277,9 @@ class _Tick:
             boot = render_bootstrap(spec, limit_minutes)
             env = {"DELUGE_BOOT_B64": base64.b64encode(boot.encode()).decode("ascii"),
                    "DELUGE_RUN_B64": encode_spec(spec),
-                   "HF_TOKEN": self.host_token}
+                   # HF_TOKEN is huggingface_hub's default auth: the bucket token. The
+                   # host reads the dataset with HF_DATA_TOKEN, passed explicitly.
+                   "HF_TOKEN": self.host_token, "HF_DATA_TOKEN": self.data_token}
             instance_id = self.api.create(offer.id, self.config["image"],
                                           self.config["disk_gb"],
                                           f"{self.config['label']}-{run['name']}", env,
@@ -352,7 +355,9 @@ def main(argv=None) -> int:
     # Names only: a value is never printed.
     for var, what in (("GITHUB_REPOSITORY", "set by GitHub Actions"),
                       ("HF_TOKEN", "a repo secret: reads the scratch bucket"),
-                      ("HF_HOST_TOKEN", "a repo secret: passed to instances")):
+                      ("HF_HOST_TOKEN", "a repo secret: passed to instances"),
+                      ("HF_DATA_TOKEN", "a repo secret: passed to instances, "
+                                        "reads the dataset")):
         if not os.environ.get(var):
             parser.error(f"{var} is not set ({what})")
     from huggingface_hub import HfApi
@@ -361,7 +366,8 @@ def main(argv=None) -> int:
     scratch = Scratch(config["scratch_bucket"], HfApi(token=os.environ["HF_TOKEN"]))
     code, message = tick(VastCLI(), scratch, args.state, args.queue, args.chain_state,
                          config, datetime.now(timezone.utc), args.command, args.commit,
-                         os.environ["HF_HOST_TOKEN"], repo=os.environ["GITHUB_REPOSITORY"])
+                         os.environ["HF_HOST_TOKEN"], data_token=os.environ["HF_DATA_TOKEN"],
+                         repo=os.environ["GITHUB_REPOSITORY"])
     if message:
         print(message)
         if args.message_file:

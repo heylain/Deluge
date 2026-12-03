@@ -23,6 +23,7 @@ NOW = datetime(2026, 12, 2, 12, 7, tzinfo=timezone.utc)
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPO = "heylain/Deluge"
 TOKEN = "hf_hostTokenThatMustNeverLeak0123456789"
+DATA_TOKEN = "hf_dataTokenThatMustNeverLeak9876543210"
 IMAGE = "pytorch/pytorch@sha256:" + "9" * 64
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = {"label": "deluge", "image": IMAGE, "disk_gb": 40, "max_dph": 0.60,
@@ -166,7 +167,7 @@ def run_tick(files, vast, scratch=None, command="tick", now=NOW, sleeps=None):
     state, queue, chain = files
     sleep = sleeps.append if sleeps is not None else (lambda seconds: None)
     return tick(vast, scratch or FakeScratch(), state, queue, chain, CONFIG, now, command,
-                COMMIT, TOKEN, repo=REPO, sleep=sleep)
+                COMMIT, TOKEN, data_token=DATA_TOKEN, repo=REPO, sleep=sleep)
 
 
 # ---- launches -------------------------------------------------------------------- #
@@ -364,11 +365,13 @@ def test_host_token_goes_in_env_not_in_spec(files, capsys):
     vast = FakeVast(offers=[offer(21, 0.25, 28078)])
     _, message = run_tick(files, vast)
     env = vast.created[0]["env"]
-    assert set(env) == {"DELUGE_BOOT_B64", "DELUGE_RUN_B64", "HF_TOKEN"}
+    assert set(env) == {"DELUGE_BOOT_B64", "DELUGE_RUN_B64", "HF_TOKEN", "HF_DATA_TOKEN"}
     assert env["HF_TOKEN"] == TOKEN
+    assert env["HF_DATA_TOKEN"] == DATA_TOKEN
     spec = decode_spec(env["DELUGE_RUN_B64"])
     boot = base64.b64decode(env["DELUGE_BOOT_B64"]).decode()
-    assert TOKEN not in json.dumps(spec) and TOKEN not in boot
+    for token in (TOKEN, DATA_TOKEN):
+        assert token not in json.dumps(spec) and token not in boot
     run = read_state(files)["runs"]["a0"]
     assert spec == {
         "run": {**entry("a0"), "model_impl": "deluge.model:build", "commit": COMMIT,
@@ -378,16 +381,18 @@ def test_host_token_goes_in_env_not_in_spec(files, capsys):
         "machine_id": 28078, "upload_minutes": 30, "deadline_minutes": 7.8 * 60 - 20}
     assert "timeout --kill-after=5m 468m" in boot      # limit_hours x 60
     out = capsys.readouterr()
-    assert TOKEN not in out.out + out.err + message + files[0].read_text()
+    for token in (TOKEN, DATA_TOKEN):
+        assert token not in out.out + out.err + message + files[0].read_text()
 
 
-def test_host_token_never_printed_from_a_create_error(files, capsys):
+@pytest.mark.parametrize("name, token", [("HF_TOKEN", TOKEN), ("HF_DATA_TOKEN", DATA_TOKEN)])
+def test_host_token_never_printed_from_a_create_error(files, capsys, name, token):
     write_queue(files, entry("a0"))
     vast = FakeVast(offers=[offer(21, 0.25, 2)],
-                    create_error=VastError(f"vastai create instance exited 1: -e HF_TOKEN={TOKEN}"))
+                    create_error=VastError(f"vastai create instance exited 1: -e {name}={token}"))
     code, message = run_tick(files, vast)
     out = capsys.readouterr()
-    assert code == 1 and TOKEN not in out.out + out.err + (message or "")
+    assert code == 1 and token not in out.out + out.err + (message or "")
 
 
 def test_synthetic_run_has_no_data_repo(files):
@@ -465,7 +470,7 @@ def test_destroy_confirmed_on_a_later_listing(files):
 
     state, queue, chain = files
     code, _ = tick(vast, FakeScratch(), state, queue, chain, CONFIG, NOW, "tick", COMMIT,
-                   TOKEN, repo=REPO, sleep=sleep)
+                   TOKEN, data_token=DATA_TOKEN, repo=REPO, sleep=sleep)
     assert code == 0 and sleeps == [20] and vast.listings == 3
 
 
@@ -553,6 +558,7 @@ def test_read_errors_never_leak_a_secret(files, capsys, monkeypatch, command, se
     monkeypatch.setenv("HF_TOKEN", READER)
     monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
+    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
     run = live_run("a0", 101)
     write_state(files, run, api_errors=MAX_API_ERRORS - 1)    # this read's Fail is in it
     vast = FakeVast(instances=[instance_of(run)], read_error=vast_error)
@@ -626,16 +632,19 @@ def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, c
     monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
     monkeypatch.setenv("HF_TOKEN", "hf_readerToken")
     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
+    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
     message_file = tmp_path / "message"
     code = tick_module.main(["--state", str(state), "--queue", str(queue),
                              "--config", str(config), "--chain-state", str(chain),
                              "--commit", COMMIT, "--message-file", str(message_file)])
     assert code == 0 and hub_tokens == ["hf_readerToken"]
     assert vast.created[0]["env"]["HF_TOKEN"] == TOKEN
+    assert vast.created[0]["env"]["HF_DATA_TOKEN"] == DATA_TOKEN
     assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["repo"] == REPO
     assert message_file.read_text().startswith("vast: launched a0")
     out = capsys.readouterr()
-    assert TOKEN not in out.out + out.err and "hf_readerToken" not in out.out + out.err
+    assert TOKEN not in out.out + out.err and DATA_TOKEN not in out.out + out.err
+    assert "hf_readerToken" not in out.out + out.err
 
 
 def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatch, capsys):
@@ -652,6 +661,7 @@ def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatc
     monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
     monkeypatch.setenv("HF_TOKEN", READER)
     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
+    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
     monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
     message_file = tmp_path / "message"
     code = tick_module.main(["--state", str(state), "--queue", str(queue),
@@ -663,9 +673,10 @@ def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatc
         assert READER not in text and VAST_KEY not in text
 
 
-@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"])
+@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN",
+                                     "HF_DATA_TOKEN"])
 def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, missing):
-    for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"):
+    for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN", "HF_DATA_TOKEN"):
         monkeypatch.setenv(var, REPO if var == "GITHUB_REPOSITORY" else TOKEN)
     monkeypatch.delenv(missing)
     with pytest.raises(SystemExit):

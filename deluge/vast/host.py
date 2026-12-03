@@ -90,8 +90,11 @@ def gpu_matches(name: str, gpu: str) -> bool:
 
 
 def hf_download(repo: str, filename: str, dest: Path) -> None:
-    from huggingface_hub import hf_hub_download   # reads HF_TOKEN from the environment
-    hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest)
+    from huggingface_hub import hf_hub_download
+    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write).
+    # A KeyError, before any download, if it is missing.
+    hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest,
+                    token=os.environ["HF_DATA_TOKEN"])
 
 
 def sha256(path: Path) -> str:

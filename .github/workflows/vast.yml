@@ -52,11 +52,13 @@ jobs:
         # The secrets are env values only, never on a command line: the vastai CLI
         # reads its key from the environment. The key is the restricted one
         # (instance_read, instance_write, user_read, misc). HF_TOKEN reads the
-        # scratch bucket; HF_HOST_TOKEN is what instances get.
+        # scratch bucket; HF_HOST_TOKEN (bucket read/write) and HF_DATA_TOKEN
+        # (dataset read-only) are the two tokens instances get.
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_HOST_TOKEN: ${{ secrets.HF_HOST_TOKEN }}
+          HF_DATA_TOKEN: ${{ secrets.HF_DATA_TOKEN }}
           COMMAND: ${{ inputs.command || 'tick' }}
         run: |
           set +e

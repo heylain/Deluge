@@ -445,10 +445,25 @@ def test_synthetic_data_skips_the_download(tmp_path, hub):
 
 
 def test_data_comes_from_the_dataset_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATA_TOKEN", "hf_dataToken")
+    monkeypatch.setenv("HF_TOKEN", "hf_bucketToken")
     calls = []
     fake = types.ModuleType("huggingface_hub")
     fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
     host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
     assert calls == [{"repo_id": "HeyLain/deluge-long4k", "repo_type": "dataset",
-                      "filename": "train.bin", "local_dir": tmp_path}]
+                      "filename": "train.bin", "local_dir": tmp_path,
+                      "token": "hf_dataToken"}]
+
+
+def test_data_never_falls_back_to_the_bucket_token(tmp_path, monkeypatch):
+    calls = []
+    fake = types.ModuleType("huggingface_hub")
+    fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "hf_bucketToken")
+    with pytest.raises(KeyError):
+        host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
+    assert calls == []

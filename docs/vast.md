@@ -44,21 +44,32 @@ only from `master` (a tick dispatched from another branch does nothing), and
    private scratch bucket `HeyLain/deluge-scratch`. Dispatch only; the three
    inputs (`kaggle`, `hf`, `scratch`) have those defaults. Do it before step 4:
    the Hub's token page can only pick the dataset once it exists.
-4. **The instances' token, `HF_HOST_TOKEN`.** This is the only secret an
-   instance receives, so scope it narrowly. On the Hub's token page make a
-   **fine-grained** token with, under repository permissions:
-   - `HeyLain/deluge-scratch` (the bucket): read and write;
-   - `HeyLain/deluge-long4k` (the dataset): read;
-   - nothing account-wide.
+4. **The instances' two tokens, `HF_HOST_TOKEN` and `HF_DATA_TOKEN`.** These
+   are the only Hugging Face secrets an instance receives, so scope each
+   narrowly. The Hub's token form applies one set of repository permissions to
+   every repo selected, so one token cannot both write the bucket and only
+   read the dataset: a host that could write the dataset repo could replace
+   the training data together with its `checksums.json`. Make two
+   **fine-grained** tokens on the Hub's token page, each with nothing
+   account-wide:
+   - `HF_HOST_TOKEN`: repository permissions on `HeyLain/deluge-scratch` (the
+     bucket) only, read and write. The instance gets it as `HF_TOKEN`, and
+     uploads checkpoints with it;
+   - `HF_DATA_TOKEN`: repository permissions on `HeyLain/deluge-long4k` (the
+     dataset) only, "Read contents of selected repos" and nothing else. The
+     instance downloads the dataset with it, and never falls back to
+     `HF_TOKEN`.
 
-   A token scoped like this was refused outside its scope in the spike (V8 in
-   `docs/vast-spike.md`); a single token holding both a bucket and a dataset
-   is the one thing the spike did not test, so check the real token before
-   trusting it: `whoami` should list exactly those two entries and empty
-   global permissions. Then:
+   Check each token before trusting it: `whoami`'s scoped list must hold
+   exactly its one repo with the permissions above (plus the `user` entry with
+   no permissions, which the Hub always lists) and empty global permissions.
+   Print only the scopes, never the token. Then, for each:
    ```bash
    gh secret set HF_HOST_TOKEN
+   gh secret set HF_DATA_TOKEN
    ```
+   (`gh secret set` asks for the value on the terminal, so it is never on a
+   command line.)
 5. **Already in place** from the Kaggle side: `HF_TOKEN` (the watcher and the
    exporter read the scratch bucket with it) and the export setup in
    `docs/kaggle.md` ("Results and checkpoints").

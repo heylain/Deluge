@@ -1,7 +1,7 @@
 """What a Vast instance runs: a fixed entrypoint, the bootstrap script, and the run spec.
 
 The tick creates each instance in args mode with `bash -c ENTRYPOINT` and the
-env `{DELUGE_BOOT_B64, DELUGE_RUN_B64, HF_TOKEN}`. ENTRYPOINT decodes
+env `{DELUGE_BOOT_B64, DELUGE_RUN_B64, HF_TOKEN, HF_DATA_TOKEN}`. ENTRYPOINT decodes
 DELUGE_BOOT_B64 (render_bootstrap's script) and execs it as PID 1. The script
 installs the repo at the pinned commit and runs `python3 -m deluge.vast.host`,
 which decodes DELUGE_RUN_B64 (encode_spec's). Every Vast behaviour the script
@@ -17,7 +17,8 @@ relies on was observed in Task 0 (docs/vast-spike.md):
   foreground child returns (V5), so the work runs in the background.
 
 Nothing here prints a secret: no `set -x`, and no listing of the environment.
-HF_TOKEN is its own env var and is never in the spec.
+HF_TOKEN (the bucket) and HF_DATA_TOKEN (the dataset, read-only) are their own
+env vars and are never in the spec.
 """
 
 import base64
