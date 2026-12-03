@@ -222,16 +222,28 @@ The CLI reads `VAST_API_KEY` from the environment.
 | 5070 Ti, `A0_transformer_baseline` | 31,680 | | same |
 | Kaggle 2xT4, `A0_scan_only` | ~9.5k | free tier | batch 0, `docs/results/runs/rehearse-m1/train.csv` (median of 80 steps; 6.4k to 10.6k, warm-up included) |
 | Vast RTX 5070 Ti, rented | | 0.171 to 0.30 | `docs/vast-spike.md`, market snapshot 2026-12-01: 17 of 23 verified single-GPU offers; the rest 0.41 to 1.49; includes 40 GB disk; bandwidth on top at $2.6 to 80/TB |
+| Vast RTX 5070 Ti, rented, `A0_scan_only` | 21,916 | 0.171 | `rehearse-m1-5070ti`, `docs/results/runs/rehearse-m1-5070ti/train.csv` (median of 80 steps; 21.7k to 21.9k after step 10), machine 30010, 2026-12-03 |
 
-The 5070 Ti rates are from the owner's own card, not a rented one: **a rented
-5070 Ti's rate is confirmed by Task 12's `rehearse-m1-5070ti` run and filled
-in then.** Until then, treat the cost below as an estimate. As arithmetic on
-the table's numbers, the 2.26B-token dev budget (`configs/train/dev.yaml`) at
-the local `A0_scan_only` rate is 2.26e9 / 40,768 / 3600 = 15.4 h, about
-$2.63 at $0.171/h and $4.62 at $0.30/h; on 2xT4 at ~9.5k it would be about 66 h.
-That leaves out bandwidth: a long run moves about 20 GB, up to ~$1.40 on the
-priciest hosts in the market snapshot (`docs/vast-spike.md`), less under
-`max_inet_cost` ($0.01/GB each way).
+**A rented 5070 Ti ran `A0_scan_only` at 54% of the owner's card** (21,916
+against 40,768 tok/s), at the same peak memory (11.78 GiB reserved). That is one
+host. Its CPU is a Xeon E5-1650 v3 (Haswell, 2014, 3 effective cores) and its
+GPU is capped at 250 W. The owner's machine has an i7-14700KF and a 300 W cap.
+A likely cause, not verified: the scan's inter-chunk loop
+(`deluge/kernels/head_scan.py`) launches many small kernels per layer, so a
+step's time follows the host CPU's single-thread speed. If so, the rate varies
+with each host's CPU, and the arms without a scan (conv, transformer) lose
+less. Re-measure each arm from its first rented run.
+
+What the rehearsal cost: $0.109 for 0.51 h of GPU (`show invoices-v1
+--charges`). That is GPU $0.082 at $0.160/h, disk $0.006, and bandwidth $0.021
+(4.8 GB down, 0.4 GB up). As arithmetic at the rented rate, a 500M-token
+screening arm is 5e8 / 21,916 / 3600 = 6.3 h of training, about $1.08 at
+$0.171/h. The 2.26B-token dev budget (`configs/train/dev.yaml`) is 28.6 h,
+about $4.90 at $0.171/h and $8.59 at $0.30/h. On 2xT4 at ~9.5k it would be
+about 66 h. Those figures leave out bandwidth. A long run moves about 20 GB,
+which costs up to ~$1.40 on the priciest hosts in the market snapshot
+(`docs/vast-spike.md`) and less under `max_inet_cost` ($0.01/GB each way).
+They also leave out evals: after the last step, the eval and the final eval took 6.4 min.
 `log.jsonl` and `train.csv` record `tokens_per_second` every step: re-derive
 this table from the rented run before sizing a batch.
 
