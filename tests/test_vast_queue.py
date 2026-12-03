@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from deluge.config import ConfigError
+from deluge.config import ConfigError, load_model_config
+from deluge.train.config import load_train_config
 from deluge.vast.queue import load_config, load_queue
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -173,8 +174,12 @@ def test_config_types_are_checked(tmp_path):
         load_config(path)
 
 
-def test_shipped_files_load():
-    assert load_queue(ROOT / "configs/vast/runs.yaml") == []
+def test_shipped_files_load_and_queued_configs_parse():
+    # As the chain's queue test: a wrong path in runs.yaml must fail here, not on
+    # a rented instance.
+    for run in load_queue(ROOT / "configs/vast/runs.yaml"):
+        load_model_config(ROOT / run["model"])
+        load_train_config(ROOT / run["train"])
     assert load_config(ROOT / "configs/vast/vast.yaml")
 
 
