@@ -1,34 +1,20 @@
 {
   "status": "active",
-  "runs": {
-    "rehearse-m1-5070ti": {
+  "runs": {},
+  "done": [
+    {
       "name": "rehearse-m1-5070ti",
       "run_id": "rehearse-m1-5070ti@2026-12-03T13:11:28+00:00",
       "commit": "2d73dd9a51a79ce5336d0fef8b724f22218e0e09",
-      "entry": {
-        "model_impl": "deluge.model:build",
-        "name": "rehearse-m1-5070ti",
-        "model": "configs/ablations/A0_scan_only.yaml",
-        "train": "configs/train/rehearse.yaml",
-        "data": "HeyLain/deluge-long4k:train.bin",
-        "gpu": "RTX 5070 Ti",
-        "num_gpus": 1,
-        "micro_batch": 2,
-        "hours": 0.5,
-        "export": true
-      },
-      "session": 1,
-      "first": true,
+      "sessions": 1,
+      "finished": "2026-12-03T22:04:42+00:00",
+      "export": true,
+      "platform": "vast",
       "instance_id": 63890103,
       "machine_id": 30010,
       "dph": 0.1711111111111111,
-      "launched_at": "2026-12-03T13:17:29+00:00",
-      "limit_hours": 1.0,
-      "last_tokens": 0,
-      "crash_streak": 0,
-      "wrong_gpu": 0,
-      "offline_since": null,
-      "exclude_machines": [],
+      "gpu": "RTX 5070 Ti",
+      "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
       "history": [
         {
           "session": 1,
@@ -39,12 +25,7 @@
           "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
           "launched_at": "2026-12-03T13:17:29+00:00"
         }
-      ],
-      "halted": false,
-      "handed_off": false,
-      "waiting_since": null,
-      "wait_reported": false
+      ]
     }
-  },
-  "done": []
+  ]
 }
