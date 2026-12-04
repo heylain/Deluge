@@ -7,22 +7,28 @@ has a TIMEOUT; one that runs out counts as a failed call.
 """
 
 import json
+import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from . import STATE
-from .step import State, initial_state
+from .step import State, initial_state, set_alert
 
 ROUNDS = 5
 TIMEOUT = 120           # seconds for any git call: a hung network is a failure
+UNREADABLE = "state file unreadable; started from an empty state"
 
 
 class Clone:
-    def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep):
+    def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep,
+                 now=lambda: datetime.now(timezone.utc)):
         self.path = Path(path)
         self._run = run_cmd
         self._sleep = sleep
+        self._now = now
 
     def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
         cmd = ["git", *args]
@@ -70,17 +76,41 @@ class Clone:
         return self._pull() == "ok"
 
     def head(self) -> str:
-        return self._git("rev-parse", "HEAD").stdout.strip()
+        """origin/master's commit, the one a run is pinned to. Not HEAD: HEAD can be
+        the runner's own unpushed state commit, which a rebase or a conflict reset
+        replaces, so origin would never have it. The code and the queue are the
+        same at both: the runner's commits touch only the state file."""
+        return self._git("rev-parse", "origin/master").stdout.strip()
+
+    @staticmethod
+    def _parse(text: str) -> Optional[State]:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        return {**initial_state(), **data} if isinstance(data, dict) else None
 
     def read_state(self) -> State:
+        """The working copy's state; a missing file is a fresh start. An unreadable
+        one (a write cut short, a hand-edit typo) falls back to HEAD's, then
+        origin/master's; only if all fail, an empty state with an alert, so the
+        public `done` history is never replaced in silence."""
         f = self.path / STATE
         try:
-            data = json.loads(f.read_text())
-        except (OSError, ValueError):
+            text = f.read_text()
+        except FileNotFoundError:
             return initial_state()
-        if not isinstance(data, dict):
-            return initial_state()
-        return {**initial_state(), **data}
+        except OSError:
+            text = ""
+        state = self._parse(text)
+        for ref in ("HEAD", "origin/master"):
+            if state is not None:
+                return state
+            shown = self._git("show", f"{ref}:{STATE.as_posix()}")
+            state = self._parse(shown.stdout) if shown.returncode == 0 else None
+        if state is not None:
+            return state
+        return set_alert(initial_state(), UNREADABLE, self._now())
 
     def worktree(self, commit: str, dest: Path) -> Path:
         dest = Path(dest)
@@ -99,10 +129,19 @@ class Clone:
     def _commit_state(self, text: str, message: str) -> bool:
         f = self.path / STATE
         path = str(STATE)
+        tmp = f.with_name(f".{f.name}.tmp")
         try:
+            # atomic: a power cut mid-write leaves the old file, never half a new one
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(text)
+            tmp.write_text(text)
+            with open(tmp, "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(tmp, f)
         except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             return False
         # -f: the file is ours even if a .gitignore rule would match it.
         if self._git("add", "-f", "--", path).returncode == 0:

@@ -82,9 +82,12 @@ class FakeClone:
         self.fail_pushes = False
         self.pulls = 0
         self.worktrees = []             # the commit of every worktree() call
+        self.upstream = None            # a state pushed to master by hand: the next pull lands it
 
     def pull(self):
         self.pulls += 1
+        if self.upstream is not None:
+            self.state, self.upstream = self.upstream, None
         return True
 
     def head(self):
@@ -671,3 +674,13 @@ def test_a_stop_reaches_the_trainer_once_however_it_arrives(world, arrives):
     assert proc.calls == (2 if arrives == "during training" else 1)
     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
     assert state["status"] == "stopped" and state["run"]["crash_streak"] == 0
+
+
+def test_a_state_edit_pushed_while_stopped_survives_the_next_start(world):
+    world.queue()
+    world.clone.state = {**initial_state(), "status": "stopped",
+                         "alert": {"message": "old news", "time": iso(-5)}}
+    world.clone.upstream = {**world.clone.state, "alert": None, "skipped": ["x"]}
+    world.run()
+    [first] = pushed(world, "runner started")
+    assert first["alert"] is None and first["skipped"] == ["x"]

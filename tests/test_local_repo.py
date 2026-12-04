@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -226,3 +227,84 @@ def test_a_fresh_index_lock_is_left_alone(repos):
     lock = _index_lock(repos["runner"], 0)
     repos["clone"].pull()
     assert lock.exists()
+
+
+T = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+UNREADABLE = "state file unreadable; started from an empty state"
+
+
+def test_head_is_origins_master_not_an_unpushed_state_commit(repos):
+    runner, human, origin, clone = repos["runner"], repos["human"], repos["origin"], repos["clone"]
+    gone = repos["tmp"] / "away.git"
+    origin.rename(gone)
+    assert clone.push_state({**initial_state(), "status": "running"}, "one") is False
+    gone.rename(origin)
+    local = git(runner, "rev-parse", "HEAD")            # the runner's unpushed state commit
+    pinned = clone.head()
+    assert pinned != local and pinned == git(origin, "rev-parse", "master")
+    (human / "queue.txt").write_text("r2\n")            # a phone pushes meanwhile: a rebase
+    git(human, "add", "queue.txt")
+    git(human, "commit", "-m", "queue r2")
+    git(human, "push", "origin", "master")
+    assert clone.push_state({**initial_state(), "status": "stopped"}, "two") is True
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", pinned, "master"],
+                          cwd=origin).returncode == 0
+    # HEAD's commit was rewritten by the rebase: origin never received it
+    assert subprocess.run(["git", "cat-file", "-e", f"{local}^{{commit}}"],
+                          cwd=origin, capture_output=True).returncode != 0
+
+
+def _commit_state_text(path, text):
+    (path / STATE).parent.mkdir(parents=True, exist_ok=True)
+    (path / STATE).write_text(text)
+    git(path, "add", "-f", str(STATE))
+    git(path, "commit", "-m", "state")
+
+
+def test_an_unreadable_state_file_falls_back_to_head(repos):
+    runner, clone = repos["runner"], repos["clone"]
+    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}]}
+    assert clone.push_state(good, "one") is True
+    (runner / STATE).write_text('{"status": "runn')        # truncated by a power cut
+    assert clone.read_state() == good
+
+
+def test_an_unreadable_state_at_head_falls_back_to_origin(repos):
+    runner, clone = repos["runner"], repos["clone"]
+    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}]}
+    assert clone.push_state(good, "one") is True
+    _commit_state_text(runner, '{"status": ')                # a typo, committed, not pushed
+    assert clone.read_state() == good
+
+
+def test_a_state_unreadable_everywhere_starts_empty_with_an_alert(repos):
+    runner = repos["runner"]
+    (runner / STATE).parent.mkdir(parents=True)
+    (runner / STATE).write_text("[1, 2")                     # neither HEAD nor origin has one
+    clone = Clone(runner, sleep=lambda s: None, now=lambda: T)
+    state = clone.read_state()
+    assert state["alert"] == {"message": UNREADABLE, "time": T.isoformat(timespec="seconds")}
+    assert {**state, "alert": None, "updated": None} == initial_state()
+
+    _commit_state_text(runner, "[1, 2]")                     # JSON, but not an object
+    git(runner, "push", "origin", "master")
+    assert clone.read_state()["alert"]["message"] == UNREADABLE
+
+
+def test_a_missing_state_file_is_a_fresh_start_without_an_alert(repos):
+    assert repos["clone"].read_state() == initial_state()
+
+
+def test_the_state_is_written_atomically(repos, monkeypatch):
+    runner, clone = repos["runner"], repos["clone"]
+    good = {**initial_state(), "status": "stopped"}
+    assert clone.push_state(good, "one") is True
+    before = (runner / STATE).read_text()
+
+    def boom(src, dst):
+        raise OSError("power cut")
+
+    monkeypatch.setattr(os, "replace", boom)
+    assert clone.push_state({**good, "status": "running"}, "two") is False
+    assert (runner / STATE).read_text() == before
+    assert sorted(p.name for p in (runner / STATE).parent.iterdir()) == [STATE.name]

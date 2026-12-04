@@ -100,6 +100,9 @@ class Runner:
 
     def run(self) -> int:
         self.home.mkdir(parents=True, exist_ok=True)
+        # pull first: a state edited on master while the runner was stopped is kept
+        if not self.clone.pull():
+            log("pull failed; reading the local copy of the state")
         self.state = step.note_start(self.clone.read_state(), self.now())
         self._push("runner started")
         while not self._stop:
