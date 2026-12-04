@@ -7,6 +7,7 @@ process (`systemd-inhibit ... sleep infinity`) ended after the trainer exits.
 import os
 import signal
 import subprocess
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -30,6 +31,7 @@ class TrainProcess:
         self.trainer: Optional[subprocess.Popen] = None
         self.holder: Optional[subprocess.Popen] = None
         self._log = None
+        self._signalled = threading.Lock()  # taken by the one SIGTERM, never released
 
     def start(self) -> None:
         # the log first: if it cannot be opened, no holder exists to leak
@@ -68,13 +70,23 @@ class TrainProcess:
         return None if self.trainer is None else self.trainer.poll()
 
     def stop(self) -> None:
-        """SIGTERM to the trainer's pid only: its own handler saves, and a group
-        signal could kill helpers (ptxas during Triton JIT) mid-save."""
-        if self.trainer is not None and self.trainer.poll() is None:
-            try:
-                self.trainer.send_signal(signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        """SIGTERM to the trainer's pid only, and at most once.
+
+        Its pid only: its own handler saves, and a group signal could kill
+        helpers (ptxas during Triton JIT) mid-save. Once only: deluge.train puts
+        back the default SIGTERM action before its stop-point save, so a second
+        one would kill it mid-save. The once-check is a non-blocking acquire, a
+        single call, so a signal handler calling stop() while the loop is inside
+        stop() still sends one SIGTERM.
+        """
+        if self.trainer is None or self.trainer.poll() is not None:
+            return
+        if not self._signalled.acquire(blocking=False):
+            return
+        try:
+            self.trainer.send_signal(signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     def wait(self) -> int:
         code = self.trainer.wait()

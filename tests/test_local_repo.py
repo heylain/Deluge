@@ -1,10 +1,12 @@
 import json
+import os
 import subprocess
+import time
 
 import pytest
 
 from deluge.local import STATE
-from deluge.local.repo import Clone
+from deluge.local.repo import TIMEOUT, Clone
 from deluge.local.step import initial_state
 
 
@@ -195,3 +197,32 @@ def test_a_hung_git_is_a_failure_never_a_raise(repos):
     assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is False
     assert set(timeouts) == {120}
     assert git(repos["runner"], "log", "-1", "--format=%s") == "local: heartbeat"
+
+
+def _index_lock(clone_path, age_seconds):
+    lock = clone_path / ".git" / "index.lock"
+    lock.write_text("")
+    then = time.time() - age_seconds
+    os.utime(lock, (then, then))
+    return lock
+
+
+def test_a_stale_index_lock_is_cleared(repos):
+    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+    (human / "queue.txt").write_text("r1\n")                # a run queued from a phone
+    git(human, "add", "queue.txt")
+    git(human, "commit", "-m", "queue r1")
+    git(human, "push", "origin", "master")
+    lock = _index_lock(runner, TIMEOUT + 60)                # left by a git killed at TIMEOUT
+    assert clone.pull() is True
+    assert not lock.exists() and (runner / "queue.txt").exists()
+    lock = _index_lock(runner, TIMEOUT + 60)
+    assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is True
+    assert not lock.exists()
+    assert git(repos["origin"], "log", "-1", "--format=%s", "master") == "local: heartbeat"
+
+
+def test_a_fresh_index_lock_is_left_alone(repos):
+    lock = _index_lock(repos["runner"], 0)
+    repos["clone"].pull()
+    assert lock.exists()

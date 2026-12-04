@@ -24,6 +24,7 @@ T0 = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
 C1 = "c1" + "0" * 38
 C2 = "c2" + "0" * 38
 TOKENS = 262_144                    # per step
+SAVE = timedelta(seconds=45)        # a stopped trainer's stop-point save
 TREE = ("configs/m.yaml", "configs/t.yaml", "deluge/__init__.py")
 HANDOFF = {"final_eval.json", "log.jsonl", "provenance.json", "step-000000080.pt"}
 
@@ -153,7 +154,9 @@ class FakeProcess:
         self.script = scripts.pop(0) if scripts else Script()
         self.inhibited = False
         self.began = False
-        self.stops = 0
+        self.calls = 0                  # stop() calls
+        self.signals = 0                # SIGTERMs delivered: at most one (TrainProcess.stop)
+        self.saved_at = None            # when a stopped trainer exits
         self.commit = None
 
     def start(self):
@@ -161,6 +164,8 @@ class FakeProcess:
         if s.start_error is not None:
             raise s.start_error
         self.began = True
+        if self.world.on_start:
+            self.world.on_start()
         self.commit = (self.cwd / "COMMIT").read_text()
         self.ends = self.world.clock.now() + timedelta(hours=s.hours)
         self.inhibited = s.inhibited
@@ -173,14 +178,20 @@ class FakeProcess:
             (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
 
     def poll(self):
-        if self.stops:
-            return 2
-        return None if self.world.clock.now() < self.ends else self.script.code
+        now = self.world.clock.now()
+        if self.saved_at is not None:
+            return 2 if now >= self.saved_at else None
+        return None if now < self.ends else self.script.code
 
     def stop(self):
-        self.stops += 1
+        self.calls += 1
+        if self.poll() is None and not self.signals:
+            self.signals += 1
+            self.saved_at = self.world.clock.now() + SAVE
 
     def wait(self):
+        if self.saved_at is not None:               # blocks while it saves
+            self.world.clock.t = max(self.world.clock.t, self.saved_at)
         code = self.poll()
         assert code is not None, "wait() on a trainer still running and never stopped"
         if code == 0 and self.script.final:
@@ -202,6 +213,7 @@ class World:
         self.fetches = []
         self.fetch_errors = []
         self.on_fetch = None
+        self.on_start = None            # called inside the trainer's start()
         self.deluge_at = None           # import_check's answer; None: in the worktree
         self.hooks = {"idle": self.stop}    # push message -> called after it
         self.runner = None
@@ -307,7 +319,7 @@ def test_a_stop_during_training_is_resumed_on_the_pinned_commit(world):
     state = world.run()
     assert state["status"] == "stopped"
     assert messages(world)[-1] == "stopped r1"
-    assert world.procs[0].stops == 1
+    assert world.procs[0].signals == 1
     assert state["run"]["crash_streak"] == 0
     assert state["run"]["checkpoint"] == "step-000000040.pt"
     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
@@ -633,7 +645,7 @@ def test_a_stop_during_a_heartbeat_upload_reaches_the_trainer_at_once(world):
 
     def stop_mid_upload():
         world.stop()                                # SIGTERM to the runner
-        seen.append(world.procs[-1].stops)
+        seen.append(world.procs[-1].signals)
 
     world.clock.at(2, lambda: setattr(world.scratch, "on_upload", stop_mid_upload))
     world.hooks = {}
@@ -642,3 +654,20 @@ def test_a_stop_during_a_heartbeat_upload_reaches_the_trainer_at_once(world):
     assert state["status"] == "stopped" and state["run"]["name"] == "r2"
     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
     assert messages(world)[-1] == "stopped r2"
+
+
+@pytest.mark.parametrize("arrives", ["during training", "while the trainer starts"])
+def test_a_stop_reaches_the_trainer_once_however_it_arrives(world, arrives):
+    world.scripts["r1"] = [Script(hours=10)]
+    world.hooks = {}
+    if arrives == "during training":
+        world.clock.at(1, world.stop)       # request_stop forwards it at once
+    else:
+        world.on_start = world.stop         # before request_stop can forward it
+    state = world.run()
+    [proc] = world.procs
+    assert proc.signals == 1
+    # forwarded, then the loop polled it again while it saved: a second call, no signal
+    assert proc.calls == (2 if arrives == "during training" else 1)
+    assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+    assert state["status"] == "stopped" and state["run"]["crash_streak"] == 0

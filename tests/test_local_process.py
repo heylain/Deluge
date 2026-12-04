@@ -62,6 +62,17 @@ def test_stop_waits_for_the_trainer_to_save(procs, tmp_path):
     p.stop()                      # safe after exit
 
 
+def test_a_second_stop_sends_no_second_sigterm(procs, tmp_path):
+    p = make(procs, tmp_path, inhibit=False)
+    p.start()
+    wait_for(tmp_path / "ready")
+    p.stop()
+    wait_for(tmp_path / "saving")     # default SIGTERM back: a second one would kill it
+    p.stop()
+    assert p.wait() == 2
+    assert (tmp_path / "saved").exists()
+
+
 @pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
 def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
     p = make(procs, tmp_path)

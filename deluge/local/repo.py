@@ -54,7 +54,19 @@ class Clone:
             return "conflict"
         return "ok" if r.returncode == 0 else "fail"
 
+    def _clear_stale_lock(self) -> None:
+        """A git call killed at TIMEOUT can leave .git/index.lock, and every later
+        index-touching call (stash, add, commit, reset, rebase) would fail. Clone
+        runs git one call at a time, so a lock older than TIMEOUT is stale."""
+        lock = self.path / ".git" / "index.lock"
+        try:
+            if time.time() - lock.stat().st_mtime > TIMEOUT:
+                lock.unlink()
+        except OSError:                 # none there, or gone already
+            pass
+
     def pull(self) -> bool:
+        self._clear_stale_lock()
         return self._pull() == "ok"
 
     def head(self) -> str:
@@ -101,6 +113,7 @@ class Clone:
 
     def push_state(self, state: State, message: str) -> bool:
         text = json.dumps(state, indent=2) + "\n"
+        self._clear_stale_lock()
         if not self._commit_state(text, message):
             return False
         for attempt in range(1, ROUNDS + 1):
