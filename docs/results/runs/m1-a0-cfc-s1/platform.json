@@ -1,0 +1,29 @@
+{
+  "env": [
+    {
+      "torch": "2.14.0+cu130",
+      "cuda": "13.0",
+      "cudnn": 92400,
+      "gpu_names": [
+        "NVIDIA GeForce RTX 5070 Ti"
+      ],
+      "gpu_count": 1,
+      "driver": "580.126.09",
+      "micro_batch": 2,
+      "data_parallel": false
+    }
+  ],
+  "gpu": "RTX 5070 Ti",
+  "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
+  "history": [
+    {
+      "session": 1,
+      "instance_id": 63963296,
+      "offer_id": 62957295,
+      "machine_id": 28852,
+      "dph": 0.1711111111111111,
+      "image": "pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6",
+      "launched_at": "2026-12-03T22:23:03+00:00"
+    }
+  ]
+}
