@@ -40,7 +40,8 @@ def test_pick_skips_done_pending_live_and_taken():
     s["run"] = {"name": "l"}
     s2, picked = step.pick(s, queue, {"t"}, T0)
     assert picked["name"] == "free"
-    assert s2["alert"]["message"] == "t: name already used by the Kaggle chain or Vast; rename it"
+    assert s2["alert"]["message"] == ("t: name already used by the Kaggle chain, Vast or an "
+                                      "exported run; rename it")
     assert s["alert"] is None
 
 
@@ -262,3 +263,33 @@ def test_note_checkpoint_names_the_newest_and_is_never_cleared():
     s2 = step.note_checkpoint(s, None, at(3))       # a run with a checkpoint never starts over
     assert s2["run"]["checkpoint"] == "step-000000020.pt"
     assert step.note_checkpoint(initial_state(), "step-000000020.pt", at(4))["run"] is None
+
+
+def test_a_session_left_open_is_closed_as_a_crash():
+    s = running()                           # the runner died mid-session: end null
+    s2, outcome = step.close_open_session(s, 5_000_000, at(3))
+    assert outcome == "retry" and s2["status"] == "running"
+    assert s2["run"]["history"] == [{"session": 1, "start": "2026-12-04T10:00:00+00:00",
+                                     "end": "2026-12-04T13:00:00+00:00", "exit_code": None}]
+    assert s2["run"]["crash_streak"] == 1 and s2["run"]["tokens_seen"] == 5_000_000
+    assert s["run"]["history"][-1]["end"] is None
+    assert step.close_open_session(s2, 9, at(4)) == (s2, None)         # closed: untouched
+    assert step.close_open_session(initial_state(), 0, at(4)) == (initial_state(), None)
+    started = step.start(initial_state(), entry(), "abc", T0)          # no session yet
+    assert step.close_open_session(started, 0, at(4)) == (started, None)
+
+
+def test_a_run_that_kills_the_runner_every_time_fails_after_max_crashes():
+    s = running()
+    outcomes = []
+    for i in range(MAX_CRASHES):
+        s, outcome = step.close_open_session(s, 0, at(i + 1))
+        outcomes.append(outcome)
+        if s["run"]:
+            s = step.begin_session(s, at(i + 1.5))
+    assert outcomes == ["retry", "retry", "failed"]
+    assert s["run"] is None and s["status"] == "idle"
+    assert s["done"][-1]["failed"] is True and s["done"][-1]["export"] is False
+    assert [h["exit_code"] for h in s["done"][-1]["history"]] == [None, None, None]
+    assert s["alert"]["message"] == ("a0: gave up after 3 crashes in a row (the runner died "
+                                     "mid-session)")

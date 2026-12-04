@@ -88,6 +88,35 @@ def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
         os.killpg(pgid, 0)
 
 
+def gone(pid, group=False, seconds=5):
+    """No such process (or group) within a few seconds: an orphan is reaped by
+    whoever adopts it, a moment after it dies."""
+    end = time.time() + seconds
+    while True:
+        try:
+            (os.killpg if group else os.kill)(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+
+
+def test_kill_ends_the_trainer_and_its_whole_group(procs, tmp_path):
+    p = make(procs, tmp_path, "helper", inhibit=False)
+    p.start()
+    wait_for(tmp_path / "ready")
+    helper = int((tmp_path / "helper.pid").read_text())
+    pgid = p.trainer.pid
+    p.kill()
+    p.kill()                      # idempotent
+    assert p.wait() == -signal.SIGKILL
+    assert not (tmp_path / "saving").exists()       # killed, not stopped
+    assert gone(helper)           # it ignores SIGTERM: only the group's SIGKILL ends it
+    assert gone(pgid, group=True)
+    p.kill()                      # safe after exit
+
+
 def test_a_crash_returns_its_code(procs, tmp_path):
     p = make(procs, tmp_path, "crash", inhibit=False)
     p.start()
@@ -133,8 +162,30 @@ def test_import_check_reports_the_worktrees_package(tmp_path):
 
 
 def test_import_check_raises_when_the_command_fails(tmp_path):
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(RuntimeError, match="exit 1"):
         import_check("false", tmp_path)
+
+
+def test_import_check_keeps_the_childs_stderr(tmp_path):
+    (tmp_path / "deluge").mkdir()
+    (tmp_path / "deluge" / "__init__.py").write_text("raise ImportError('broken on purpose')\n")
+    with pytest.raises(RuntimeError, match="broken on purpose"):
+        import_check(sys.executable, tmp_path)
+
+
+def test_import_check_truncates_a_long_stderr(tmp_path):
+    noisy = tmp_path / "noisy"
+    noisy.write_text("#!/bin/sh\nhead -c 100000 /dev/zero | tr '\\0' x >&2\necho END >&2\nexit 1\n")
+    noisy.chmod(0o755)
+    with pytest.raises(RuntimeError) as error:
+        import_check(str(noisy), tmp_path)
+    text = str(error.value)
+    assert len(text) < 2500 and text.rstrip().endswith("END")     # the end is what matters
+
+
+def test_import_check_with_no_output_is_a_clear_error(tmp_path):
+    with pytest.raises(RuntimeError, match="printed nothing"):
+        import_check("true", tmp_path)
 
 
 @pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")

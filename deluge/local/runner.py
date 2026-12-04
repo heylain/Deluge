@@ -7,6 +7,10 @@ configs, imports, checkpoint); train one session; decide; hand off through the
 scratch bucket. The state lives in memory, is pushed after every event, and a
 failed push is never fatal: the next push carries the whole state.
 
+A trainer whose log.jsonl stops changing for STALL is killed and counted as a
+crash; a crash waits CRASH_BACKOFF before the next session; a session the
+runner itself died in is closed as a crash at the next start.
+
 Every dependency is a constructor argument (`python -m deluge.local run` wires
 the real ones), so the tests drive the loop with fakes and a fake clock.
 
@@ -16,13 +20,13 @@ short commits, never a path on this machine.
 
 import json
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..chain.session import tokens_seen
 from ..vast import host
-from . import CHAIN_STATE, QUEUE, VAST_STATE, step
+from . import CHAIN_STATE, QUEUE, RESULTS, VAST_STATE, step
 from .process import TrainProcess, train_command
 from .queue import load_queue, taken_names
 from .step import Session
@@ -33,6 +37,9 @@ MIN_FREE_GB = 20
 IDLE_POLL = timedelta(minutes=30)
 FETCH_ALERT = timedelta(hours=1)    # a fetch failing this long (not a checksum) alerts
 RATE_RECORDS = 20               # step records in the median tokens/s
+STALL = timedelta(minutes=30)   # log.jsonl unchanged this long: the trainer is hung
+# the wait after a crash, by the crash streak (1, 2); MAX_CRASHES fails the run
+CRASH_BACKOFF = (timedelta(minutes=10), timedelta(minutes=30))
 
 
 def log(message: str) -> None:
@@ -105,12 +112,23 @@ class Runner:
             log("pull failed; reading the local copy of the state")
         self.state = step.note_start(self.clone.read_state(), self.now())
         self._push("runner started")
+        self._close_open_session()
         while not self._stop:
             self._pass()
         run = self.state["run"]
         self.state = step.set_status(self.state, "stopped", self.now())
         self._push(f"stopped {run['name']}" if run else "stopped")
         return 0
+
+    def _close_open_session(self) -> None:
+        """A session the runner died in (power cut, SIGKILL) is a crash."""
+        run = self.state["run"]
+        if run is None:
+            return
+        tokens = tokens_seen(self._out(run["name"]) / host.LOG)
+        self.state, outcome = step.close_open_session(self.state, tokens, self.now())
+        if outcome is not None:
+            self._push(f"{outcome} {run['name']}")
 
     # ---- one pass -------------------------------------------------------- #
 
@@ -150,8 +168,11 @@ class Runner:
 
     def _queue(self) -> Tuple[List[Dict[str, Any]], set]:
         try:
-            return (load_queue(self.clone.path / QUEUE),
-                    taken_names(self.clone.path / CHAIN_STATE, self.clone.path / VAST_STATE))
+            taken = taken_names(self.clone.path / CHAIN_STATE, self.clone.path / VAST_STATE)
+            results = self.clone.path / RESULTS     # exported runs, whoever trained them
+            if results.is_dir():
+                taken |= {p.name for p in results.iterdir() if p.is_dir()}
+            return load_queue(self.clone.path / QUEUE), taken
         except Exception as error:  # noqa: BLE001 - a bad edit must not crash-loop the runner
             self._alert(f"queue or chain/Vast state unreadable: {self._public(error)}")
             return [], set()
@@ -208,7 +229,7 @@ class Runner:
         try:
             where = Path(self.import_check(worktree)).resolve()
         except Exception as error:  # noqa: BLE001 - it cannot train either way
-            log(f"{name}: import check failed: {error!r}")
+            log(f"{name}: import check failed: {error}")     # not public: may hold paths
             return self._refuse(f"{name}: cannot import deluge at {commit[:7]}")
         if not where.is_relative_to(root):
             return self._refuse(f"{name}: imports deluge from outside its worktree")
@@ -277,6 +298,10 @@ class Runner:
         self._push(f"{outcome} {name}")
         if outcome == "handoff":
             self._retry_pending()
+        elif outcome == "retry":
+            # not straight back: a crash at start would otherwise spin through the limit
+            self._wait(CRASH_BACKOFF[min(self.state["run"]["crash_streak"],
+                                         len(CRASH_BACKOFF)) - 1])
 
     def _train(self, name: str, proc, out: Path, started: datetime) -> int:
         try:
@@ -298,11 +323,28 @@ class Runner:
             if self._stop:
                 proc.stop()                     # the trainer saves, then exits 2
                 break
+            if self._stalled(out, started):
+                proc.kill()                     # a hang ignores SIGTERM; wait() reaps it
+                self._alert(f"{name}: no training progress for "
+                            f"{int(STALL.total_seconds() // 60)} min; killed the trainer")
+                break
             if self.now() >= beat:
                 self._heartbeat(out)
                 beat = self.now() + HEARTBEAT
             self.sleep(self.poll_seconds)
         return proc.wait()
+
+    def _stalled(self, out: Path, started: datetime) -> bool:
+        """log.jsonl (one record a step) unchanged for STALL, counted from the
+        later of the session's start and the file's mtime."""
+        last = started
+        try:
+            written = datetime.fromtimestamp((out / host.LOG).stat().st_mtime, timezone.utc)
+        except OSError:                         # no log yet
+            written = None
+        if written is not None and written > last:
+            last = written
+        return self.now() - last >= STALL
 
     def _heartbeat(self, out: Path) -> None:
         now = self.now()
@@ -365,17 +407,33 @@ class Runner:
             log(f"push of {message!r} failed; the next push carries the state")
 
     def _wait(self, duration: timedelta) -> None:
-        """Sleep in poll_seconds slices, ending early on a stop."""
+        """Sleep in poll_seconds slices, ending early on a stop. With a live run,
+        a heartbeat push whenever `updated` is HEARTBEAT old, so a long wait (low
+        disk, wrong GPU, data, a crash backoff) never reads as a silent PC."""
         end = self.now() + duration
         while not self._stop:
+            self._keep_fresh()
             left = (end - self.now()).total_seconds()
             if left <= 0:
                 return
             self.sleep(min(self.poll_seconds, left))
+
+    def _keep_fresh(self) -> None:
+        if self.state["run"] is None:
+            return
+        now = self.now()
+        try:
+            if now - datetime.fromisoformat(self.state["updated"]) < HEARTBEAT:
+                return
+        except (TypeError, ValueError):         # never set, or unreadable: refresh it
+            pass
+        self.state = step.touch(self.state, now)
+        self._push("heartbeat")
 
     def _public(self, error: Exception) -> str:
         """An error's text without this machine's paths: the state is public."""
         text = str(error)
         for root in (self.clone.path, self.home):
             text = text.replace(f"{root}/", "").replace(str(root), ".")
-        return text
+        home = str(Path.home())
+        return text.replace(f"{home}/", "~/").replace(home, "~")

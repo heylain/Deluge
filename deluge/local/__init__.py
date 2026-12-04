@@ -9,5 +9,6 @@ STATE = Path(".github/local/state.json")
 QUEUE = Path("configs/local/runs.yaml")
 CHAIN_STATE = Path(".github/chain/state.json")
 VAST_STATE = Path(".github/vast/state.json")
+RESULTS = Path("docs/results/runs")     # an exported run's results: <name>/export.json
 # clone/, venv/, data/, runs/<name>/ and worktrees/<name>/ live here.
 DEFAULT_HOME = Path.home() / ".local/share/deluge-local"

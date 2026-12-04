@@ -88,6 +88,17 @@ class TrainProcess:
         except ProcessLookupError:
             pass
 
+    def kill(self) -> None:
+        """SIGKILL to the trainer's whole process group: for a trainer that has
+        stopped making progress (a driver hang), never for a stop, which must
+        let it save. Idempotent; wait() reaps it as usual."""
+        if self.trainer is None or self.trainer.poll() is not None:
+            return
+        try:
+            os.killpg(self.trainer.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def wait(self) -> int:
         code = self.trainer.wait()
         try:
@@ -121,8 +132,22 @@ class TrainProcess:
             holder.wait()
 
 
+STDERR_KEPT = 2000      # characters of a failed import's stderr kept: its end
+
+
 def import_check(python: str, worktree: Path) -> Path:
-    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd)."""
+    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd).
+
+    A failure raises RuntimeError carrying the end of the child's stderr (the
+    traceback's last lines), for the runner's log, never the public state.
+    """
     out = subprocess.run([python, "-c", "import deluge; print(deluge.__file__)"],
-                         cwd=str(worktree), capture_output=True, text=True, check=True)
-    return Path(out.stdout.strip().splitlines()[-1]).resolve()
+                         cwd=str(worktree), capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"import deluge failed (exit {out.returncode}): "
+                           f"{out.stderr.strip()[-STDERR_KEPT:]}")
+    lines = out.stdout.strip().splitlines()
+    if not lines:
+        raise RuntimeError(f"import deluge printed nothing (stderr: "
+                           f"{out.stderr.strip()[-STDERR_KEPT:]})")
+    return Path(lines[-1]).resolve()

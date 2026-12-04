@@ -85,8 +85,8 @@ def pick(state: State, queue, taken: Set[str], now: datetime
             # One alert per name, ever (R15): `skipped` remembers who was told.
             if name not in new["skipped"]:
                 new["skipped"].append(name)
-                fresh.append(f"{name}: name already used by the Kaggle chain "
-                             f"or Vast; rename it")
+                fresh.append(f"{name}: name already used by the Kaggle chain, "
+                             f"Vast or an exported run; rename it")
             continue
         chosen = entry
         break
@@ -131,8 +131,14 @@ def after_session(state: State, session: Session, now: datetime) -> Tuple[State,
     if session.stop_requested:
         new["status"] = "stopped"
         return new, "stopped"
+    return _crash(new, session.tokens_seen > previous,
+                  f"last exit code {session.exit_code}", now)
 
-    progressed = session.tokens_seen > previous
+
+def _crash(new: State, progressed: bool, last: str, now: datetime) -> Tuple[State, str]:
+    """The crash rule on `new` (already a copy): progress since the last session
+    resets the streak; MAX_CRASHES in a row fail the run."""
+    run = new["run"]
     run["crash_streak"] = 1 if progressed else run["crash_streak"] + 1
     if run["crash_streak"] < MAX_CRASHES:
         new["status"] = "running"
@@ -140,9 +146,25 @@ def after_session(state: State, session: Session, now: datetime) -> Tuple[State,
     new["done"].append(done_record(run, now, failed=True))
     new["run"] = None
     new["status"] = "idle"
-    _alert(new, f"{run['name']}: gave up after {MAX_CRASHES} crashes in a row "
-                f"(last exit code {session.exit_code})", now)
+    _alert(new, f"{run['name']}: gave up after {MAX_CRASHES} crashes in a row ({last})", now)
     return new, "failed"
+
+
+def close_open_session(state: State, tokens_seen: int, now: datetime
+                       ) -> Tuple[State, Optional[str]]:
+    """A session left open (`end` null) because the runner died mid-session (a
+    power cut, SIGKILL), closed as a crash: `end` now, `exit_code` null, the
+    crash rule applied with the tokens its log reached. (state, None) when the
+    live run has no open session. A run that takes the machine down on every
+    start so fails after MAX_CRASHES."""
+    run = state["run"]
+    if not run or not run["history"] or run["history"][-1]["end"] is not None:
+        return state, None
+    new = _next(state, now)
+    run = new["run"]
+    run["history"][-1]["end"] = _iso(now)
+    previous, run["tokens_seen"] = run["tokens_seen"], tokens_seen
+    return _crash(new, tokens_seen > previous, "the runner died mid-session", now)
 
 
 def refuse(state: State, why: str, now: datetime) -> State:

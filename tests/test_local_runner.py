@@ -6,6 +6,7 @@ the network coming back.
 
 import copy
 import json
+import os
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,10 @@ HANDOFF = {"final_eval.json", "log.jsonl", "provenance.json", "step-000000080.pt
 
 def iso(hours=0.0):
     return (T0 + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+def iso_min(minutes):
+    return (T0 + timedelta(minutes=minutes)).isoformat(timespec="seconds")
 
 
 def entry(name, **kw):
@@ -146,6 +151,8 @@ class Script:
     inhibited: bool = True
     log: Optional[list] = None      # step records in place of 1..steps
     start_error: Optional[Exception] = None
+    stall: Optional[float] = None   # hours after its start when log.jsonl stops changing
+    every: float = 0                # minutes between log writes (0: at every poll)
 
 
 class FakeProcess:
@@ -160,6 +167,7 @@ class FakeProcess:
         self.calls = 0                  # stop() calls
         self.signals = 0                # SIGTERMs delivered: at most one (TrainProcess.stop)
         self.saved_at = None            # when a stopped trainer exits
+        self.killed_at = None           # when kill() ended it
         self.commit = None
 
     def start(self):
@@ -170,7 +178,8 @@ class FakeProcess:
         if self.world.on_start:
             self.world.on_start()
         self.commit = (self.cwd / "COMMIT").read_text()
-        self.ends = self.world.clock.now() + timedelta(hours=s.hours)
+        self.began_at = self.world.clock.now()
+        self.ends = self.began_at + timedelta(hours=s.hours)
         self.inhibited = s.inhibited
         self.out.mkdir(parents=True, exist_ok=True)
         records = s.log if s.log is not None else [step_record(n) for n in range(1, s.steps + 1)]
@@ -180,11 +189,31 @@ class FakeProcess:
         if s.steps and s.checkpoint:
             (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
 
+    def _logged(self, now):
+        """log.jsonl's mtime, on the fake clock: the trainer's last write."""
+        s = self.script
+        if s.stall is not None:
+            now = min(now, self.began_at + timedelta(hours=s.stall))
+        if s.every:
+            every = timedelta(minutes=s.every)
+            now = self.began_at + every * ((now - self.began_at) // every)
+        t = now.timestamp()
+        os.utime(self.out / "log.jsonl", (t, t))
+
     def poll(self):
         now = self.world.clock.now()
+        if self.killed_at is not None:
+            return -9
         if self.saved_at is not None:
             return 2 if now >= self.saved_at else None
-        return None if now < self.ends else self.script.code
+        if now < self.ends:
+            self._logged(now)
+            return None
+        return self.script.code
+
+    def kill(self):
+        if self.poll() is None and self.killed_at is None:
+            self.killed_at = self.world.clock.now()
 
     def stop(self):
         self.calls += 1
@@ -684,3 +713,150 @@ def test_a_state_edit_pushed_while_stopped_survives_the_next_start(world):
     world.run()
     [first] = pushed(world, "runner started")
     assert first["alert"] is None and first["skipped"] == ["x"]
+
+
+# ---- the final review's fix wave ------------------------------------------- #
+
+STALLED = "r1: no training progress for 30 min; killed the trainer"
+
+
+def test_a_trainer_with_no_progress_for_30_min_is_killed_as_a_crash(world):
+    world.scripts["r1"] = [Script(hours=100, stall=1.0), Script()]
+    state = world.run()
+    hung, resumed = world.procs
+    assert hung.killed_at == T0 + timedelta(hours=1.5) and hung.signals == 0
+    assert alerts(world) == [STALLED]
+    [retry] = pushed(world, "retry r1")
+    assert retry["run"]["history"][0]["exit_code"] == -9 and retry["run"]["crash_streak"] == 1
+    assert resumed.killed_at is None
+    [record] = state["done"]
+    assert "failed" not in record and [h["exit_code"] for h in record["history"]] == [-9, 0]
+
+
+def test_a_stall_counts_from_the_session_start_not_an_old_log(world):
+    out = world.home / "runs" / "r1"
+    out.mkdir(parents=True)
+    (out / "log.jsonl").write_text("")
+    old = (T0 - timedelta(days=2)).timestamp()
+    os.utime(out / "log.jsonl", (old, old))              # left by an earlier session
+    world.scripts["r1"] = [Script(hours=100, stall=0.0), Script()]
+    world.run()
+    assert world.procs[0].killed_at == T0 + timedelta(minutes=30)
+
+
+def test_a_slow_but_advancing_log_is_never_killed(world):
+    world.scripts["r1"] = [Script(hours=5, every=29)]
+    state = world.run()
+    assert world.procs[0].killed_at is None
+    assert alerts(world) == []
+    assert [h["exit_code"] for h in state["done"][0]["history"]] == [0]
+
+
+def test_crash_retries_wait_10_then_30_min(world):
+    world.scripts["r1"] = [Script(code=1, steps=0, hours=0.5) for _ in range(3)]
+    world.run()
+    starts = [pushed(world, f"session {n} of r1")[0]["updated"] for n in (1, 2, 3)]
+    assert starts == [iso_min(0), iso_min(30 + 10), iso_min(40 + 30 + 30)]
+
+
+def test_a_stop_during_a_crash_backoff_ends_it_at_once(world):
+    world.scripts["r1"] = [Script(code=1, steps=10, hours=0.5)]
+    world.hooks = {"retry r1": world.stop}
+    state = world.run()
+    assert len(world.procs) == 1
+    assert messages(world)[-2:] == ["retry r1", "stopped r1"]
+    assert pushed(world, "stopped r1")[0]["updated"] == iso(0.5)
+    assert state["run"]["crash_streak"] == 1
+
+
+def test_a_name_with_results_in_the_clone_is_taken(world):
+    world.queue(entry("r1"), entry("r2"))
+    (world.clone.path / "docs/results/runs/r1").mkdir(parents=True)
+    state = world.run()
+    assert started(world) == ["r2"]
+    assert alerts(world) == ["r1: name already used by the Kaggle chain, Vast or an "
+                             "exported run; rename it"]
+    assert [r["name"] for r in state["done"]] == ["r2"]
+
+
+def _crashed_once(name="r1"):
+    earlier = T0 - timedelta(hours=1)
+    s = step.begin_session(step.start(initial_state(), entry(name), C1, earlier), earlier)
+    s, outcome = step.after_session(s, step.Session(1, 0, False, earlier),
+                                    earlier + timedelta(minutes=30))
+    assert outcome == "retry" and s["status"] == "running"
+    return s
+
+
+def test_a_long_wait_with_a_live_run_keeps_the_state_fresh(world):
+    world.clone.state = _crashed_once()
+    world.free = 12.7
+    world.clock.at(13, lambda: setattr(world, "free", 300.0))
+    world.run()
+    beats = pushed(world, "heartbeat")
+    assert [b["updated"] for b in beats] == [iso(6), iso(12)]
+    assert all(b["status"] == "running" and b["run"]["name"] == "r1" for b in beats)
+    assert pushed(world, "session 2 of r1")[0]["updated"] == iso(13)
+
+
+def test_a_wait_without_a_live_run_pushes_no_heartbeat(world):
+    world.free = 12.7
+    world.clock.at(13, lambda: setattr(world, "free", 300.0))
+    world.run()
+    assert pushed(world, "heartbeat") == []
+
+
+def _open_session(world, crash_streak=0, tokens=0, steps=40):
+    earlier = T0 - timedelta(hours=2)
+    s = step.begin_session(step.start(initial_state(), entry("r1"), C1, earlier), earlier)
+    s["run"]["crash_streak"], s["run"]["tokens_seen"] = crash_streak, tokens
+    world.clone.state = s                   # the runner died mid-session: end null
+    out = world.home / "runs" / "r1"
+    out.mkdir(parents=True)
+    (out / "log.jsonl").write_text("".join(json.dumps(step_record(n)) + "\n"
+                                           for n in range(1, steps + 1)))
+    (out / f"step-{steps:09d}.pt").write_bytes(b"ckpt")
+    return earlier
+
+
+def test_a_session_left_open_by_a_dead_runner_is_closed_as_a_crash(world):
+    earlier = _open_session(world)
+    state = world.run()
+    assert messages(world)[:3] == ["runner started", "retry r1", "session 2 of r1"]
+    [closed] = pushed(world, "retry r1")
+    assert closed["run"]["history"] == [{"session": 1, "start": earlier.isoformat(),
+                                         "end": iso(0), "exit_code": None}]
+    assert closed["run"]["crash_streak"] == 1 and closed["run"]["tokens_seen"] == 40 * TOKENS
+    [record] = state["done"]
+    assert "failed" not in record and [h["exit_code"] for h in record["history"]] == [None, 0]
+
+
+def test_a_run_that_kills_the_runner_every_time_fails_at_the_crash_limit(world):
+    _open_session(world, crash_streak=2, tokens=40 * TOKENS)
+    state = world.run()
+    assert world.procs == []
+    assert messages(world)[:2] == ["runner started", "failed r1"]
+    assert alerts(world) == ["r1: gave up after 3 crashes in a row (the runner died "
+                             "mid-session)"]
+    assert state["done"][0]["failed"] is True and state["run"] is None
+
+
+def test_public_text_names_no_home_directory(world):
+    where = Path.home() / ".cache" / "huggingface" / "train.bin"
+    world.fetch_errors = [ValueError(f"{where} does not match checksums.json")]
+    world.run()
+    assert alerts(world)[0] == ("HeyLain/deluge-long4k: data failed its checksums: "
+                                "~/.cache/huggingface/train.bin does not match checksums.json")
+    assert str(Path.home()) not in json.dumps([s for _, s in world.clone.pushes])
+
+
+def test_an_import_check_failure_is_logged_not_published(world, capsys):
+    def import_check(worktree):
+        raise RuntimeError("import deluge failed (exit 1): ModuleNotFoundError: "
+                           "No module named 'numpy' at /home/someone/x.py")
+    world.import_check = import_check
+    state = world.run()
+    assert alerts(world) == ["r1: cannot import deluge at c100000"]
+    assert "No module named 'numpy'" in capsys.readouterr().out
+    assert "numpy" not in json.dumps([s for _, s in world.clone.pushes])
+    assert state["done"][0]["failed"] is True
