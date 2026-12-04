@@ -223,16 +223,28 @@ The CLI reads `VAST_API_KEY` from the environment.
 | Kaggle 2xT4, `A0_scan_only` | ~9.5k | free tier | batch 0, `docs/results/runs/rehearse-m1/train.csv` (median of 80 steps; 6.4k to 10.6k, warm-up included) |
 | Vast RTX 5070 Ti, rented | | 0.171 to 0.30 | `docs/vast-spike.md`, market snapshot 2026-12-01: 17 of 23 verified single-GPU offers; the rest 0.41 to 1.49; includes 40 GB disk; bandwidth on top at $2.6 to 80/TB |
 | Vast RTX 5070 Ti, rented, `A0_scan_only` | 21,916 | 0.171 | `rehearse-m1-5070ti`, `docs/results/runs/rehearse-m1-5070ti/train.csv` (median of 80 steps; 21.7k to 21.9k after step 10), machine 30010, 2026-12-03 |
+| Vast RTX 5070 Ti, rented, `A0_scan_only` | 21,840 | 0.171 | `m1-a0-cfc-s1`, median of 1,907 steps after step 20, machine 28852 (Xeon E5-2630 v3), 2026-12-04 |
+| Vast RTX 5070 Ti, rented, `A0_scan_only` | 22,225 | 0.171 | `m1-a0-cfc-s2`, same, machine 28075 (Xeon E5-2687W v4); 20.4k to 24.2k (p10 to p90) |
+| Vast RTX 5070 Ti, rented, `A0_transformer_baseline` | 16,476 | 0.171 | `m1-a0-xfmr`, same, machine 27960 (Xeon E5-2620 v3) |
 
 **A rented 5070 Ti ran `A0_scan_only` at 54% of the owner's card** (21,916
 against 40,768 tok/s), at the same peak memory (11.78 GiB reserved). That is one
 host. Its CPU is a Xeon E5-1650 v3 (Haswell, 2014, 3 effective cores) and its
 GPU is capped at 250 W. The owner's machine has an i7-14700KF and a 300 W cap.
-A likely cause, not verified: the scan's inter-chunk loop
-(`deluge/kernels/head_scan.py`) launches many small kernels per layer, so a
-step's time follows the host CPU's single-thread speed. If so, the rate varies
-with each host's CPU, and the arms without a scan (conv, transformer) lose
-less. Re-measure each arm from its first rented run.
+The first guess was that the scan's inter-chunk loop
+(`deluge/kernels/head_scan.py`) is kernel-launch bound, so a step's time
+follows the host CPU's single-thread speed. Batch 1 does not support it: the
+transformer, which has no scan, also ran at 52% of the owner's card (16,476
+against 31,680), and three hosts with Xeons from 3.2 to 3.8 GHz gave the scan
+the same rate (21.8k to 22.2k, 54% each). The cause is not known. Plan on
+~53% of the local rate for every arm, and re-measure from the first rented
+run.
+
+What batch 1 cost (`show invoices-v1 --charges`): **$4.03** for three runs,
+each finished in one session. `m1-a0-cfc-s1` and `-s2` were $1.214 each (6.62 h
+of GPU at $0.160/h = $1.06, disk $0.074, bandwidth $0.08: 5.0 GB down, 15.3 GB
+up) and `m1-a0-xfmr` was $1.605 (8.79 h of GPU = $1.406, disk $0.10,
+bandwidth $0.10: 5.1 GB down, 20.3 GB up). Credit went from $17.85 to $13.82.
 
 What the rehearsal cost: $0.109 for 0.51 h of GPU (`show invoices-v1
 --charges`). That is GPU $0.082 at $0.160/h, disk $0.006, and bandwidth $0.021

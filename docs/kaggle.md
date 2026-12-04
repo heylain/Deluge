@@ -1,8 +1,8 @@
 # Running on Kaggle
 
-Free tier: **30 GPU-hours per week, 12 hours per session.** A screening arm fits
-in one session; a dev arm takes three. The harness exists so that the second
-fact costs nothing but wall-clock.
+Free tier: **30 GPU-hours per week, 12 hours per session.** On 2xT4 a
+screening arm takes two sessions and a dev arm six ("Budgeting a session"). The
+harness exists so that the second fact costs nothing but wall-clock.
 
 ## Pick T4 x2, never P100
 
@@ -141,16 +141,21 @@ The M1 dataset: `sample/100BT/*.parquet` (the 10BT sample measured 2.36B tokens,
 
 ## Budgeting a session
 
-| | tokens | ~wall clock on 2xT4 | sessions |
-|---|---|---|---|
-| screening arm (`train/screen.yaml`) | 500M | ~6 h | 1 |
-| dev arm (`train/dev.yaml`) | 2.26B | ~27 h | 3 |
+Training time only (evals add a few minutes per run), `A0_scan_only`:
 
-These assume ~16 TFLOP/s delivered across the pair, which is a guess until the
-first run measures it, and were made at `seq_len` 1024. At 4096 the hybrid
-costs roughly 17% more and the all-attention transformer roughly 70% more.
-`log.jsonl` records `tokens_per_second` every step: re-derive this table from
-the first A0 session's number before planning around it.
+| | tokens | 2xT4 at ~9.5k tok/s | sessions on 2xT4 | one rented 5070 Ti at 21,840 tok/s |
+|---|---|---|---|---|
+| screening arm (`train/screen.yaml`) | 500M | ~14.6 h | 2 | 6.4 h |
+| dev arm (`train/dev.yaml`) | 2.26B | ~66 h | 6 | 28.7 h |
+
+The 2xT4 rate is batch 0's (`rehearse-m1`, median of 80 steps, warm-up
+included), so it is rough. The 5070 Ti rate is `m1-a0-cfc-s1`'s median
+`tokens_per_second` over its 1,907 steps (batch 1, 2026-12-04, Vast machine
+28852). `m1-a0-cfc-s2` ran at 22,225 on another host. The transformer
+(`A0_transformer_baseline`) ran at 16,476 on a rented 5070 Ti, so its
+screening arm is 8.4 h. The table first assumed ~16 TFLOP/s across the pair
+(~6 h and ~27 h); batch 0 measured about half that. At 30 GPU-hours a week, a
+dev arm on 2xT4 is over two weeks of quota.
 
 For runs on rented GPUs, and what they cost, see `docs/vast.md`.
 
