@@ -37,7 +37,7 @@ def _iso(t: datetime) -> str:
 
 def initial_state() -> State:
     return {"status": "idle", "updated": None, "run": None, "pending": [],
-            "alert": None, "restarts": [], "done": []}
+            "alert": None, "restarts": [], "done": [], "skipped": []}
 
 
 def _next(state: State, now: datetime) -> State:
@@ -75,17 +75,24 @@ def pick(state: State, queue, taken: Set[str], now: datetime
     mine = {r["name"] for r in new["done"] + new["pending"]}
     if new["run"]:
         mine.add(new["run"]["name"])
+    fresh = []
+    chosen = None
     for entry in queue:
         name = entry["name"]
         if name in mine:
             continue
         if name in taken:
-            message = f"{name}: name already used by the Kaggle chain or Vast; rename it"
-            if not (new["alert"] and new["alert"]["message"] == message):
-                _alert(new, message, now)
+            # One alert per name, ever (R15): `skipped` remembers who was told.
+            if name not in new["skipped"]:
+                new["skipped"].append(name)
+                fresh.append(f"{name}: name already used by the Kaggle chain "
+                             f"or Vast; rename it")
             continue
-        return new, entry
-    return new, None
+        chosen = entry
+        break
+    if fresh:
+        _alert(new, "; ".join(fresh), now)
+    return new, chosen
 
 
 def start(state: State, entry: Dict[str, Any], commit: str, now: datetime) -> State:

@@ -52,6 +52,19 @@ def test_a_taken_name_alerts_once():
     assert s2["alert"] == first
 
 
+def test_two_taken_names_alert_once_each_and_never_again():
+    queue = [entry("a"), entry("b")]
+    s, picked = step.pick(initial_state(), queue, {"a", "b"}, T0)
+    assert picked is None
+    assert s["alert"] is not None and s["skipped"] == ["a", "b"]
+    first = s["alert"]
+    for h in (1, 2, 3):
+        s, picked = step.pick(s, queue, {"a", "b"}, at(h))
+        assert picked is None
+        assert s["alert"] == first
+    assert s["skipped"] == ["a", "b"]
+
+
 def test_start_pins_the_commit_and_entry():
     e = entry()
     s = step.start(initial_state(), e, "abc123", T0)
