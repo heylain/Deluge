@@ -34,8 +34,8 @@ def test_silence_only_while_running():
 
     assert not silent(state("stopped", 72), NOW)
     assert not silent(state("idle", 72), NOW)
-    assert silent(state("running", 25), NOW)
-    assert not silent(state("running", 23), NOW)
+    assert silent(state("running", 14), NOW)          # heartbeats every 6 h: 13 h is two missed
+    assert not silent(state("running", 12), NOW)
     assert silent({"status": "running"}, NOW)
 
 
@@ -45,7 +45,7 @@ def test_workflow_triggers_and_permissions():
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
     assert triggers["push"] == {"branches": ["master"], "paths": [".github/local/state.json"]}
-    assert triggers["schedule"] == [{"cron": "41 21 * * *"}]
+    assert triggers["schedule"] == [{"cron": "41 3,9,15,21 * * *"}]     # every 6 h
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in text
     steps = workflow["jobs"]["watch"]["steps"]

@@ -2,7 +2,8 @@
 
 Run by .github/workflows/local-watch.yml: a failed run is what emails the owner.
 On a push it fails when the state carries an alert the commit before the push did
-not; on the daily schedule it fails when a `running` state has gone quiet.
+not; on the 6-hourly schedule it fails when a `running` state has gone quiet for
+SILENCE (the runner refreshes it at least every 6 h, waits included).
 """
 
 import argparse
@@ -15,6 +16,7 @@ from typing import Any, Dict, Optional
 from . import STATE
 
 State = Dict[str, Any]
+SILENCE = timedelta(hours=13)       # two 6 h heartbeats missed, and an hour's slack
 
 
 def new_alert(previous: Optional[State], current: State) -> Optional[str]:
@@ -29,7 +31,7 @@ def new_alert(previous: Optional[State], current: State) -> Optional[str]:
     return alert["message"]
 
 
-def silent(state: State, now: datetime, limit: timedelta = timedelta(hours=24)) -> bool:
+def silent(state: State, now: datetime, limit: timedelta = SILENCE) -> bool:
     """A `running` state not updated for longer than `limit` (or never)."""
     if state.get("status") != "running":
         return False

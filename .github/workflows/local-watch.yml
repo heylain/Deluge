@@ -1,14 +1,16 @@
 name: local-watch
 
 # Emails the owner (GitHub's own failed-run mail) when a push to the local
-# runner's state file brings a new alert, and once a day when the PC has gone
-# silent while `running`. `stopped` and `idle` never fail the daily check.
+# runner's state file brings a new alert, and when the PC has gone silent (no
+# update for 13 h) while `running`. `stopped` and `idle` never fail that check.
+# It runs every 6 h, so despite GitHub's 5-24 h schedule lag a silent PC is
+# reported within about a day.
 on:
   push:
     branches: [master]
     paths: [".github/local/state.json"]
   schedule:
-    - cron: "41 21 * * *"   # daily; 08:11 Adelaide in summer
+    - cron: "41 3,9,15,21 * * *"   # every 6 h; 08:11 Adelaide in summer is one
   workflow_dispatch:
 
 permissions:

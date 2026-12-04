@@ -22,6 +22,7 @@ def test_runner_unit():
     text = (OPS / "deluge-local.service").read_text()
     service = _keys(text, "Service")
     for line in ("TimeoutStopSec=300", "Restart=on-failure", "RestartSec=60",
+                 "RestartSteps=5", "RestartMaxDelaySec=1h",
                  "KillMode=mixed", "Environment=HF_HUB_DISABLE_XET=1",
                  "WorkingDirectory=%h/.local/share/deluge-local/clone"):
         assert line in service
@@ -70,3 +71,26 @@ def test_runbook_exists():
                    "deluge.local status", "state.json", "journalctl --user -u deluge-local -f",
                    "## Rehearsal", "Not yet run"):
         assert needle in text
+
+
+def test_runbook_covers_the_final_review_fixes():
+    text = " ".join(RUNBOOK.read_text().split())        # wrapping does not matter
+    for needle in (
+            "log in to Claude Code once",                                   # F14
+            "git -C ~/.local/share/deluge-local/clone worktree remove --force "
+            "~/.local/share/deluge-local/worktrees/<name>",
+            "worktree prune",
+            "check `status` from the phone every couple of days",
+            "do not push untested changes to `deluge/local/`",
+            "only while the runner is stopped",                              # F4
+            "picked up at the next start",
+            "runs/<new>/",                                                  # F5 revive
+            "hf-xet 1.8.0",                                                  # F7
+            "upload took",
+            "120 s",                                                         # F8
+            "every 6 h", "13 h",                                             # F9
+            "No training progress for 30 min",                               # F1
+            "State file unreadable",                                         # F3
+            "the runner died mid-session"):                                  # F12
+        assert needle in text, needle
+    assert "Silent for 24 h" not in text and "allow up to 5 minutes" not in text
