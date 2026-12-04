@@ -1,0 +1,114 @@
+"""One local training session: the trainer, and a sleep block held apart from it.
+
+The trainer is never wrapped in systemd-inhibit: on SIGTERM systemd-inhibit
+exits at once while its child is still saving. The block is a separate holder
+process (`systemd-inhibit ... sleep infinity`) ended after the trainer exits.
+"""
+import os
+import signal
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from deluge.chain.session import train_command as _chain_train_command
+
+
+def train_command(entry: Dict, worktree: Path, data: Path, out_dir: Path) -> List[str]:
+    cmd = _chain_train_command({**entry, "accelerator": "gpu"}, data, out_dir, 1, worktree)
+    return cmd + ["--micro-batch", str(entry["micro_batch"]), "--deadline-minutes", "0"]
+
+
+class TrainProcess:
+    def __init__(self, cmd: List[str], cwd: Path, log_path: Path, why: str,
+                 inhibit: bool = True):
+        self.cmd = cmd
+        self.cwd = cwd
+        self.log_path = log_path
+        self.why = why
+        self.inhibit = inhibit
+        self.inhibited = False
+        self.trainer: Optional[subprocess.Popen] = None
+        self.holder: Optional[subprocess.Popen] = None
+        self._log = None
+
+    def start(self) -> None:
+        if self.inhibit:
+            self._start_holder()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log = open(self.log_path, "ab")
+        try:
+            self.trainer = subprocess.Popen(
+                self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
+                stdin=subprocess.DEVNULL, start_new_session=True)
+        except BaseException:
+            self._log.close()
+            self._end_holder()
+            raise
+
+    def _start_holder(self) -> None:
+        try:
+            self.holder = subprocess.Popen(
+                ["systemd-inhibit", "--what=sleep:idle", "--who=deluge-local",
+                 f"--why={self.why}", "--mode=block", "sleep", "infinity"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            self.holder = None
+            return
+        try:
+            self.holder.wait(timeout=0.3)       # exiting at once means it failed
+        except subprocess.TimeoutExpired:
+            self.inhibited = True
+        else:
+            self.holder = None
+
+    def poll(self) -> Optional[int]:
+        return None if self.trainer is None else self.trainer.poll()
+
+    def stop(self) -> None:
+        """SIGTERM to the trainer's pid only: its own handler saves, and a group
+        signal could kill helpers (ptxas during Triton JIT) mid-save."""
+        if self.trainer is not None and self.trainer.poll() is None:
+            try:
+                self.trainer.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def wait(self) -> int:
+        code = self.trainer.wait()
+        try:
+            os.killpg(self.trainer.pid, signal.SIGTERM)     # what is left of its group
+        except (ProcessLookupError, PermissionError):
+            pass
+        self._end_holder()
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+        return code
+
+    def _end_holder(self) -> None:
+        holder, self.holder = self.holder, None
+        self.inhibited = False
+        if holder is None:
+            return
+        try:
+            # the whole group: signalling systemd-inhibit alone would leave
+            # `sleep infinity` alive, and it may hold the lock fd
+            os.killpg(holder.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(holder.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            holder.wait()
+
+
+def import_check(python: str, worktree: Path) -> Path:
+    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd)."""
+    out = subprocess.run([python, "-c", "import deluge; print(deluge.__file__)"],
+                         cwd=str(worktree), capture_output=True, text=True, check=True)
+    return Path(out.stdout.strip().splitlines()[-1]).resolve()
