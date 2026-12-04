@@ -18,6 +18,7 @@ import yaml
 
 from deluge.local import QUEUE, step
 from deluge.local.runner import Runner
+from deluge.local.upload import ChildUpload
 from deluge.local.step import initial_state
 from deluge.vast import host
 
@@ -285,9 +286,12 @@ class World:
         self.procs.append(proc)
         return proc
 
+    def upload(self, name, files, stopping):
+        return host.upload(self.scratch, name, files)
+
     def run(self):
         self.runner = Runner(
-            self.home, self.clone, self.scratch, gpu_name=lambda: self.device,
+            self.home, self.clone, self.upload, gpu_name=lambda: self.device,
             free_gb=lambda path: self.free, fetch_data=self.fetch, process=self.process,
             import_check=self.import_check, now=self.clock.now, sleep=self.clock.sleep,
             poll_seconds=30)
@@ -860,3 +864,38 @@ def test_an_import_check_failure_is_logged_not_published(world, capsys):
     assert "No module named 'numpy'" in capsys.readouterr().out
     assert "numpy" not in json.dumps([s for _, s in world.clone.pushes])
     assert state["done"][0]["failed"] is True
+
+
+def test_a_hung_hand_off_upload_is_cut_off_and_stays_pending(world, tmp_path):
+    hang = tmp_path / "hang"
+    hang.write_text("#!/bin/sh\nexec sleep 60\n")
+    hang.chmod(0o755)
+    world.upload = ChildUpload("HeyLain/deluge-scratch", limit=timedelta(seconds=0.3),
+                               python=str(hang))
+    state = world.run()
+    assert [r["name"] for r in state["pending"]] == ["r1"] and state["done"] == []
+    assert messages(world)[-2:] == ["idle", "stopped"]
+
+
+def test_each_upload_logs_its_duration(world, capsys):
+    world.scratch.on_upload = lambda: world.clock.sleep(150)
+    world.run()
+    assert "r1: hand-off upload done after 150 s" in capsys.readouterr().out
+
+
+def test_an_upload_sees_a_stop_at_once_and_raises_no_alert(world):
+    seen = []
+
+    def upload(name, files, stopping):
+        seen.append(stopping())
+        world.clock.sleep(7 * 3600)         # past the overdue limit before the stop lands
+        world.stop()
+        seen.append(stopping())
+        return False
+
+    world.upload = upload
+    world.hooks = {}
+    state = world.run()
+    assert seen == [False, True]
+    assert [r["name"] for r in state["pending"]] == ["r1"]
+    assert alerts(world) == [] and messages(world)[-1] == "stopped"

@@ -12,7 +12,9 @@ crash; a crash waits CRASH_BACKOFF before the next session; a session the
 runner itself died in is closed as a crash at the next start.
 
 Every dependency is a constructor argument (`python -m deluge.local run` wires
-the real ones), so the tests drive the loop with fakes and a fake clock.
+the real ones), so the tests drive the loop with fakes and a fake clock. A
+hand-off upload is `upload(name, files, stopping) -> bool`: in production a
+child process with a time limit (deluge/local/upload.py).
 
 The state is public: messages carry run names, repo-relative config paths and
 short commits, never a path on this machine.
@@ -67,7 +69,8 @@ def progress(log_path: Path) -> Optional[Dict[str, Any]]:
 
 
 class Runner:
-    def __init__(self, home: Path, clone, scratch, *,
+    def __init__(self, home: Path, clone,
+                 upload: Callable[[str, List[Path], Callable[[], bool]], bool], *,
                  gpu_name: Callable[[], str],
                  free_gb: Callable[[Path], float],
                  fetch_data: Callable[[str, Path], Path],
@@ -78,7 +81,7 @@ class Runner:
                  poll_seconds: float = 30):
         self.home = Path(home)
         self.clone = clone
-        self.scratch = scratch
+        self.upload = upload
         self.gpu_name = gpu_name
         self.free_gb = free_gb
         self.fetch_data = fetch_data
@@ -363,6 +366,8 @@ class Runner:
             if self._upload(name):
                 self.state = step.handed_off(self.state, name, self.now())
                 self._push(f"handed off {name}")
+            elif self._stop:
+                return                          # cut short by the stop: no alert now
             elif (name not in self._overdue and self.now()
                   - datetime.fromisoformat(record["finished"]) > PENDING_ALERT):
                 self._overdue.add(name)
@@ -375,7 +380,11 @@ class Runner:
         if any(f is None or not f.is_file() for f in files):
             log(f"{name}: a hand-off file is missing from {out} or the data dir")
             return False
-        return host.upload(self.scratch, name, files)
+        began = self.now()
+        ok = self.upload(name, files, lambda: self._stop)
+        log(f"{name}: hand-off upload {'done' if ok else 'failed'} after "
+            f"{(self.now() - began).total_seconds():.0f} s")
+        return ok
 
     # ---- helpers --------------------------------------------------------- #
 

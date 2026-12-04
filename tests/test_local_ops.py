@@ -59,7 +59,7 @@ def test_setup_script():
     assert "systemctl --user daemon-reload" in text
     assert "https://download.pytorch.org/whl/cu130" in text
     for pin in ("torch==2.14.0+cu130", "triton==3.8.0", "numpy==2.5.4",
-                "pyyaml==6.0.3", "huggingface_hub==1.33.0"):
+                "pyyaml==6.0.3", "huggingface_hub==1.33.0", "hf-xet==1.8.0"):
         assert pin in text
 
 

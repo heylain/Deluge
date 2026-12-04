@@ -31,10 +31,11 @@ else
 fi
 
 # 3. The pinned versions. deluge itself is not installed: it is imported from
-# the working directory (the clone, or a run's worktree).
+# the working directory (the clone, or a run's worktree). hf-xet is pinned as the
+# Vast image's was: bucket uploads always go through it.
 uv pip install --python "$venv/bin/python" --extra-index-url "$torch_index" \
     "torch==2.14.0+cu130" "triton==3.8.0" "numpy==2.5.4" \
-    "pyyaml==6.0.3" "huggingface_hub==1.33.0"
+    "pyyaml==6.0.3" "huggingface_hub==1.33.0" "hf-xet==1.8.0"
 echo "venv: pinned versions installed"
 
 # 4. Copy (not link) the units, then reload.

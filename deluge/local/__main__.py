@@ -34,19 +34,20 @@ def gpu_name() -> str:
 def build_runner(home: Path):
     import time
     import yaml
-    from huggingface_hub import HfApi, get_token
+    from huggingface_hub import get_token
     from ..vast import host
-    from ..vast.scratch import Scratch
     from . import process
     from .repo import Clone
     from .runner import Runner
+    from .upload import ChildUpload
 
     clone = Clone(home / "clone")
     settings = yaml.safe_load((home / "clone" / "configs/vast/vast.yaml").read_text())
     token = get_token()
-    scratch = Scratch(settings["scratch_bucket"], HfApi(token=token))
+    # each hand-off in a child with a time limit; it reads the same token
+    upload = ChildUpload(settings["scratch_bucket"], cwd=home / "clone")
     return Runner(
-        home, clone, scratch,
+        home, clone, upload,
         gpu_name=gpu_name,
         free_gb=lambda path: shutil.disk_usage(path).free / 1e9,
         fetch_data=lambda repo, dest: host.fetch_data(repo, dest, token),

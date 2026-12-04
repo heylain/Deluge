@@ -65,3 +65,15 @@ def test_gpu_name_first_line_or_empty(monkeypatch):
 
     monkeypatch.setattr(cli.subprocess, "run", fail)
     assert cli.gpu_name() == ""
+
+
+def test_build_runner_hands_off_through_a_child_upload(tmp_path, monkeypatch):
+    import huggingface_hub
+    from deluge.local.upload import UPLOAD_LIMIT, ChildUpload
+    monkeypatch.setattr(huggingface_hub, "get_token", lambda: "hf_test")
+    (tmp_path / "clone/configs/vast").mkdir(parents=True)
+    (tmp_path / "clone/configs/vast/vast.yaml").write_text("scratch_bucket: o/scratch\n")
+    runner = cli.build_runner(tmp_path)
+    assert isinstance(runner.upload, ChildUpload)
+    assert runner.upload.bucket == "o/scratch" and runner.upload.limit == UPLOAD_LIMIT
+    assert runner.upload.cwd == tmp_path / "clone"
