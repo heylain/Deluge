@@ -108,19 +108,6 @@ def test_unchanged_state_still_pushes_earlier_commits(repos):
     assert git(origin, "log", "-1", "--format=%s", "master") == "local: one"
 
 
-def test_a_conflicting_rebase_is_aborted(repos):
-    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
-    (human / STATE).parent.mkdir(parents=True)
-    (human / STATE).write_text("human wrote this\n")
-    git(human, "add", "-f", str(STATE))
-    git(human, "commit", "-m", "human state")
-    git(human, "push", "origin", "master")
-    assert clone.push_state(initial_state(), "m") is False
-    assert not (runner / ".git" / "rebase-merge").exists()
-    assert not (runner / ".git" / "rebase-apply").exists()
-    assert git(runner, "log", "-1", "--format=%s") == "local: m"
-
-
 def test_worktree_pins_and_reuses(repos, tmp_path):
     runner, human, clone = repos["runner"], repos["human"], repos["clone"]
     old = clone.head()
@@ -142,3 +129,53 @@ def test_pull_failure_is_false_not_raise(repos):
     origin = repos["origin"]
     origin.rename(repos["tmp"] / "away.git")
     assert repos["clone"].pull() is False
+
+
+def test_a_stray_edit_is_stashed_and_pull_still_lands(repos):
+    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+    (human / "README").write_text("upstream\n")
+    git(human, "commit", "-am", "upstream")
+    git(human, "push", "origin", "master")
+    (runner / "README").write_text("stray\n")
+    assert clone.pull() is True
+    assert (runner / "README").read_text() == "upstream\n"
+    assert git(runner, "diff", "--name-only", "--diff-filter=U") == ""
+    assert "deluge-local: stray edits" in git(runner, "stash", "list")
+
+
+def test_a_conflicting_state_commit_is_replaced_by_the_runners_state(repos):
+    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+    (human / STATE).parent.mkdir(parents=True)
+    (human / STATE).write_text("human wrote this\n")
+    git(human, "add", "-f", str(STATE))
+    git(human, "commit", "-m", "human state")
+    git(human, "push", "origin", "master")
+    state = {**initial_state(), "status": "running"}
+    assert clone.push_state(state, "m") is True
+    assert git(repos["origin"], "show", f"master:{STATE}") == json.dumps(state, indent=2)
+    assert not (runner / ".git" / "rebase-merge").exists()
+    assert not (runner / ".git" / "rebase-apply").exists()
+    assert git(runner, "status", "--porcelain", "--untracked-files=no") == ""
+
+
+def test_a_rejected_push_is_retried_after_one_sleep(repos):
+    sleeps, seen = [], []
+
+    def flaky(cmd, **kw):
+        if cmd[:2] == ["git", "push"]:
+            seen.append(cmd)
+            if len(seen) == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "rejected")
+        return subprocess.run(cmd, **kw)
+
+    clone = Clone(repos["runner"], run_cmd=flaky, sleep=sleeps.append)
+    assert clone.push_state(initial_state(), "m") is True
+    assert sleeps == [5]
+
+
+def test_a_write_failure_returns_false(repos, monkeypatch):
+    def boom(self, *a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("pathlib.Path.write_text", boom)
+    assert repos["clone"].push_state(initial_state(), "m") is False

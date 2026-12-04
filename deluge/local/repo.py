@@ -26,20 +26,29 @@ class Clone:
         return self._run(["git", *args], cwd=cwd or self.path,
                          capture_output=True, text=True)
 
-    def _abort_rebase(self) -> None:
-        self._git("rebase", "--abort")  # harmless when no rebase is running
+    def _stash_strays(self) -> None:
+        """Set aside uncommitted edits to tracked files (never popped: recover by hand)."""
+        if self._git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+            self._git("stash", "push", "-m", "deluge-local: stray edits")
 
-    def _pull(self) -> bool:
-        # autoStash: a stray edit in the clone must not stop the rebase.
-        r = self._git("-c", "rebase.autoStash=true", "pull", "--rebase", "--quiet",
-                      "origin", "master")
-        if r.returncode != 0:
-            self._abort_rebase()
-            return False
-        return True
+    def _unmerged(self) -> bool:
+        return bool(self._git("diff", "--name-only", "--diff-filter=U").stdout.strip())
+
+    def _pull(self) -> str:
+        """"ok", "conflict" (cleaned up) or "fail"."""
+        self._stash_strays()
+        r = self._git("pull", "--rebase", "--quiet", "origin", "master")
+        # `rebase --abort` succeeds only when a rebase stopped, i.e. a conflict.
+        stopped = r.returncode != 0 and self._git("rebase", "--abort").returncode == 0
+        if self._unmerged():
+            self._git("reset", "--hard", "HEAD")
+            return "conflict"
+        if stopped:
+            return "conflict"
+        return "ok" if r.returncode == 0 else "fail"
 
     def pull(self) -> bool:
-        return self._pull()
+        return self._pull() == "ok"
 
     def head(self) -> str:
         return self._git("rev-parse", "HEAD").stdout.strip()
@@ -68,20 +77,36 @@ class Clone:
             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
         return dest
 
-    def push_state(self, state: State, message: str) -> bool:
+    def _commit_state(self, text: str, message: str) -> bool:
         f = self.path / STATE
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(state, indent=2) + "\n")
         path = str(STATE)
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        except OSError:
+            return False
         # -f: the file is ours even if a .gitignore rule would match it.
         if self._git("add", "-f", "--", path).returncode == 0:
             changed = self._git("diff", "--cached", "--quiet", "HEAD", "--", path)
             if changed.returncode == 1:
                 self._git("commit", "--quiet", "-m", f"local: {message}", "--", path)
+        return True
+
+    def push_state(self, state: State, message: str) -> bool:
+        text = json.dumps(state, indent=2) + "\n"
+        if not self._commit_state(text, message):
+            return False
         for attempt in range(1, ROUNDS + 1):
-            if self._pull() and self._git("push", "--quiet", "origin",
-                                          "HEAD:master").returncode == 0:
+            pulled = self._pull()
+            if pulled == "ok" and self._git("push", "--quiet", "origin",
+                                            "HEAD:master").returncode == 0:
                 return True
+            if pulled == "conflict":
+                # The runner's state wins; earlier unpushed state commits are
+                # superseded snapshots, so drop them and commit the current one.
+                self._git("reset", "--hard", "origin/master")
+                if not self._commit_state(text, message):
+                    return False
             if attempt < ROUNDS:
                 self._sleep(5 * attempt)
         return False
