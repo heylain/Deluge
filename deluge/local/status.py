@@ -6,9 +6,9 @@ is printed except `home` itself, on the first line (by `main`).
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
-from . import QUEUE, STATE
+from . import QUEUE, RESULTS, STATE
 from .runner import progress
 
 DONE_SHOWN = 3
@@ -61,7 +61,9 @@ def batch_shape(home: Path, entry: Dict[str, Any]) -> Optional[Tuple[int, int]]:
 def render(state: Dict[str, Any], queue: Optional[List[Dict[str, Any]]],
            log: Optional[Path], now: datetime, *,
            total_steps: Optional[int] = None,
-           batch_tokens: Optional[int] = None) -> str:
+           batch_tokens: Optional[int] = None,
+           exported: Collection[str] = ()) -> str:
+    """`exported`: the done names whose export.json is in the clone."""
     lines = [f"status: {state.get('status')} (updated {age(state.get('updated'), now)})"]
     run = state.get("run")
     if run:
@@ -85,14 +87,22 @@ def render(state: Dict[str, Any], queue: Optional[List[Dict[str, Any]]],
                          "at the last session's end")
     else:
         lines.append("run: none")
+    pending = state.get("pending") or []
     if queue is None:
         lines.append("queue: unreadable")
     else:
-        names = [e.get("name") for e in queue
-                 if not (run and e.get("name") == run.get("name"))]
+        # what is left: neither done, pending nor live
+        ran = {r.get("name") for r in (state.get("done") or []) + pending}
+        if run:
+            ran.add(run.get("name"))
+        names = [e.get("name") for e in queue if e.get("name") not in ran]
         lines.append("queue: " + (", ".join(map(str, names)) if names else "empty"))
-    pending = state.get("pending") or []
-    lines.append("pending hand-offs: " + (", ".join(map(str, pending)) if pending else "none"))
+    if pending:
+        lines.append("pending hand-offs:")
+        for r in pending:
+            lines.append(f"  {r.get('name')}: finished {age(r.get('finished'), now)}")
+    else:
+        lines.append("pending hand-offs: none")
     alert = state.get("alert")
     if alert:
         lines.append(f"ALERT ({age(alert.get('time'), now)}): {alert.get('message')}")
@@ -103,7 +113,7 @@ def render(state: Dict[str, Any], queue: Optional[List[Dict[str, Any]]],
         lines.append("done (latest last):")
         for r in done:
             outcome = "failed" if r.get("failed") else (
-                "exported" if r.get("export") else "not exported")
+                "exported" if r.get("name") in exported else "handed off")
             lines.append(f"  {r.get('name')}: {outcome}, {age(r.get('finished'), now)}")
     else:
         lines.append("done: none")
@@ -133,7 +143,10 @@ def status(home: Path, now: Optional[datetime] = None) -> str:
     log = home / "runs" / str(run["name"]) / "log.jsonl" if run and run.get("name") else None
     shape = batch_shape(home, run["entry"]) if run and isinstance(run.get("entry"), dict) \
         else None
+    exported = {r.get("name") for r in state.get("done") or []
+                if (clone / RESULTS / str(r.get("name")) / "export.json").is_file()}
     text = render(state, queue, log, now,
                   total_steps=shape[0] if shape else None,
-                  batch_tokens=shape[1] if shape else None)
+                  batch_tokens=shape[1] if shape else None,
+                  exported=exported)
     return f"{head}\n{text}"
