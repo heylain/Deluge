@@ -1,8 +1,10 @@
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,14 +20,19 @@ def procs():
     yield made
     for p in made:
         for proc in (p.trainer, p.holder):
-            if proc is not None and proc.poll() is None:
-                proc.kill()
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)     # the group, not just the pid
+                except (ProcessLookupError, PermissionError):
+                    pass
                 proc.wait()
+        if p._log is not None:
+            p._log.close()
 
 
 def make(procs, tmp_path, *args, inhibit=True):
     p = TrainProcess([sys.executable, str(FAKE), str(tmp_path), *args], tmp_path,
-                     tmp_path / "logs" / "train.out", "deluge test", inhibit=inhibit)
+                     tmp_path / "logs" / "train.out", f"deluge test {uuid.uuid4()}", inhibit=inhibit)
     procs.append(p)
     return p
 
@@ -37,9 +44,10 @@ def wait_for(path, seconds=10):
         time.sleep(0.02)
 
 
-def held():
+def held(p):
+    """Is this test's own lock listed (its why is unique; a real run's is not ours)?"""
     out = subprocess.run(["systemd-inhibit", "--list"], capture_output=True, text=True).stdout
-    return "deluge-local" in out
+    return p.why in out
 
 
 def test_stop_waits_for_the_trainer_to_save(procs, tmp_path):
@@ -60,11 +68,11 @@ def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
     p.start()
     wait_for(tmp_path / "ready")
     assert p.inhibited
-    assert held()
+    assert held(p)
     pgid = p.holder.pid
     p.stop()
     assert p.wait() == 2
-    assert not held()
+    assert not held(p)
     with pytest.raises(ProcessLookupError):     # nothing of the holder's group lives on
         os.killpg(pgid, 0)
 
@@ -116,3 +124,15 @@ def test_import_check_reports_the_worktrees_package(tmp_path):
 def test_import_check_raises_when_the_command_fails(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         import_check("false", tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
+def test_a_failed_start_leaves_no_sleep_block(procs, tmp_path):
+    (tmp_path / "file").write_text("")
+    p = TrainProcess([sys.executable, str(FAKE), str(tmp_path)], tmp_path,
+                     tmp_path / "file" / "train.out", f"deluge test {uuid.uuid4()}")
+    procs.append(p)
+    with pytest.raises(OSError):
+        p.start()
+    assert p.holder is None
+    assert not held(p)

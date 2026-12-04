@@ -32,16 +32,18 @@ class TrainProcess:
         self._log = None
 
     def start(self) -> None:
-        if self.inhibit:
-            self._start_holder()
+        # the log first: if it cannot be opened, no holder exists to leak
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log = open(self.log_path, "ab")
         try:
+            if self.inhibit:
+                self._start_holder()
             self.trainer = subprocess.Popen(
                 self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
                 stdin=subprocess.DEVNULL, start_new_session=True)
         except BaseException:
             self._log.close()
+            self._log = None
             self._end_holder()
             raise
 
