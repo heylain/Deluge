@@ -1,0 +1,16 @@
+[Unit]
+Description=Claude Code Remote Control for ~/dev/Deluge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/dev/Deluge
+# The user manager's PATH lacks ~/.local/bin, where claude (and tools it runs) live.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Default permission mode: each command is approved from the app.
+ExecStart=%h/.local/bin/claude remote-control --name deluge --spawn same-dir --permission-mode default
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

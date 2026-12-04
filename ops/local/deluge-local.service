@@ -1,0 +1,18 @@
+[Unit]
+Description=Deluge local runner (batch 2 on this PC's GPU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/deluge-local/clone
+ExecStart=%h/.local/share/deluge-local/venv/bin/python -m deluge.local run
+Environment=HF_HUB_DISABLE_XET=1
+Restart=on-failure
+RestartSec=60
+# The runner stops its trainer itself (the trainer saves on SIGTERM), so give it
+# time. mixed: SIGTERM goes to the runner only; SIGKILL to the rest at the timeout.
+TimeoutStopSec=300
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
