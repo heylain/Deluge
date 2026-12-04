@@ -36,10 +36,11 @@ systemctl --user enable --now claude-remote
 and check the BIOS has "Restore on AC power loss" set to power on. Linux
 cannot see that setting; without it a power cut leaves the PC off.
 
-Remote Control runs as a service with no terminal. If `journalctl --user -u
-claude-remote` ever shows it failing for want of a TTY, the fallback is to run
-it inside a detached `tmux` session from the unit. Which form held: see
-"Rehearsal" below.
+Remote Control runs as a plain user service and needs no terminal (checked
+2026-12-04: it connected, attached a session and stayed active), so no `tmux`
+wrapper is used. Its output is a terminal UI, so `journalctl --user -u
+claude-remote` shows its status lines mixed with escape codes. The phone app is
+the real interface.
 
 ## Nights
 
