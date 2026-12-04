@@ -35,6 +35,7 @@ STATE = Path(".github/vast/state.json")
 QUEUE = Path("configs/vast/runs.yaml")
 CONFIG = Path("configs/vast/vast.yaml")
 CHAIN_STATE = Path(".github/chain/state.json")
+LOCAL_STATE = Path(".github/local/state.json")
 # `destroy` prints nothing either way (Task 0, V3): the list says when it is done.
 CONFIRM_LISTINGS = 3
 CONFIRM_WAIT_SECONDS = 20
@@ -48,12 +49,24 @@ SECRETS = ("HF_HOST_TOKEN", "HF_DATA_TOKEN", "HF_TOKEN", "VAST_API_KEY")
 MAX_OFFER_WAIT_HOURS = 6
 
 
-def taken_names(chain_state_path: Path) -> Set[str]:
-    """Every name done in the Kaggle chain, or live there: never launched here."""
+def taken_names(chain_state_path: Path,
+                local_state_path: Path = LOCAL_STATE) -> Set[str]:
+    """Every name done or live in the Kaggle chain or the local runner: never launched here.
+
+    The local runner's live run, its pending hand-offs and its done runs all count;
+    a missing local state file adds nothing.
+    """
     chain = json.loads(Path(chain_state_path).read_text())
     names = {record["name"] for record in chain["done"]}
     if chain["run"] is not None:
         names.add(chain["run"]["name"])
+    local_path = Path(local_state_path)
+    if local_path.exists():
+        local = json.loads(local_path.read_text())
+        names.update(record["name"] for record in local.get("done") or [])
+        names.update(record["name"] for record in local.get("pending") or [])
+        if local.get("run"):
+            names.add(local["run"]["name"])
     return names
 
 
