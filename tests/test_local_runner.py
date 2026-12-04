@@ -1,0 +1,587 @@
+"""The runner loop, driven entirely by fakes: no git, no network, no GPU and no
+real sleeping. The fake clock moves only when the runner sleeps, and timers set
+on it (`clock.at`) fire then, standing in for SIGTERM, a phone's queue edit or
+the network coming back.
+"""
+
+import copy
+import json
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+import pytest
+import yaml
+
+from deluge.local import QUEUE, step
+from deluge.local.runner import Runner
+from deluge.local.step import initial_state
+from deluge.vast import host
+
+T0 = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
+C1 = "c1" + "0" * 38
+C2 = "c2" + "0" * 38
+TOKENS = 262_144                    # per step
+TREE = ("configs/m.yaml", "configs/t.yaml", "deluge/__init__.py")
+HANDOFF = {"final_eval.json", "log.jsonl", "provenance.json", "step-000000080.pt"}
+
+
+def iso(hours=0.0):
+    return (T0 + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+def entry(name, **kw):
+    e = {"name": name, "model": "configs/m.yaml", "train": "configs/t.yaml",
+         "model_impl": "deluge.model:build", "data": "HeyLain/deluge-long4k:train.bin",
+         "gpu": "RTX 5070 Ti", "micro_batch": 2, "export": True}
+    e.update(kw)
+    return e
+
+
+def step_record(n, rate=40_000.0):
+    return {"event": "step", "step": n, "tokens_seen": n * TOKENS, "tokens_per_second": rate}
+
+
+class Clock:
+    def __init__(self):
+        self.t = T0
+        self.slept = []
+        self.timers = []
+
+    def now(self):
+        return self.t
+
+    def at(self, hours, fn):
+        self.timers.append((T0 + timedelta(hours=hours), fn))
+
+    def sleep(self, seconds):
+        assert seconds > 0
+        self.slept.append(seconds)
+        self.t += timedelta(seconds=seconds)
+        assert self.t < T0 + timedelta(days=30), "runaway loop"
+        due = [fn for when, fn in self.timers if when <= self.t]
+        self.timers = [(when, fn) for when, fn in self.timers if when > self.t]
+        for fn in due:
+            fn()
+
+
+class FakeClone:
+    """The state file in memory; `pushes` holds what reached origin."""
+
+    def __init__(self, world, path):
+        self.world = world
+        self.path = path
+        self.state = initial_state()
+        self.head_commit = C1
+        self.missing = {}               # commit -> files absent from its tree
+        self.pushes = []                # (message, state)
+        self.attempts = []              # every push_state message
+        self.fail_pushes = False
+        self.pulls = 0
+        self.worktrees = []             # the commit of every worktree() call
+
+    def pull(self):
+        self.pulls += 1
+        return True
+
+    def head(self):
+        return self.head_commit
+
+    def read_state(self):
+        return copy.deepcopy({**initial_state(), **self.state})
+
+    def worktree(self, commit, dest):
+        self.worktrees.append(commit)
+        dest = Path(dest)
+        if dest.exists():
+            at = (dest / "COMMIT").read_text()
+            if at != commit:
+                raise ValueError(f"{dest} exists at {at}, not {commit}")
+            return dest
+        for rel in TREE:
+            if rel not in self.missing.get(commit, ()):
+                (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+                (dest / rel).write_text("")
+        (dest / "COMMIT").write_text(commit)
+        return dest
+
+    def push_state(self, state, message):
+        self.state = copy.deepcopy(state)       # committed locally either way
+        self.attempts.append(message)
+        ok = not self.fail_pushes
+        if ok:
+            self.pushes.append((message, copy.deepcopy(state)))
+        self.world.pushed(message)
+        return ok
+
+
+class FakeScratch:
+    def __init__(self):
+        self.uploads = []               # (name, {file names})
+        self.fail_uploads = False
+
+    def upload(self, name, files):
+        if self.fail_uploads:
+            raise OSError("scratch unreachable")
+        self.uploads.append((name, {Path(f).name for f in files}))
+
+
+@dataclass
+class Script:
+    """One session of the fake trainer."""
+    code: int = 0                   # its exit code, unless stopped (then 2)
+    steps: int = 80                 # step records 1..steps, and a checkpoint there
+    hours: float = 1.0
+    final: bool = True              # final_eval.json at exit 0
+    inhibited: bool = True
+    log: Optional[list] = None      # step records in place of 1..steps
+    start_error: Optional[Exception] = None
+
+
+class FakeProcess:
+    def __init__(self, world, cmd, cwd, log_path):
+        self.world, self.cmd, self.cwd, self.log_path = world, cmd, Path(cwd), Path(log_path)
+        self.out = Path(cmd[cmd.index("--out") + 1])
+        self.name = self.out.name
+        scripts = world.scripts.get(self.name, [])
+        self.script = scripts.pop(0) if scripts else Script()
+        self.inhibited = False
+        self.began = False
+        self.stops = 0
+        self.commit = None
+
+    def start(self):
+        s = self.script
+        if s.start_error is not None:
+            raise s.start_error
+        self.began = True
+        self.commit = (self.cwd / "COMMIT").read_text()
+        self.ends = self.world.clock.now() + timedelta(hours=s.hours)
+        self.inhibited = s.inhibited
+        self.out.mkdir(parents=True, exist_ok=True)
+        records = s.log if s.log is not None else [step_record(n) for n in range(1, s.steps + 1)]
+        with open(self.out / "log.jsonl", "a") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+        if s.steps:
+            (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
+
+    def poll(self):
+        if self.stops:
+            return 2
+        return None if self.world.clock.now() < self.ends else self.script.code
+
+    def stop(self):
+        self.stops += 1
+
+    def wait(self):
+        code = self.poll()
+        assert code is not None, "wait() on a trainer still running and never stopped"
+        if code == 0 and self.script.final:
+            (self.out / "final_eval.json").write_text('{"full_loss": 6.4}\n')
+        return code
+
+
+class World:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.home = tmp_path / "home"
+        self.clock = Clock()
+        self.clone = FakeClone(self, tmp_path / "clone")
+        self.scratch = FakeScratch()
+        self.scripts = {}               # run name -> [Script], one per session
+        self.procs = []                 # every FakeProcess made
+        self.free = 300.0
+        self.device = "NVIDIA GeForce RTX 5070 Ti"
+        self.fetches = []
+        self.fetch_errors = []
+        self.on_fetch = None
+        self.deluge_at = None           # import_check's answer; None: in the worktree
+        self.hooks = {"idle": self.stop}    # push message -> called after it
+        self.runner = None
+        self.queue(entry("r1"))
+
+    def queue(self, *entries):
+        f = self.clone.path / QUEUE
+        f.parent.mkdir(parents=True, exist_ok=True)
+        runs = [{k: v for k, v in e.items() if k != "model_impl"} for e in entries]
+        f.write_text(yaml.safe_dump({"runs": runs}))
+
+    def stop(self):
+        self.runner.request_stop()
+
+    def pushed(self, message):
+        assert len(self.clone.attempts) < 500, "runaway pushes"
+        hook = self.hooks.get(message)
+        if hook:
+            hook()
+
+    def fetch(self, repo, dest):
+        self.fetches.append(repo)
+        if self.on_fetch:
+            self.on_fetch()
+        if self.fetch_errors:
+            raise self.fetch_errors.pop(0)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "train.bin").write_bytes(b"\0\0")
+        (dest / "provenance.json").write_text("{}\n")
+        return dest / "train.bin"
+
+    def import_check(self, worktree):
+        return self.deluge_at or worktree / "deluge" / "__init__.py"
+
+    def process(self, cmd, cwd, log_path, why):
+        proc = FakeProcess(self, cmd, cwd, log_path)
+        self.procs.append(proc)
+        return proc
+
+    def run(self):
+        self.runner = Runner(
+            self.home, self.clone, self.scratch, gpu_name=lambda: self.device,
+            free_gb=lambda path: self.free, fetch_data=self.fetch, process=self.process,
+            import_check=self.import_check, now=self.clock.now, sleep=self.clock.sleep,
+            poll_seconds=30)
+        assert self.runner.run() == 0
+        return self.clone.state
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "BACKOFF_SECONDS", 0)
+    return World(tmp_path)
+
+
+def messages(world):
+    return [m for m, _ in world.clone.pushes]
+
+
+def pushed(world, message):
+    return [s for m, s in world.clone.pushes if m == message]
+
+
+def alerts(world):
+    """Each alert set, once, in the order pushes carried it (what watch emails)."""
+    seen = []
+    for _, s in world.clone.pushes:
+        if s["alert"] is not None and s["alert"] not in seen:
+            seen.append(s["alert"])
+    return [a["message"] for a in seen]
+
+
+def started(world):
+    return [p.name for p in world.procs if p.began]
+
+
+def test_one_run_end_to_end(world):
+    state = world.run()
+    assert messages(world) == ["runner started", "start r1", "session 1 of r1",
+                               "handoff r1", "handed off r1", "idle", "stopped"]
+    assert world.scratch.uploads == [("r1", HANDOFF)]
+    [record] = state["done"]
+    assert record["platform"] == "local" and record["commit"] == C1
+    assert [h["exit_code"] for h in record["history"]] == [0]
+    assert state["pending"] == [] and state["run"] is None and state["alert"] is None
+    assert state["status"] == "stopped"
+    proc = world.procs[0]
+    worktree = world.home / "worktrees" / "r1"
+    assert proc.cwd == worktree and proc.commit == C1
+    assert str(worktree / "configs/m.yaml") in proc.cmd
+    assert proc.cmd[proc.cmd.index("--out") + 1] == str(world.home / "runs" / "r1")
+    assert proc.cmd[-4:] == ["--micro-batch", "2", "--deadline-minutes", "0"]
+    assert proc.log_path == world.home / "runs" / "r1" / "train.out"
+    # public: no path of this machine anywhere in what was pushed
+    assert "/" not in record["run_id"]
+    assert str(world.tmp) not in json.dumps([s for _, s in world.clone.pushes])
+
+
+def test_a_stop_during_training_is_resumed_on_the_pinned_commit(world):
+    world.scripts["r1"] = [Script(steps=40, hours=10), Script(steps=80)]
+    world.hooks = {}
+    world.clock.at(1, world.stop)
+    state = world.run()
+    assert state["status"] == "stopped"
+    assert messages(world)[-1] == "stopped r1"
+    assert world.procs[0].stops == 1
+    assert state["run"]["crash_streak"] == 0
+    assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+
+    world.clone.head_commit = C2
+    world.hooks = {"idle": world.stop}
+    state = world.run()
+    assert [p.commit for p in world.procs] == [C1, C1]
+    assert set(world.clone.worktrees) == {C1}
+    assert pushed(world, "session 2 of r1")[0]["run"]["crash_streak"] == 0
+    [record] = state["done"]
+    assert record["commit"] == C1 and record["sessions"] == 2
+    assert [h["exit_code"] for h in record["history"]] == [2, 0]
+    assert world.scratch.uploads == [("r1", HANDOFF)]
+
+
+def test_a_stop_before_training_is_not_a_crash(world):
+    world.on_fetch = world.stop
+    state = world.run()
+    assert world.procs == []
+    run = state["run"]
+    assert run["name"] == "r1" and run["sessions"] == 0 and run["history"] == []
+    assert run["crash_streak"] == 0
+    assert state["status"] == "stopped" and state["done"] == []
+    assert messages(world) == ["runner started", "start r1", "stopped r1"]
+
+
+def test_three_crashes_fail_the_run_and_the_queue_moves_on(world):
+    world.queue(entry("r1"), entry("r2"))
+    world.scripts["r1"] = [Script(code=1, steps=0, hours=0.5) for _ in range(3)]
+    state = world.run()
+    assert started(world) == ["r1", "r1", "r1", "r2"]
+    failed, ok = state["done"]
+    assert failed["name"] == "r1" and failed["failed"] is True and failed["export"] is False
+    assert [h["exit_code"] for h in failed["history"]] == [1, 1, 1]
+    assert alerts(world) == ["r1: gave up after 3 crashes in a row (last exit code 1)"]
+    assert ok["name"] == "r2" and "failed" not in ok
+    assert messages(world)[:9] == [
+        "runner started", "start r1", "session 1 of r1", "retry r1", "session 2 of r1",
+        "retry r1", "session 3 of r1", "failed r1", "start r2"]
+
+
+def test_a_failed_upload_stays_pending_and_the_next_run_starts(world):
+    world.queue(entry("r1"), entry("r2"))
+    world.scripts["r2"] = [Script(hours=20)]        # 1 h to 21 h: heartbeats 7, 13, 19 h
+    world.scratch.fail_uploads = True
+    world.clock.at(15, lambda: setattr(world.scratch, "fail_uploads", False))
+    state = world.run()
+    assert [r["name"] for r in pushed(world, "start r2")[0]["pending"]] == ["r1"]
+    assert alerts(world) == [f"r1: hand-off pending since {iso(1)}"]
+    assert pushed(world, "handed off r1")[0]["updated"] == iso(19)    # a heartbeat's retry
+    assert [name for name, _ in world.scratch.uploads] == ["r1", "r2"]
+    assert [r["name"] for r in state["done"]] == ["r1", "r2"] and state["pending"] == []
+
+
+def test_each_overdue_hand_off_alerts_once(world):
+    world.queue(entry("r1"), entry("r2"), entry("r3"))
+    world.scripts["r3"] = [Script(hours=20)]        # 2 h to 22 h: heartbeats 8, 14, 20 h
+    world.scratch.fail_uploads = True
+    world.clock.at(21, lambda: setattr(world.scratch, "fail_uploads", False))
+    state = world.run()
+    # at 20 h r2's alert is the current one; r1's must not be raised again
+    assert alerts(world) == [f"r1: hand-off pending since {iso(1)}",
+                             f"r2: hand-off pending since {iso(2)}"]
+    assert [r["name"] for r in state["done"]] == ["r1", "r2", "r3"]
+
+
+def test_a_missing_config_fails_the_run_without_training(world):
+    world.clone.missing[C1] = {"configs/t.yaml"}
+    state = world.run()
+    assert world.procs == []
+    assert alerts(world) == ["r1: configs/t.yaml not found at c100000"]
+    [record] = state["done"]
+    assert record["failed"] is True and record["sessions"] == 0
+    assert messages(world) == ["runner started", "start r1", "refused r1", "idle", "stopped"]
+
+
+def test_progress_without_a_checkpoint_is_refused(world):
+    earlier = T0 - timedelta(days=1)
+    s = step.begin_session(step.start(initial_state(), entry("r1"), C1, earlier), earlier)
+    s, _ = step.after_session(s, step.Session(1, 5 * TOKENS, False, earlier),
+                              earlier + timedelta(hours=1))
+    world.clone.state = s                   # a live run with progress, and no runs/r1/
+    state = world.run()
+    assert world.procs == []
+    assert alerts(world) == [
+        f"r1: has trained {5 * TOKENS} tokens but no checkpoint in its run directory"]
+    assert state["done"][0]["failed"] is True and state["run"] is None
+
+
+def test_low_disk_alerts_and_starts_nothing(world):
+    world.free = 12.7
+    world.clock.at(2, lambda: setattr(world, "free", 300.0))
+    state = world.run()
+    assert alerts(world) == ["free disk 12 GB < 20 GB; no run starts"]
+    assert messages(world)[:3] == ["runner started", "alert", "start r1"]
+    assert pushed(world, "start r1")[0]["updated"] == iso(2)
+    assert state["done"][0]["name"] == "r1"
+
+
+def test_a_wrong_gpu_alerts_and_starts_nothing(world):
+    world.device = "NVIDIA GeForce RTX 5070"
+    world.hooks = {}
+    world.clock.at(3, world.stop)
+    state = world.run()
+    assert alerts(world) == ["r1: GPU is NVIDIA GeForce RTX 5070, not RTX 5070 Ti"]
+    assert world.procs == [] and state["run"] is None
+    assert messages(world) == ["runner started", "alert", "stopped"]
+
+
+def test_a_live_run_ignores_queue_edits(world):
+    world.scripts["r1"] = [Script(code=1, steps=40, hours=1), Script(steps=80)]
+    world.queue(entry("r1"))
+    # mid-session, r1 is deleted from the queue and r2 put first
+    world.clock.at(0.5, lambda: world.queue(entry("r2")))
+    state = world.run()
+    assert started(world) == ["r1", "r1", "r2"]
+    assert [r["name"] for r in state["done"]] == ["r1", "r2"]
+    assert state["done"][0]["sessions"] == 2 and "failed" not in state["done"][0]
+
+
+def test_a_failed_push_does_not_stop_training(world):
+    world.clone.fail_pushes = True
+
+    def back_online():
+        world.clone.fail_pushes = False
+        world.stop()
+
+    world.hooks = {"idle": back_online}
+    world.run()
+    assert world.clone.attempts[:6] == ["runner started", "start r1", "session 1 of r1",
+                                        "handoff r1", "handed off r1", "idle"]
+    assert world.scratch.uploads == [("r1", HANDOFF)]
+    [(message, state)] = world.clone.pushes
+    assert message == "stopped"
+    assert [r["name"] for r in state["done"]] == ["r1"]
+
+
+def test_idle_polls_and_picks_up_a_new_entry(world):
+    world.queue()
+    world.hooks = {"handed off r1": world.stop}
+    world.clock.at(0.75, lambda: world.queue(entry("r1")))      # pushed from a phone
+    state = world.run()
+    assert messages(world)[:3] == ["runner started", "idle", "start r1"]
+    assert pushed(world, "start r1")[0]["updated"] == iso(1)
+    assert world.clock.slept[:120] == [30] * 120                # 2 x 30 min, in 30 s slices
+    assert world.clone.pulls >= 3
+    assert state["done"][0]["name"] == "r1"
+
+
+def test_heartbeat_every_six_hours_while_training(world):
+    records = [step_record(n, rate=None if n in (1, 25) else n * 1000.0)
+               for n in range(1, 31)]
+    world.scripts["r1"] = [Script(steps=30, hours=13, log=records)]
+    world.run()
+    beats = pushed(world, "heartbeat")
+    assert [s["updated"] for s in beats] == [iso(6), iso(12)]
+    # the median of the last 20 step records (11..30), Nones skipped
+    assert beats[0]["run"]["progress"] == {"step": 30, "tokens_seen": 30 * TOKENS,
+                                           "tokens_per_second": 20000.0}
+    assert beats[0]["run"]["tokens_seen"] == 0          # changes only after the session
+
+
+def test_a_failed_data_fetch_retries(world):
+    world.fetch_errors = [OSError("network is unreachable"), RuntimeError("hub timed out")]
+    state = world.run()
+    assert len(world.fetches) == 3
+    assert world.clock.slept[:2] == [30, 30]
+    assert pushed(world, "session 1 of r1")[0]["updated"] == \
+        (T0 + timedelta(seconds=60)).isoformat()
+    assert all(s["alert"] is None for _, s in world.clone.pushes)
+    [record] = state["done"]
+    assert record["sessions"] == 1 and "failed" not in record
+
+
+def test_run_notes_its_start(world):
+    world.queue()
+    world.clone.state = {**initial_state(), "restarts": [iso(-1)]}
+    state = world.run()
+    message, first = world.clone.pushes[0]
+    assert message == "runner started"
+    assert first["restarts"] == [iso(-1), iso(0)]
+    assert state["restarts"] == [iso(-1), iso(0)]
+    assert messages(world) == ["runner started", "idle", "stopped"]
+
+
+def _deluge_elsewhere(world):
+    world.deluge_at = world.tmp / "dev" / "Deluge" / "deluge" / "__init__.py"
+
+
+def _deluge_broken(world):
+    def import_check(worktree):
+        raise subprocess.CalledProcessError(1, ["python", "-c", "import deluge"])
+    world.import_check = import_check
+
+
+def _stray_worktree(world):
+    dest = world.home / "worktrees" / "r1"
+    dest.mkdir(parents=True)
+    (dest / "COMMIT").write_text(C2)
+
+
+@pytest.mark.parametrize("arrange, why", [
+    (_deluge_elsewhere, "r1: imports deluge from outside its worktree"),
+    (_deluge_broken, "r1: cannot import deluge at c100000"),
+    (_stray_worktree, "r1: cannot check out c100000 into its worktree"),
+])
+def test_a_run_that_cannot_train_its_pinned_code_is_refused(world, arrange, why):
+    arrange(world)
+    state = world.run()
+    assert world.procs == []
+    assert alerts(world) == [why]
+    assert state["done"][0]["failed"] is True
+    assert str(world.tmp) not in json.dumps(state)
+
+
+def test_no_head_commit_pins_nothing_and_tries_again(world):
+    world.clone.head_commit = ""                    # rev-parse failed
+    world.clock.at(1 / 120, lambda: setattr(world.clone, "head_commit", C1))
+    state = world.run()
+    assert messages(world)[:2] == ["runner started", "start r1"]
+    assert pushed(world, "start r1")[0]["updated"] == (T0 + timedelta(seconds=30)).isoformat()
+    assert state["done"][0]["commit"] == C1
+
+
+def test_data_failing_its_checksums_alerts_once_and_waits(world):
+    world.fetch_errors = [ValueError("train.bin does not match checksums.json")
+                          for _ in range(3)]
+    state = world.run()
+    assert alerts(world) == ["HeyLain/deluge-long4k: data failed its checksums: "
+                             "train.bin does not match checksums.json"]
+    assert pushed(world, "session 1 of r1")[0]["updated"] == iso(1.5)
+    assert state["done"][0]["sessions"] == 1
+
+
+def test_exit_0_without_final_eval_is_refused(world):
+    world.scripts["r1"] = [Script(final=False)]
+    state = world.run()
+    assert world.scratch.uploads == []
+    assert alerts(world) == ["r1: exited 0 without final_eval.json; not handed off"]
+    [record] = state["done"]
+    assert record["failed"] is True and state["pending"] == []
+    assert record["history"] == [{"session": 1, "start": iso(0), "end": iso(1), "exit_code": 0}]
+
+
+def test_no_sleep_block_alerts_and_training_goes_on(world):
+    world.scripts["r1"] = [Script(inhibited=False)]
+    state = world.run()
+    assert alerts(world) == ["r1: no sleep block (systemd-inhibit failed); the PC may suspend"]
+    assert state["done"][0]["name"] == "r1" and "failed" not in state["done"][0]
+
+
+def test_a_stop_never_begins_an_upload(world):
+    world.hooks = {"handoff r1": world.stop}
+    state = world.run()
+    assert world.scratch.uploads == []
+    assert [r["name"] for r in state["pending"]] == ["r1"]
+    assert state["status"] == "stopped" and messages(world)[-1] == "stopped"
+
+    world.hooks = {"idle": world.stop}
+    state = world.run()
+    assert world.scratch.uploads == [("r1", HANDOFF)]
+    assert state["pending"] == [] and state["done"][0]["name"] == "r1"
+
+
+def test_a_broken_queue_alerts_and_idles(world):
+    (world.clone.path / QUEUE).write_text("runs:\n  - name: r1\n")
+    state = world.run()
+    [message] = alerts(world)
+    assert message.startswith(
+        "queue or chain/Vast state unreadable: configs/local/runs.yaml: runs[0] is missing")
+    assert str(world.tmp) not in message
+    assert world.procs == [] and state["run"] is None
+    assert messages(world) == ["runner started", "alert", "idle", "stopped"]
+
+
+def test_a_trainer_that_cannot_start_counts_as_a_crash(world):
+    world.scripts["r1"] = [Script(start_error=OSError("no such python")) for _ in range(3)]
+    state = world.run()
+    [record] = state["done"]
+    assert record["failed"] is True
+    assert [h["exit_code"] for h in record["history"]] == [1, 1, 1]

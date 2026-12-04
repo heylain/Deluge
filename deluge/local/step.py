@@ -187,3 +187,26 @@ def touch(state: State, now: datetime, progress: Optional[Dict[str, Any]] = None
         new["run"]["progress"] = {k: progress.get(k) for k in
                                   ("step", "tokens_seen", "tokens_per_second")}
     return new
+
+
+STATUSES = ("running", "stopped", "idle")
+
+
+def set_status(state: State, status: str, now: datetime) -> State:
+    """The status alone: a stop outside training, idling, or a resumed session."""
+    if status not in STATUSES:
+        raise ValueError(f"status {status!r} is not one of {', '.join(STATUSES)}")
+    new = _next(state, now)
+    new["status"] = status
+    return new
+
+
+def close_session(state: State, exit_code: int, now: datetime) -> State:
+    """The live session's end and exit code, and nothing else: for a session
+    the runner will not hand off, before `refuse`."""
+    new = _next(state, now)
+    run = new["run"]
+    if run and run["history"]:
+        run["history"][-1]["end"] = _iso(now)
+        run["history"][-1]["exit_code"] = exit_code
+    return new

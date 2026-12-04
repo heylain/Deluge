@@ -1,0 +1,343 @@
+"""The local runner's loop: train the local queue on the owner's GPU, one run at a time.
+
+One pass: pull master; retry pending hand-offs; take the live run, or pick the
+next queued one (idling when there is none); check the disk and the GPU before
+anything starts; pin a new run to master's commit; pre-flight (data, worktree,
+configs, imports, checkpoint); train one session; decide; hand off through the
+scratch bucket. The state lives in memory, is pushed after every event, and a
+failed push is never fatal: the next push carries the whole state.
+
+Every dependency is a constructor argument (`python -m deluge.local run` wires
+the real ones), so the tests drive the loop with fakes and a fake clock.
+
+The state is public: messages carry run names, repo-relative config paths and
+short commits, never a path on this machine.
+"""
+
+import json
+import statistics
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ..chain.session import tokens_seen
+from ..vast import host
+from . import CHAIN_STATE, QUEUE, VAST_STATE, step
+from .process import TrainProcess, train_command
+from .queue import load_queue, taken_names
+from .step import Session
+
+HEARTBEAT = timedelta(hours=6)
+PENDING_ALERT = timedelta(hours=6)
+MIN_FREE_GB = 20
+IDLE_POLL = timedelta(minutes=30)
+RATE_RECORDS = 20               # step records in the median tokens/s
+
+
+def log(message: str) -> None:
+    print(f"[local] {message}", flush=True)
+
+
+def progress(log_path: Path) -> Optional[Dict[str, Any]]:
+    """The last step record's step and tokens_seen, and the median tokens/s of the
+    last RATE_RECORDS step records (Nones skipped); None before the first step."""
+    steps = []
+    if log_path.exists():
+        for line in log_path.read_text().splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and record.get("event") == "step":
+                steps.append(record)
+    if not steps:
+        return None
+    rates = [r["tokens_per_second"] for r in steps[-RATE_RECORDS:]
+             if r.get("tokens_per_second") is not None]
+    return {"step": steps[-1].get("step"), "tokens_seen": steps[-1].get("tokens_seen"),
+            "tokens_per_second": statistics.median(rates) if rates else None}
+
+
+class Runner:
+    def __init__(self, home: Path, clone, scratch, *,
+                 gpu_name: Callable[[], str],
+                 free_gb: Callable[[Path], float],
+                 fetch_data: Callable[[str, Path], Path],
+                 process: Callable[..., TrainProcess],
+                 import_check: Callable[[Path], Path],
+                 now: Callable[[], datetime],
+                 sleep: Callable[[float], None],
+                 poll_seconds: float = 30):
+        self.home = Path(home)
+        self.clone = clone
+        self.scratch = scratch
+        self.gpu_name = gpu_name
+        self.free_gb = free_gb
+        self.fetch_data = fetch_data
+        self.process = process
+        self.import_check = import_check
+        self.now = now
+        self.sleep = sleep
+        self.poll_seconds = poll_seconds
+        self._poll = timedelta(seconds=poll_seconds)
+        self.state = step.initial_state()
+        self._stop = False
+        self._idle = False                      # "idle" pushed since the last start
+        self._data: Optional[Tuple[str, Path]] = None   # (repo, train.bin), checked
+        self._overdue = set()                   # pending names alerted (once per process)
+
+    def request_stop(self) -> None:
+        """Safe from a signal handler: it only sets a flag."""
+        self._stop = True
+
+    def run(self) -> int:
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.state = step.note_start(self.clone.read_state(), self.now())
+        self._push("runner started")
+        while not self._stop:
+            self._pass()
+        run = self.state["run"]
+        self.state = step.set_status(self.state, "stopped", self.now())
+        self._push(f"stopped {run['name']}" if run else "stopped")
+        return 0
+
+    # ---- one pass -------------------------------------------------------- #
+
+    def _pass(self) -> None:
+        if not self.clone.pull():
+            log("pull failed; going on with the local copy")
+        self._retry_pending()
+        if self._stop:
+            return
+        entry = self._next_entry()
+        if entry is None or self._stop or not self._resources_ok(entry):
+            return
+        if self.state["run"] is None and not self._start(entry):
+            return
+        ready = self._preflight()
+        if ready is not None and not self._stop:
+            self._session(*ready)
+
+    def _next_entry(self) -> Optional[Dict[str, Any]]:
+        """The live run's pinned entry (queue edits never reach it), else a pick."""
+        if self.state["run"]:
+            return self.state["run"]["entry"]
+        queue, taken = self._queue()
+        before = self.state["alert"]
+        self.state, entry = step.pick(self.state, queue, taken, self.now())
+        if self.state["alert"] != before:
+            self._push("alert")
+        if entry is not None:
+            return entry
+        if self.state["status"] != "idle":
+            self.state = step.set_status(self.state, "idle", self.now())
+        if not self._idle:
+            self._push("idle")
+            self._idle = True
+        self._wait(IDLE_POLL)
+        return None
+
+    def _queue(self) -> Tuple[List[Dict[str, Any]], set]:
+        try:
+            return (load_queue(self.clone.path / QUEUE),
+                    taken_names(self.clone.path / CHAIN_STATE, self.clone.path / VAST_STATE))
+        except Exception as error:  # noqa: BLE001 - a bad edit must not crash-loop the runner
+            self._alert(f"queue or chain/Vast state unreadable: {self._public(error)}")
+            return [], set()
+
+    def _resources_ok(self, entry: Dict[str, Any]) -> bool:
+        """Free disk, then the GPU model, before a run starts or resumes."""
+        free = self.free_gb(self.home)
+        if free < MIN_FREE_GB:
+            self._alert(f"free disk {int(free)} GB < {MIN_FREE_GB} GB; no run starts")
+        else:
+            device = self._device()
+            if host.gpu_matches(device, entry["gpu"]):
+                return True
+            self._alert(f"{entry['name']}: GPU is {device}, not {entry['gpu']}")
+        self._wait(IDLE_POLL)
+        return False
+
+    def _device(self) -> str:
+        try:
+            return self.gpu_name() or "unknown"
+        except Exception as error:  # noqa: BLE001 - e.g. no driver yet at boot
+            log(f"no GPU name: {error!r}")
+            return "unknown"
+
+    def _start(self, entry: Dict[str, Any]) -> bool:
+        commit = self.clone.head()
+        if not commit:
+            log("no head commit to pin a run to; trying again")
+            self._wait(self._poll)
+            return False
+        self.state = step.start(self.state, entry, commit, self.now())
+        self._idle = False
+        self._push(f"start {entry['name']}")
+        return True
+
+    def _preflight(self) -> Optional[Tuple[Path, Path]]:
+        """(worktree, train.bin) when the live run may train; else None, having
+        waited or refused the run."""
+        run = self.state["run"]
+        name, entry, commit = run["name"], run["entry"], run["commit"]
+        data = self._fetch(entry["data"].split(":", 1)[0])
+        if data is None or self._stop:
+            return None
+        try:
+            worktree = self.clone.worktree(commit, self.home / "worktrees" / name)
+        except (ValueError, RuntimeError, OSError) as error:
+            log(f"{name}: worktree at {commit}: {error}")
+            return self._refuse(f"{name}: cannot check out {commit[:7]} into its worktree")
+        root = worktree.resolve()
+        for key in ("model", "train"):
+            path = (worktree / entry[key]).resolve()
+            if not (path.is_relative_to(root) and path.is_file()):
+                return self._refuse(f"{name}: {entry[key]} not found at {commit[:7]}")
+        try:
+            where = Path(self.import_check(worktree)).resolve()
+        except Exception as error:  # noqa: BLE001 - it cannot train either way
+            log(f"{name}: import check failed: {error!r}")
+            return self._refuse(f"{name}: cannot import deluge at {commit[:7]}")
+        if not where.is_relative_to(root):
+            return self._refuse(f"{name}: imports deluge from outside its worktree")
+        if run["tokens_seen"] > 0 and host.newest_checkpoint(self._out(name)) is None:
+            return self._refuse(f"{name}: has trained {run['tokens_seen']} tokens but no "
+                                f"checkpoint in its run directory")
+        return worktree, data
+
+    def _fetch(self, repo: str) -> Optional[Path]:
+        """train.bin, fetched and checked once per process (one data dir: a
+        different repo fetches again)."""
+        if self._data is not None and self._data[0] == repo:
+            return self._data[1]
+        try:
+            train = Path(self.fetch_data(repo, self.home / "data"))
+        except ValueError as error:
+            self._alert(f"{repo}: data failed its checksums: {self._public(error)}")
+            self._wait(IDLE_POLL)
+            return None
+        except Exception as error:  # noqa: BLE001 - no network yet: wait, never crash
+            log(f"fetching {repo} failed ({error!r}); trying again")
+            self._wait(self._poll)
+            return None
+        self._data = (repo, train)
+        return train
+
+    # ---- a session ------------------------------------------------------- #
+
+    def _session(self, worktree: Path, data: Path) -> None:
+        run = self.state["run"]
+        name, entry = run["name"], run["entry"]
+        out = self._out(name)
+        started = self.now()
+        self.state = step.set_status(step.begin_session(self.state, started), "running",
+                                     started)
+        self._push(f"session {self.state['run']['sessions']} of {name}")
+        proc = self.process(train_command(entry, worktree, data, out), worktree,
+                            out / "train.out", f"deluge-local: training {name}")
+        code = self._train(name, proc, out, started)
+        now = self.now()
+        if code == step.DONE and not (out / host.FINAL_EVAL).is_file():
+            # the exporter needs it: never hand off without it
+            self.state = step.refuse(step.close_session(self.state, code, now),
+                                     f"{name}: exited 0 without {host.FINAL_EVAL}; "
+                                     f"not handed off", now)
+            self._push(f"refused {name}")
+            return
+        session = Session(exit_code=code, tokens_seen=tokens_seen(out / host.LOG),
+                          stop_requested=self._stop, started=started)
+        self.state, outcome = step.after_session(self.state, session, now)
+        if outcome == "stopped":
+            return                              # run() pushes "stopped <name>"
+        self._push(f"{outcome} {name}")
+        if outcome == "handoff":
+            self._retry_pending()
+
+    def _train(self, name: str, proc, out: Path, started: datetime) -> int:
+        try:
+            proc.start()
+        except Exception as error:  # noqa: BLE001 - a crash, not a crash-looping runner
+            log(f"{name}: the trainer did not start: {error!r}")
+            return 1
+        if not proc.inhibited:
+            self._alert(f"{name}: no sleep block (systemd-inhibit failed); the PC may suspend")
+        beat = started + HEARTBEAT
+        while proc.poll() is None:
+            if self._stop:
+                proc.stop()                     # the trainer saves, then exits 2
+                break
+            if self.now() >= beat:
+                self._heartbeat(out)
+                beat = self.now() + HEARTBEAT
+            self.sleep(self.poll_seconds)
+        return proc.wait()
+
+    def _heartbeat(self, out: Path) -> None:
+        self.state = step.touch(self.state, self.now(), progress(out / host.LOG))
+        self._push("heartbeat")
+        self._retry_pending()
+
+    # ---- hand-offs ------------------------------------------------------- #
+
+    def _retry_pending(self) -> None:
+        for record in list(self.state["pending"]):
+            if self._stop:
+                return                          # never begin an upload after a stop
+            name = record["name"]
+            if self._upload(name):
+                self.state = step.handed_off(self.state, name, self.now())
+                self._push(f"handed off {name}")
+            elif (name not in self._overdue and self.now()
+                  - datetime.fromisoformat(record["finished"]) > PENDING_ALERT):
+                self._overdue.add(name)
+                self._alert(f"{name}: hand-off pending since {record['finished']}")
+
+    def _upload(self, name: str) -> bool:
+        out = self._out(name)
+        files = [out / host.FINAL_EVAL, out / host.LOG, self.home / "data" / "provenance.json",
+                 host.newest_checkpoint(out)]
+        if any(f is None or not f.is_file() for f in files):
+            log(f"{name}: a hand-off file is missing from {out} or the data dir")
+            return False
+        return host.upload(self.scratch, name, files)
+
+    # ---- helpers --------------------------------------------------------- #
+
+    def _out(self, name: str) -> Path:
+        return self.home / "runs" / name
+
+    def _refuse(self, why: str) -> None:
+        """Fail the live run with an alert; None, for _preflight to return."""
+        name = self.state["run"]["name"]
+        self.state = step.refuse(self.state, why, self.now())
+        self._push(f"refused {name}")
+        return None
+
+    def _alert(self, message: str) -> None:
+        """Set and push an alert, unless it is the alert already set."""
+        alert = self.state["alert"]
+        if alert is not None and alert["message"] == message:
+            return
+        self.state = step.set_alert(self.state, message, self.now())
+        self._push("alert")
+
+    def _push(self, message: str) -> None:
+        if not self.clone.push_state(self.state, message):
+            log(f"push of {message!r} failed; the next push carries the state")
+
+    def _wait(self, duration: timedelta) -> None:
+        """Sleep in poll_seconds slices, ending early on a stop."""
+        end = self.now() + duration
+        while not self._stop:
+            left = (end - self.now()).total_seconds()
+            if left <= 0:
+                return
+            self.sleep(min(self.poll_seconds, left))
+
+    def _public(self, error: Exception) -> str:
+        """An error's text without this machine's paths: the state is public."""
+        text = str(error)
+        for root in (self.clone.path, self.home):
+            text = text.replace(f"{root}/", "").replace(str(root), ".")
+        return text

@@ -228,3 +228,25 @@ def test_state_is_json_and_public():
     blob = json.dumps(s)
     for bad in ("/home/", Path.home().name, socket.gethostname()):
         assert bad not in blob
+
+
+def test_set_status_changes_only_the_status_and_its_time():
+    s = running()
+    s2 = step.set_status(s, "stopped", at(1))
+    assert s2["status"] == "stopped" and s2["updated"] == "2026-12-04T11:00:00+00:00"
+    rest = lambda x: {k: v for k, v in x.items() if k not in ("status", "updated")}  # noqa: E731
+    assert rest(s2) == rest(s)
+    assert s["status"] == "running"
+    with pytest.raises(ValueError):
+        step.set_status(s, "done", at(1))
+
+
+def test_close_session_records_only_the_end_and_exit_code():
+    s = running()
+    s2 = step.close_session(s, 0, at(2))
+    assert s2["run"]["history"] == [{"session": 1, "start": "2026-12-04T10:00:00+00:00",
+                                     "end": "2026-12-04T12:00:00+00:00", "exit_code": 0}]
+    assert {k: v for k, v in s2["run"].items() if k != "history"} == \
+        {k: v for k, v in s["run"].items() if k != "history"}
+    assert s2["pending"] == [] and s2["status"] == "running"
+    assert s["run"]["history"][-1]["end"] is None
