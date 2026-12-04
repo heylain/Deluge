@@ -114,16 +114,17 @@ def hub(tmp_path, monkeypatch):
     (repo / "heldout.bin").write_bytes(bytes(20))
     (repo / "provenance.json").write_text(json.dumps({"tokens": {"train": 50, "heldout": 10}}))
     write_checksums(repo)
-    downloads = []
+    downloads, tokens = [], []
 
-    def download(repo_id, filename, dest):
+    def download(repo_id, filename, dest, token=None):
         assert repo_id == "HeyLain/deluge-long4k"
         downloads.append(filename)
+        tokens.append(token)
         Path(dest).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo / filename, Path(dest) / filename)
 
     monkeypatch.setattr(host, "hf_download", download)
-    return types.SimpleNamespace(dir=repo, downloads=downloads)
+    return types.SimpleNamespace(dir=repo, downloads=downloads, tokens=tokens)
 
 
 @pytest.fixture
@@ -455,6 +456,24 @@ def test_data_comes_from_the_dataset_repo(tmp_path, monkeypatch):
     assert calls == [{"repo_id": "HeyLain/deluge-long4k", "repo_type": "dataset",
                       "filename": "train.bin", "local_dir": tmp_path,
                       "token": "hf_dataToken"}]
+
+
+def test_fetch_data_takes_an_explicit_token(tmp_path, hub, monkeypatch):
+    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
+    host.fetch_data("HeyLain/deluge-long4k", tmp_path / "d", token="hf_given")
+    assert hub.tokens == ["hf_given"] * len(DATA)
+    host.fetch_data("HeyLain/deluge-long4k", tmp_path / "e")
+    assert hub.tokens[len(DATA):] == [None] * len(DATA)
+
+
+def test_hf_download_uses_an_explicit_token_without_the_env(tmp_path, monkeypatch):
+    calls = []
+    fake = types.ModuleType("huggingface_hub")
+    fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
+    host.hf_download("r/r", "train.bin", tmp_path, token="hf_given")
+    assert calls[0]["token"] == "hf_given"
 
 
 def test_data_never_falls_back_to_the_bucket_token(tmp_path, monkeypatch):

@@ -3,16 +3,18 @@
 Run hourly by .github/workflows/export.yml, apart from the chain's tick so a
 tick never waits on a multi-GB transfer (M1 design 9). Idempotent, with no
 ledger of its own: the work is read off the done records in
-.github/chain/state.json and .github/vast/state.json, and each of a run's two
+.github/chain/state.json, .github/vast/state.json and .github/local/state.json,
+and each of a run's two
 steps is skipped once its marker is in the repo. A Kaggle record's files come
-from its kernel's output; a Vast record's (platform == "vast") from its folder
-in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
+from its kernel's output; a Vast or local record's (platform == "vast" or
+"local") from its folder in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
 folder is deleted only once its run's export.json is in the checkout, that is
 committed, so a failed marker commit leaves the source for the retry.
 
   results     docs/results/runs/<name>/: final_eval.json (the marker),
               evals.csv, a downsampled train.csv and platform.json (the env of
-              every session; a Vast run's GPU, image and history too), from the
+              every session; a Vast run's GPU, image and history too, a local run's GPU and
+              history), from the
               output of the kernel that ran the last session. The workflow commits them at
               once, so a verdict never waits on Hugging Face.
   checkpoint  the newest step-*.pt, the full log.jsonl and a run.json to
@@ -48,6 +50,8 @@ STATE = Path(".github/chain/state.json")
 VAST_STATE = Path(".github/vast/state.json")
 QUEUE = Path("configs/chain/runs.yaml")
 VAST_QUEUE = Path("configs/vast/runs.yaml")
+LOCAL_STATE = Path(".github/local/state.json")
+LOCAL_QUEUE = Path("configs/local/runs.yaml")
 VAST_CONFIG = Path("configs/vast/vast.yaml")
 CONFIG = Path("configs/chain/export.yaml")
 RESULTS = Path("docs/results/runs")
@@ -71,6 +75,11 @@ def is_vast(record: Dict[str, Any]) -> bool:
     return record.get("platform") == "vast"
 
 
+def from_scratch(record: Dict[str, Any]) -> bool:
+    """Its files are in the scratch bucket: a Vast run's, or a local run's."""
+    return record.get("platform") in ("vast", "local")
+
+
 def read_done(*paths: Path) -> Dict[str, Any]:
     """The done records of every state file there is, as one state."""
     done: List[Dict[str, Any]] = []
@@ -83,18 +92,18 @@ def read_done(*paths: Path) -> Dict[str, Any]:
 def due(state: Dict[str, Any], step: str, root: Path) -> List[Dict[str, Any]]:
     """Done records that asked for export and still lack this step's marker.
 
-    A Kaggle record needs its side. A Vast record's checkpoint step waits for
+    A Kaggle record needs its side. A scratch record's checkpoint step waits for
     its results marker: the sweep deletes the scratch folder once the
     checkpoint is exported, and it is the results step's only source.
     """
     def wanted(record: Dict[str, Any]) -> bool:
         if not record.get("export") or record.get("skipped"):
             return False
-        if not is_vast(record) and not record.get("side"):
+        if not from_scratch(record) and not record.get("side"):
             return False
         if (root / record["name"] / MARKERS[step]).exists():
             return False
-        return not (is_vast(record) and step == "checkpoint"
+        return not (from_scratch(record) and step == "checkpoint"
                     and not (root / record["name"] / MARKERS["results"]).exists())
 
     return [record for record in state["done"] if wanted(record)]
@@ -181,10 +190,10 @@ def _find(directory: Path, name: str) -> Path:
 
 def source_for(record: Dict[str, Any], kaggle, scratch) -> Callable[[Path, str], None]:
     """fetch(dest, pattern) for the place the record's files are: its scratch
-    folder if it ran on Vast, else its Kaggle kernel's output."""
-    if is_vast(record):
+    folder if it ran on Vast or locally, else its Kaggle kernel's output."""
+    if from_scratch(record):
         if scratch is None:
-            raise ExportError("no scratch bucket to fetch a Vast run from")
+            raise ExportError("no scratch bucket to fetch a Vast or local run from")
         return lambda dest, pattern: scratch.fetch(record["name"], dest, pattern)
     slug = kernel_slug(record["name"], record["side"])
     return lambda dest, pattern: kaggle.fetch_output(slug, dest, pattern)
@@ -195,6 +204,8 @@ def platform_info(record: Dict[str, Any], log: Path) -> Dict[str, Any]:
     if is_vast(record):
         info.update(gpu=record.get("gpu"), image=record.get("image"),
                     history=record.get("history"))
+    elif record.get("platform") == "local":
+        info.update(gpu=record.get("gpu"), history=record.get("history"))
     return info
 
 
@@ -249,7 +260,7 @@ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Pa
     if not hf_repo:
         raise ExportError(f"set hf_repo in {CONFIG}: the checkpoint has nowhere to go")
     name = record["name"]
-    where = f"scratch:{name}" if is_vast(record) else kernel_slug(name, record["side"])
+    where = f"scratch:{name}" if from_scratch(record) else kernel_slug(name, record["side"])
     fetch = source_for(record, kaggle, scratch)
     with tempfile.TemporaryDirectory() as tmp:
         fetched = Path(tmp) / "fetched"
@@ -269,8 +280,12 @@ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Pa
         }, indent=2) + "\n")
         size, digest = (stage / newest.name).stat().st_size, sha256(stage / newest.name)
         upload(stage, hf_repo, name)
-    source = ({"source": f"vast:{record['instance_id']}"} if is_vast(record)
-              else {"source_kernel": f"{owner}/{where}"})
+    if is_vast(record):
+        source = {"source": f"vast:{record['instance_id']}"}
+    elif from_scratch(record):
+        source = {"source": "local"}
+    else:
+        source = {"source_kernel": f"{owner}/{where}"}
     out = root / name
     out.mkdir(parents=True, exist_ok=True)
     marker = out / MARKERS["checkpoint"]
@@ -281,13 +296,13 @@ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Pa
 
 
 def sweep_scratch(state: Dict[str, Any], root: Path, scratch, now: datetime) -> int:
-    """Delete the scratch folder of every Vast run whose export.json is already
+    """Delete the scratch folder of every Vast or local run whose export.json is already
     in the checkout (so committed: the workflow commits after this step, and the
     next hour's run sees it), and which the bucket still holds. Not in the run
     that exports: if that run's commit failed, the folder is the retry's source.
     A failure is reported and retried next hour; the exit code is 1 only for a
     run past GRACE, as for an export."""
-    exported = [r for r in state["done"] if is_vast(r)
+    exported = [r for r in state["done"] if from_scratch(r)
                 and (root / r["name"] / MARKERS["checkpoint"]).exists()]
     if not exported:
         return 0
@@ -331,7 +346,7 @@ def pinned_entry(record: Dict[str, Any], queue: Path,
     """The run's queue entry as it read at the commit the run pinned, which is
     what ran: runs.yaml may have been edited since, which only matters for runs
     not yet started. Today's queue only for a record with no commit. `path` is
-    the queue's place in the repo: the chain's or the Vast one."""
+    the queue's place in the repo: the chain's, the Vast one or the local one."""
     commit = record.get("commit")
     text = show(commit, path.as_posix()) if commit else queue.read_text()
     return queue_entry(text, record["name"])
@@ -340,7 +355,8 @@ def pinned_entry(record: Dict[str, Any], queue: Path,
 def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime,
              upload: Callable = hf_upload, hf_repo: Optional[str] = None,
              queue: Path = QUEUE, owner: str = "", show: Callable = git_show,
-             scratch=None, vast_queue: Path = VAST_QUEUE) -> int:
+             scratch=None, vast_queue: Path = VAST_QUEUE,
+             local_queue: Path = LOCAL_QUEUE) -> int:
     code = sweep_scratch(state, root, scratch, now) if step == "checkpoint" else 0
     for record in due(state, step, root):
         name = record["name"]
@@ -348,8 +364,12 @@ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime
             if step == "results":
                 export_results(record, kaggle, root, scratch)
             else:
-                entry = (pinned_entry(record, vast_queue, show, VAST_QUEUE) if is_vast(record)
-                         else pinned_entry(record, queue, show))
+                if is_vast(record):
+                    entry = pinned_entry(record, vast_queue, show, VAST_QUEUE)
+                elif from_scratch(record):
+                    entry = pinned_entry(record, local_queue, show, LOCAL_QUEUE)
+                else:
+                    entry = pinned_entry(record, queue, show)
                 export_checkpoint(record, kaggle, upload, root, hf_repo, entry, owner,
                                   scratch)
         except Exception as error:  # noqa: BLE001 - any failure: retry next hour
@@ -387,6 +407,8 @@ def main(argv=None) -> int:
     parser.add_argument("--vast-state", type=Path, default=VAST_STATE)
     parser.add_argument("--queue", type=Path, default=QUEUE)
     parser.add_argument("--vast-queue", type=Path, default=VAST_QUEUE)
+    parser.add_argument("--local-state", type=Path, default=LOCAL_STATE)
+    parser.add_argument("--local-queue", type=Path, default=LOCAL_QUEUE)
     parser.add_argument("--vast-config", type=Path, default=VAST_CONFIG)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--root", type=Path, default=RESULTS)
@@ -396,9 +418,9 @@ def main(argv=None) -> int:
     if not owner:
         parser.error("KAGGLE_USERNAME is not set (a repo secret, in the workflow)")
     config = yaml.safe_load(args.config.read_text()) or {}
-    state = read_done(args.state, args.vast_state)
+    state = read_done(args.state, args.vast_state, args.local_state)
     scratch = None
-    if any(is_vast(record) for record in state["done"]):
+    if any(from_scratch(record) for record in state["done"]):
         try:
             scratch = make_scratch(args.vast_config)
         except Exception as error:  # noqa: BLE001 - Kaggle records still export
@@ -406,7 +428,7 @@ def main(argv=None) -> int:
     return run_step(args.step, state, KaggleCLI(owner), args.root,
                     datetime.now(timezone.utc), hf_repo=config.get("hf_repo"),
                     queue=args.queue, owner=owner, scratch=scratch,
-                    vast_queue=args.vast_queue)
+                    vast_queue=args.vast_queue, local_queue=args.local_queue)
 
 
 if __name__ == "__main__":

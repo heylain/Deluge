@@ -629,3 +629,97 @@ def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
                  "--vast-state", str(tmp_path / "vast.json"),
                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")])
     assert len(built) == 1
+
+
+# ---- a third source: the owner's own GPU ---------------------------------------- #
+
+LOCAL = {"name": "l1-run", "run_id": "l1-run@t", "commit": "fed789", "sessions": 2,
+         "finished": (NOW - timedelta(hours=1)).isoformat(timespec="seconds"),
+         "export": True, "platform": "local", "gpu": "RTX 5070 Ti",
+         "history": [{"session": 1, "start": "2026-12-05T01:00:00Z",
+                      "end": "2026-12-05T05:00:00Z", "exit_code": 0}]}
+
+
+def test_local_record_results_come_from_scratch(tmp_path):
+    scratch, kaggle = FakeScratch(vast_files(), held={"l1-run"}), FakeKaggle({})
+    out = export_results(LOCAL, kaggle, tmp_path, scratch)
+    assert scratch.calls == [("l1-run", RESULTS_FILES)] and kaggle.calls == []
+    assert json.loads((out / "final_eval.json").read_text()) == FINAL
+    assert due(state(LOCAL), "results", tmp_path / "none") == [LOCAL]   # no side needed
+
+
+def test_local_record_checkpoint_waits_for_its_results_marker(tmp_path):
+    assert due(state(LOCAL), "checkpoint", tmp_path) == []
+    mark(tmp_path, "l1-run", "final_eval.json")
+    assert due(state(LOCAL), "checkpoint", tmp_path) == [LOCAL]
+
+
+def test_local_export_json_names_the_local_source(tmp_path):
+    out = export_checkpoint(LOCAL, None, lambda *a: None, tmp_path, "heylain/deluge-runs",
+                            None, "o", scratch=FakeScratch(vast_files()))
+    marker = json.loads((out / "export.json").read_text())
+    assert marker["source"] == "local" and "source_kernel" not in marker
+    assert marker["path"] == "l1-run/step-000001907.pt"
+
+
+def test_local_platform_json_has_gpu_and_history(tmp_path):
+    out = export_results(LOCAL, None, tmp_path, FakeScratch(vast_files()))
+    platform = json.loads((out / "platform.json").read_text())
+    assert platform["gpu"] == "RTX 5070 Ti" and platform["history"] == LOCAL["history"]
+    assert "image" not in platform and platform["env"] == [{"torch": "2.9"}]
+
+
+def test_local_run_json_takes_the_local_queue_at_the_pinned_commit(tmp_path):
+    shown, uploads = [], []
+    local_queue = tmp_path / "local-runs.yaml"
+    local_queue.write_text("runs:\n  - name: l1-run\n    model: edited.yaml\n")
+
+    def show(commit, path):
+        shown.append((commit, path))
+        return "runs:\n  - name: l1-run\n    model: as-it-ran.yaml\n"
+
+    mark(tmp_path / "r", "l1-run", "final_eval.json")
+    assert run_step("checkpoint", state(LOCAL), FakeKaggle({}), tmp_path / "r", NOW,
+                    upload=lambda folder, repo, name: uploads.append(
+                        json.loads((folder / "run.json").read_text())),
+                    hf_repo="r/r", owner="o", show=show,
+                    scratch=FakeScratch(vast_files()), local_queue=local_queue) == 0
+    assert shown == [("fed789", "configs/local/runs.yaml")]
+    assert uploads[0]["run"] == {"name": "l1-run", "model": "as-it-ran.yaml"}
+
+
+def test_the_sweep_deletes_a_local_folder_once_exported(tmp_path):
+    scratch = FakeScratch(vast_files(), held={"l1-run"})
+    mark(tmp_path, "l1-run", "final_eval.json", "export.json")
+    assert checkpoint_step(tmp_path, [LOCAL], scratch) == 0
+    assert scratch.deleted == ["l1-run"]
+
+
+def test_a_failed_local_record_is_not_exported(tmp_path):
+    failed = {**LOCAL, "failed": True, "export": False}
+    assert due(state(failed), "results", tmp_path) == []
+    mark(tmp_path, "l1-run", "final_eval.json")
+    assert due(state(failed), "checkpoint", tmp_path) == []
+
+
+def test_main_reads_all_three_state_files(tmp_path, monkeypatch):
+    from deluge.chain import export
+
+    built = []
+    monkeypatch.setenv("KAGGLE_USERNAME", "o")
+    monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
+    monkeypatch.setattr(export, "make_scratch",
+                        lambda config: built.append(config) or FakeScratch(vast_files(),
+                                                                         held={"l1-run"}))
+    (tmp_path / "chain.json").write_text(json.dumps(state()))
+    (tmp_path / "vast.json").write_text(json.dumps(state()))
+    local = tmp_path / "local.json"
+    local.write_text(json.dumps({"pending": [{"name": "p1"}], "done": [LOCAL]}))
+    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
+    args = ["--step", "results", "--state", str(tmp_path / "chain.json"),
+            "--vast-state", str(tmp_path / "vast.json"), "--local-state", str(local),
+            "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")]
+    assert export.main(args) == 0 and len(built) == 1        # the local record needs scratch
+    assert (tmp_path / "r" / "l1-run" / "final_eval.json").exists()
+    done = export.read_done(tmp_path / "chain.json", tmp_path / "vast.json", local)
+    assert done == state(LOCAL)                              # pending is ignored
