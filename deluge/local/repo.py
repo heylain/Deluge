@@ -1,0 +1,87 @@
+"""The runner's own git clone: pull master, pin runs to a commit, push state.
+
+The clone is never the user's working copy. Only STATE is ever committed. No
+method raises on a git failure (a failed push must never stop training), except
+`worktree`, whose callers need to know the run cannot be pinned.
+"""
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+from . import STATE
+from .step import State, initial_state
+
+ROUNDS = 5
+
+
+class Clone:
+    def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep):
+        self.path = Path(path)
+        self._run = run_cmd
+        self._sleep = sleep
+
+    def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
+        return self._run(["git", *args], cwd=cwd or self.path,
+                         capture_output=True, text=True)
+
+    def _abort_rebase(self) -> None:
+        self._git("rebase", "--abort")  # harmless when no rebase is running
+
+    def _pull(self) -> bool:
+        # autoStash: a stray edit in the clone must not stop the rebase.
+        r = self._git("-c", "rebase.autoStash=true", "pull", "--rebase", "--quiet",
+                      "origin", "master")
+        if r.returncode != 0:
+            self._abort_rebase()
+            return False
+        return True
+
+    def pull(self) -> bool:
+        return self._pull()
+
+    def head(self) -> str:
+        return self._git("rev-parse", "HEAD").stdout.strip()
+
+    def read_state(self) -> State:
+        f = self.path / STATE
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            return initial_state()
+        if not isinstance(data, dict):
+            return initial_state()
+        return {**initial_state(), **data}
+
+    def worktree(self, commit: str, dest: Path) -> Path:
+        dest = Path(dest)
+        full = self._git("rev-parse", "--verify", f"{commit}^{{commit}}").stdout.strip()
+        if dest.exists():
+            at = self._git("rev-parse", "HEAD", cwd=dest).stdout.strip()
+            if full and at == full:
+                return dest
+            raise ValueError(f"{dest} exists at {at or 'an unknown commit'}, not {commit}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        r = self._git("worktree", "add", "--detach", str(dest), commit)
+        if r.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
+        return dest
+
+    def push_state(self, state: State, message: str) -> bool:
+        f = self.path / STATE
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(state, indent=2) + "\n")
+        path = str(STATE)
+        # -f: the file is ours even if a .gitignore rule would match it.
+        if self._git("add", "-f", "--", path).returncode == 0:
+            changed = self._git("diff", "--cached", "--quiet", "HEAD", "--", path)
+            if changed.returncode == 1:
+                self._git("commit", "--quiet", "-m", f"local: {message}", "--", path)
+        for attempt in range(1, ROUNDS + 1):
+            if self._pull() and self._git("push", "--quiet", "origin",
+                                          "HEAD:master").returncode == 0:
+                return True
+            if attempt < ROUNDS:
+                self._sleep(5 * attempt)
+        return False

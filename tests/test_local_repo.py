@@ -1,0 +1,144 @@
+import json
+import subprocess
+
+import pytest
+
+from deluge.local import STATE
+from deluge.local.repo import Clone
+from deluge.local.step import initial_state
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _identify(path):
+    git(path, "config", "user.name", "t")
+    git(path, "config", "user.email", "t@example.invalid")
+
+
+@pytest.fixture
+def repos(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "master", str(origin))
+    seed = tmp_path / "seed"
+    git(tmp_path, "init", "-b", "master", str(seed))
+    _identify(seed)
+    (seed / "README").write_text("hi\n")
+    git(seed, "add", "README")
+    git(seed, "commit", "-m", "init")
+    git(seed, "push", str(origin), "master")
+    out = {"origin": origin, "tmp": tmp_path}
+    for name in ("runner", "human"):
+        git(tmp_path, "clone", "-b", "master", str(origin), name)
+        _identify(tmp_path / name)
+        out[name] = tmp_path / name
+    out["clone"] = Clone(out["runner"], sleep=lambda s: None)
+    return out
+
+
+def test_push_state_commits_only_the_state_file_with_a_local_prefix(repos):
+    runner, clone = repos["runner"], repos["clone"]
+    (runner / "stray.txt").write_text("x")
+    (runner / "README").write_text("edited\n")
+    git(runner, "add", "README")
+    state = {**initial_state(), "status": "running"}
+    assert clone.push_state(state, "start a") is True
+    assert git(runner, "log", "-1", "--format=%s") == "local: start a"
+    assert git(runner, "show", "--name-only", "--format=", "HEAD") == str(STATE)
+    assert git(repos["origin"], "log", "-1", "--format=%s", "master") == "local: start a"
+    assert (runner / STATE).read_text() == json.dumps(state, indent=2) + "\n"
+    assert "stray.txt" in git(runner, "status", "--porcelain")
+    assert clone.read_state()["status"] == "running"
+
+
+def test_read_state_fills_missing_keys(repos):
+    clone = repos["clone"]
+    assert clone.read_state() == initial_state()
+    (repos["runner"] / STATE).parent.mkdir(parents=True)
+    (repos["runner"] / STATE).write_text(json.dumps({"status": "running"}))
+    got = clone.read_state()
+    assert got["status"] == "running" and got["skipped"] == []
+
+
+def test_a_racing_push_is_rebased_and_retried(repos):
+    runner, human = repos["runner"], repos["human"]
+    calls = []
+
+    def racing(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "commit"] and len(calls) < 50 and not getattr(racing, "done", False):
+            racing.done = True
+            r = subprocess.run(cmd, **kw)
+            (human / "other.txt").write_text("o")
+            git(human, "add", "other.txt")
+            git(human, "commit", "-m", "human")
+            git(human, "push", "origin", "master")
+            return r
+        return subprocess.run(cmd, **kw)
+
+    clone = Clone(runner, run_cmd=racing, sleep=lambda s: None)
+    assert clone.push_state(initial_state(), "m") is True
+    git(repos["origin"], "rev-parse", "master")
+    log = git(repos["origin"], "log", "--format=%s", "master")
+    assert log.splitlines()[:2] == ["local: m", "human"]
+
+
+def test_a_failed_push_keeps_the_commit_for_later(repos):
+    runner, clone, origin = repos["runner"], repos["clone"], repos["origin"]
+    gone = repos["tmp"] / "origin-away.git"
+    origin.rename(gone)
+    assert clone.push_state({**initial_state(), "status": "running"}, "one") is False
+    assert git(runner, "log", "-1", "--format=%s") == "local: one"
+    gone.rename(origin)
+    assert clone.push_state({**initial_state(), "status": "stopped"}, "two") is True
+    assert git(origin, "log", "--format=%s", "-2", "master").splitlines() == ["local: two", "local: one"]
+
+
+def test_unchanged_state_still_pushes_earlier_commits(repos):
+    origin, clone = repos["origin"], repos["clone"]
+    gone = repos["tmp"] / "away.git"
+    origin.rename(gone)
+    assert clone.push_state(initial_state(), "one") is False
+    gone.rename(origin)
+    assert clone.push_state(initial_state(), "same") is True
+    assert git(origin, "log", "-1", "--format=%s", "master") == "local: one"
+
+
+def test_a_conflicting_rebase_is_aborted(repos):
+    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+    (human / STATE).parent.mkdir(parents=True)
+    (human / STATE).write_text("human wrote this\n")
+    git(human, "add", "-f", str(STATE))
+    git(human, "commit", "-m", "human state")
+    git(human, "push", "origin", "master")
+    assert clone.push_state(initial_state(), "m") is False
+    assert not (runner / ".git" / "rebase-merge").exists()
+    assert not (runner / ".git" / "rebase-apply").exists()
+    assert git(runner, "log", "-1", "--format=%s") == "local: m"
+
+
+def test_worktree_pins_and_reuses(repos, tmp_path):
+    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+    old = clone.head()
+    dest = tmp_path / "wt" / "a"
+    assert clone.worktree(old, dest) == dest
+    (human / "new.txt").write_text("n")
+    git(human, "add", "new.txt")
+    git(human, "commit", "-m", "more")
+    git(human, "push", "origin", "master")
+    assert clone.pull() is True
+    assert clone.head() != old
+    assert git(dest, "rev-parse", "HEAD") == old
+    assert clone.worktree(old, dest) == dest
+    with pytest.raises(ValueError):
+        clone.worktree(clone.head(), dest)
+
+
+def test_pull_failure_is_false_not_raise(repos):
+    origin = repos["origin"]
+    origin.rename(repos["tmp"] / "away.git")
+    assert repos["clone"].pull() is False
