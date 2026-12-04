@@ -1,0 +1,217 @@
+import json
+import socket
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from deluge.local import step
+from deluge.local.step import MAX_CRASHES, Session, initial_state
+
+T0 = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def at(hours=0.0):
+    return T0 + timedelta(hours=hours)
+
+
+def entry(name="a0", **kw):
+    e = {"name": name, "model": "m.yaml", "train": "t.yaml", "data": "o/r:x.bin",
+         "gpu": "RTX 5070 Ti", "micro_batch": 2, "export": True}
+    e.update(kw)
+    return e
+
+
+def session(code=1, tokens=0, stop=False, started=None):
+    return Session(exit_code=code, tokens_seen=tokens, stop_requested=stop,
+                   started=started or T0)
+
+
+def running(name="a0", now=T0):
+    s = step.start(initial_state(), entry(name), "abc123", now)
+    return step.begin_session(s, now)
+
+
+def test_pick_skips_done_pending_live_and_taken():
+    queue = [entry(n) for n in ("d", "p", "l", "t", "free")]
+    s = initial_state()
+    s["done"].append({"name": "d"})
+    s["pending"].append({"name": "p"})
+    s["run"] = {"name": "l"}
+    s2, picked = step.pick(s, queue, {"t"}, T0)
+    assert picked["name"] == "free"
+    assert s2["alert"]["message"] == "t: name already used by the Kaggle chain or Vast; rename it"
+    assert s["alert"] is None
+
+
+def test_a_taken_name_alerts_once():
+    s, _ = step.pick(initial_state(), [entry("t")], {"t"}, T0)
+    first = s["alert"]
+    s2, picked = step.pick(s, [entry("t")], {"t"}, at(1))
+    assert picked is None
+    assert s2["alert"] == first
+
+
+def test_start_pins_the_commit_and_entry():
+    e = entry()
+    s = step.start(initial_state(), e, "abc123", T0)
+    assert s["status"] == "running"
+    assert s["run"] == {"name": "a0", "run_id": "a0@2026-12-04T10:00:00+00:00",
+                        "commit": "abc123", "entry": e, "sessions": 0,
+                        "crash_streak": 0, "tokens_seen": 0, "history": []}
+
+
+def test_begin_session_appends_history():
+    s = running()
+    assert s["run"]["sessions"] == 1
+    assert s["run"]["history"] == [{"session": 1, "start": "2026-12-04T10:00:00+00:00",
+                                    "end": None, "exit_code": None}]
+
+
+def test_exit_0_moves_the_run_to_pending():
+    s, outcome = step.after_session(running(), session(0, 100), at(1))
+    assert outcome == "handoff"
+    assert s["run"] is None
+    rec = s["pending"][0]
+    assert rec["platform"] == "local" and rec["export"] is True
+    assert "failed" not in rec
+    assert rec["gpu"] == "RTX 5070 Ti"
+    assert rec["history"][0]["exit_code"] == 0
+    assert rec["history"][0]["end"] == "2026-12-04T11:00:00+00:00"
+
+
+@pytest.mark.parametrize("code", [2, -15, 1])
+def test_a_stop_is_never_a_crash(code):
+    s, outcome = step.after_session(running(), session(code, 0, stop=True), at(1))
+    assert outcome == "stopped"
+    assert s["status"] == "stopped"
+    assert s["run"]["crash_streak"] == 0
+    assert s["run"] is not None
+
+
+def test_exit_0_with_a_stop_still_hands_off():
+    s, outcome = step.after_session(running(), session(0, 5, stop=True), at(1))
+    assert outcome == "handoff"
+    assert len(s["pending"]) == 1
+
+
+def crash(s, tokens, hours):
+    s = step.begin_session(s, at(hours))
+    return step.after_session(s, session(1, tokens), at(hours + 0.5))
+
+
+def test_three_crashes_without_progress_fail_the_run():
+    s = running()
+    s, o1 = step.after_session(s, session(1, 0), at(1))
+    s, o2 = crash(s, 0, 2)
+    s, o3 = crash(s, 0, 3)
+    assert (o1, o2, o3) == ("retry", "retry", "failed")
+    assert s["run"] is None
+    assert s["done"][-1]["failed"] is True and s["done"][-1]["export"] is False
+    assert s["pending"] == []
+    assert "a0" in s["alert"]["message"] and "exit code 1" in s["alert"]["message"]
+
+
+def test_progress_resets_the_crash_count():
+    s = running()
+    streaks, outcomes = [], []
+    s, o = step.after_session(s, session(1, 0), at(1))
+    for i, tokens in enumerate([0, 5_000_000, 5_000_000, 5_000_000]):
+        streaks.append(s["run"]["crash_streak"] if s["run"] else None)
+        outcomes.append(o)
+        s, o = crash(s, tokens, 2 + i)
+    assert streaks == [1, 2, 1, 2]
+    assert outcomes[:3] == ["retry", "retry", "retry"] and o == "failed"
+
+
+def test_exit_2_without_a_stop_is_a_crash():
+    s, outcome = step.after_session(running(), session(2, 0), at(1))
+    assert outcome == "retry"
+    assert s["run"]["crash_streak"] == 1
+    assert s["status"] == "running"
+
+
+def test_a_heartbeat_does_not_mask_a_no_progress_crash():
+    s = running()
+    s = step.touch(s, at(1), {"step": 50, "tokens_seen": 9_000_000,
+                              "tokens_per_second": 9000.0})
+    assert s["run"]["progress"] == {"step": 50, "tokens_seen": 9_000_000,
+                                    "tokens_per_second": 9000.0}
+    assert s["run"]["tokens_seen"] == 0
+    s, _ = step.after_session(s, session(1, 0), at(2))
+    assert s["run"]["crash_streak"] == 1
+    s = step.begin_session(s, at(3))
+    s = step.touch(s, at(4), {"step": 60, "tokens_seen": 1, "tokens_per_second": 1.0})
+    s, _ = step.after_session(s, session(1, 0), at(5))
+    assert s["run"]["crash_streak"] == 2
+
+
+def test_progress_then_crash_resets_streak_despite_heartbeat():
+    s, _ = step.after_session(running(), session(1, 0), at(1))
+    s = step.begin_session(s, at(2))
+    s = step.touch(s, at(3), {"step": 9, "tokens_seen": 5_000_000,
+                              "tokens_per_second": 1.0})
+    s, _ = step.after_session(s, session(1, 5_000_000), at(4))
+    assert s["run"]["crash_streak"] == 1
+    assert s["run"]["tokens_seen"] == 5_000_000
+
+
+def test_handed_off_moves_pending_to_done():
+    s, _ = step.after_session(running(), session(0, 1), at(1))
+    s = step.handed_off(s, "a0", at(2))
+    assert s["pending"] == [] and s["done"][0]["name"] == "a0"
+
+
+def test_refuse_records_a_failed_run_and_alerts():
+    s = step.refuse(running(), "wrong gpu", at(1))
+    assert s["run"] is None
+    assert s["done"][-1]["failed"] is True and s["done"][-1]["export"] is False
+    assert s["alert"]["message"] == "wrong gpu"
+    assert s["alert"]["time"] == "2026-12-04T11:00:00+00:00"
+
+
+def test_every_change_refreshes_updated():
+    now = at(5)
+    iso = "2026-12-04T15:00:00+00:00"
+    s = initial_state()
+    assert step.start(s, entry(), "c", now)["updated"] == iso
+    assert step.pick(s, [], set(), now)[0]["updated"] == iso
+    assert step.set_alert(s, "m", now)["updated"] == iso
+    assert step.note_start(s, now)["updated"] == iso
+    assert step.touch(s, now)["updated"] == iso
+    r = step.start(s, entry(), "c", T0)
+    assert step.begin_session(r, now)["updated"] == iso
+    assert step.after_session(r, session(1), now)[0]["updated"] == iso
+    assert step.refuse(r, "x", now)["updated"] == iso
+    assert step.handed_off(r, "a0", now)["updated"] == iso
+
+
+def test_three_runner_starts_in_six_hours_alert_once():
+    s = initial_state()
+    s = step.note_start(s, at(0))
+    s = step.note_start(s, at(1))
+    assert s["alert"] is None
+    s = step.note_start(s, at(2))
+    assert s["alert"]["message"] == "runner restarted 3 times in 6 h"
+    first = s["alert"]
+    s = step.note_start(s, at(2.5))
+    assert s["alert"] == first
+    s = initial_state()
+    for h in (0, 7, 14, 21):
+        s = step.note_start(s, at(h))
+    assert s["alert"] is None
+
+
+def test_state_is_json_and_public():
+    s = initial_state()
+    s, _ = step.pick(s, [entry("t")], {"t"}, T0)
+    s = step.note_start(s, T0)
+    s = step.start(s, entry(), "abc", T0)
+    s = step.begin_session(s, T0)
+    s = step.touch(s, at(1), {"step": 1, "tokens_seen": 2, "tokens_per_second": 3.0})
+    s, _ = step.after_session(s, session(0, 2), at(2))
+    s = step.handed_off(s, "a0", at(3))
+    assert json.loads(json.dumps(s)) == s
+    blob = json.dumps(s)
+    for bad in ("/home/", Path.home().name, socket.gethostname()):
+        assert bad not in blob
