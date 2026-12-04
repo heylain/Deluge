@@ -2,7 +2,8 @@
 
 The clone is never the user's working copy. Only STATE is ever committed. No
 method raises on a git failure (a failed push must never stop training), except
-`worktree`, whose callers need to know the run cannot be pinned.
+`worktree`, whose callers need to know the run cannot be pinned. Every git call
+has a TIMEOUT; one that runs out counts as a failed call.
 """
 
 import json
@@ -14,6 +15,7 @@ from . import STATE
 from .step import State, initial_state
 
 ROUNDS = 5
+TIMEOUT = 120           # seconds for any git call: a hung network is a failure
 
 
 class Clone:
@@ -23,8 +25,13 @@ class Clone:
         self._sleep = sleep
 
     def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
-        return self._run(["git", *args], cwd=cwd or self.path,
-                         capture_output=True, text=True)
+        cmd = ["git", *args]
+        try:
+            return self._run(cmd, cwd=cwd or self.path, capture_output=True, text=True,
+                             timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # exit 124, as timeout(1): every caller already treats non-zero as failed
+            return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {TIMEOUT} s")
 
     def _stash_strays(self) -> None:
         """Set aside uncommitted edits to tracked files (never popped: recover by hand)."""

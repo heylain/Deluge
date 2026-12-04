@@ -179,3 +179,19 @@ def test_a_write_failure_returns_false(repos, monkeypatch):
 
     monkeypatch.setattr("pathlib.Path.write_text", boom)
     assert repos["clone"].push_state(initial_state(), "m") is False
+
+
+def test_a_hung_git_is_a_failure_never_a_raise(repos):
+    timeouts = []
+
+    def hung(cmd, **kw):
+        timeouts.append(kw.get("timeout"))
+        if cmd[1] in ("pull", "push"):              # the network calls hang
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return subprocess.run(cmd, **kw)
+
+    clone = Clone(repos["runner"], run_cmd=hung, sleep=lambda s: None)
+    assert clone.pull() is False
+    assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is False
+    assert set(timeouts) == {120}
+    assert git(repos["runner"], "log", "-1", "--format=%s") == "local: heartbeat"

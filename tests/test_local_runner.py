@@ -121,8 +121,11 @@ class FakeScratch:
     def __init__(self):
         self.uploads = []               # (name, {file names})
         self.fail_uploads = False
+        self.on_upload = None           # called while an upload is in progress
 
     def upload(self, name, files):
+        if self.on_upload:
+            self.on_upload()
         if self.fail_uploads:
             raise OSError("scratch unreachable")
         self.uploads.append((name, {Path(f).name for f in files}))
@@ -135,6 +138,7 @@ class Script:
     steps: int = 80                 # step records 1..steps, and a checkpoint there
     hours: float = 1.0
     final: bool = True              # final_eval.json at exit 0
+    checkpoint: bool = True         # step-<steps>.pt; False: crashed before the first
     inhibited: bool = True
     log: Optional[list] = None      # step records in place of 1..steps
     start_error: Optional[Exception] = None
@@ -165,7 +169,7 @@ class FakeProcess:
         with open(self.out / "log.jsonl", "a") as f:
             for record in records:
                 f.write(json.dumps(record) + "\n")
-        if s.steps:
+        if s.steps and s.checkpoint:
             (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
 
     def poll(self):
@@ -305,6 +309,7 @@ def test_a_stop_during_training_is_resumed_on_the_pinned_commit(world):
     assert messages(world)[-1] == "stopped r1"
     assert world.procs[0].stops == 1
     assert state["run"]["crash_streak"] == 0
+    assert state["run"]["checkpoint"] == "step-000000040.pt"
     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
 
     world.clone.head_commit = C2
@@ -383,14 +388,35 @@ def test_a_missing_config_fails_the_run_without_training(world):
 def test_progress_without_a_checkpoint_is_refused(world):
     earlier = T0 - timedelta(days=1)
     s = step.begin_session(step.start(initial_state(), entry("r1"), C1, earlier), earlier)
-    s, _ = step.after_session(s, step.Session(1, 5 * TOKENS, False, earlier),
+    s = step.note_checkpoint(s, "step-000000040.pt", earlier + timedelta(hours=1))
+    s, _ = step.after_session(s, step.Session(1, 40 * TOKENS, False, earlier),
                               earlier + timedelta(hours=1))
-    world.clone.state = s                   # a live run with progress, and no runs/r1/
+    world.clone.state = s                   # it saved a checkpoint; runs/r1/ is gone
     state = world.run()
     assert world.procs == []
-    assert alerts(world) == [
-        f"r1: has trained {5 * TOKENS} tokens but no checkpoint in its run directory"]
+    assert alerts(world) == ["r1: saved step-000000040.pt but its run directory holds "
+                             "no checkpoint"]
     assert state["done"][0]["failed"] is True and state["run"] is None
+
+
+def test_a_crash_before_the_first_checkpoint_retries_from_step_0(world):
+    world.scripts["r1"] = [Script(code=1, steps=10, checkpoint=False, hours=0.2), Script()]
+    state = world.run()
+    [retry] = pushed(world, "retry r1")
+    assert retry["run"]["checkpoint"] is None and retry["run"]["tokens_seen"] == 10 * TOKENS
+    assert started(world) == ["r1", "r1"]
+    [record] = state["done"]
+    assert "failed" not in record and [h["exit_code"] for h in record["history"]] == [1, 0]
+    assert alerts(world) == []
+
+
+def test_three_crashes_before_the_first_checkpoint_still_fail_the_run(world):
+    world.scripts["r1"] = [Script(code=1, steps=10, checkpoint=False, hours=0.2)
+                           for _ in range(3)]
+    state = world.run()
+    [record] = state["done"]
+    assert record["failed"] is True and [h["exit_code"] for h in record["history"]] == [1, 1, 1]
+    assert alerts(world) == ["r1: gave up after 3 crashes in a row (last exit code 1)"]
 
 
 def test_low_disk_alerts_and_starts_nothing(world):
@@ -585,3 +611,34 @@ def test_a_trainer_that_cannot_start_counts_as_a_crash(world):
     [record] = state["done"]
     assert record["failed"] is True
     assert [h["exit_code"] for h in record["history"]] == [1, 1, 1]
+
+
+def test_a_data_fetch_failing_for_over_an_hour_alerts_once(world):
+    # the error's text (a URL, maybe a token) never reaches the public state
+    world.fetch_errors = [OSError("https://hf.co/x?token=hf_secret") for _ in range(150)]
+    state = world.run()
+    assert alerts(world) == [f"HeyLain/deluge-long4k: data fetch failing since {iso(0)}: OSError"]
+    [alerting] = pushed(world, "alert")
+    assert alerting["alert"]["time"] == (T0 + timedelta(minutes=60, seconds=30)).isoformat()
+    assert len(world.fetches) == 151
+    assert state["done"][0]["sessions"] == 1
+    assert "hf_secret" not in json.dumps([s for _, s in world.clone.pushes])
+
+
+def test_a_stop_during_a_heartbeat_upload_reaches_the_trainer_at_once(world):
+    world.queue(entry("r1"), entry("r2"))
+    world.scripts["r2"] = [Script(hours=10)]        # 1 h to 11 h: a heartbeat at 7 h
+    world.scratch.fail_uploads = True               # r1 stays pending
+    seen = []
+
+    def stop_mid_upload():
+        world.stop()                                # SIGTERM to the runner
+        seen.append(world.procs[-1].stops)
+
+    world.clock.at(2, lambda: setattr(world.scratch, "on_upload", stop_mid_upload))
+    world.hooks = {}
+    state = world.run()
+    assert seen[0] == 1                             # before the upload returned
+    assert state["status"] == "stopped" and state["run"]["name"] == "r2"
+    assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+    assert messages(world)[-1] == "stopped r2"

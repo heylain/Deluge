@@ -210,3 +210,16 @@ def close_session(state: State, exit_code: int, now: datetime) -> State:
         run["history"][-1]["end"] = _iso(now)
         run["history"][-1]["exit_code"] = exit_code
     return new
+
+
+def note_checkpoint(state: State, checkpoint: Optional[str], now: datetime) -> State:
+    """The live run's newest checkpoint file name (None before its first).
+
+    Once named it is never cleared: a run that has a checkpoint never starts
+    over, so the runner refuses it if its run directory later holds none.
+    """
+    new = _next(state, now)
+    run = new["run"]
+    if run is not None and (checkpoint is not None or "checkpoint" not in run):
+        run["checkpoint"] = checkpoint
+    return new

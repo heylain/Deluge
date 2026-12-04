@@ -250,3 +250,15 @@ def test_close_session_records_only_the_end_and_exit_code():
         {k: v for k, v in s["run"].items() if k != "history"}
     assert s2["pending"] == [] and s2["status"] == "running"
     assert s["run"]["history"][-1]["end"] is None
+
+
+def test_note_checkpoint_names_the_newest_and_is_never_cleared():
+    s = running()
+    assert "checkpoint" not in s["run"]
+    s = step.note_checkpoint(s, None, at(1))
+    assert s["run"]["checkpoint"] is None
+    s = step.note_checkpoint(s, "step-000000020.pt", at(2))
+    assert s["run"]["checkpoint"] == "step-000000020.pt" and s["updated"] == "2026-12-04T12:00:00+00:00"
+    s2 = step.note_checkpoint(s, None, at(3))       # a run with a checkpoint never starts over
+    assert s2["run"]["checkpoint"] == "step-000000020.pt"
+    assert step.note_checkpoint(initial_state(), "step-000000020.pt", at(4))["run"] is None

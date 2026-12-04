@@ -31,6 +31,7 @@ HEARTBEAT = timedelta(hours=6)
 PENDING_ALERT = timedelta(hours=6)
 MIN_FREE_GB = 20
 IDLE_POLL = timedelta(minutes=30)
+FETCH_ALERT = timedelta(hours=1)    # a fetch failing this long (not a checksum) alerts
 RATE_RECORDS = 20               # step records in the median tokens/s
 
 
@@ -85,10 +86,17 @@ class Runner:
         self._idle = False                      # "idle" pushed since the last start
         self._data: Optional[Tuple[str, Path]] = None   # (repo, train.bin), checked
         self._overdue = set()                   # pending names alerted (once per process)
+        self._failing: Optional[Tuple[datetime, bool]] = None   # fetch: (since, alerted)
+        self._proc: Optional[TrainProcess] = None   # the live trainer, for request_stop
 
     def request_stop(self) -> None:
-        """Safe from a signal handler: it only sets a flag."""
+        """Safe from a signal handler: a flag, and the live trainer's stop() (one
+        os.kill, idempotent), so the trainer starts saving even while the loop is
+        busy in an upload."""
         self._stop = True
+        proc = self._proc
+        if proc is not None:
+            proc.stop()
 
     def run(self) -> int:
         self.home.mkdir(parents=True, exist_ok=True)
@@ -201,9 +209,11 @@ class Runner:
             return self._refuse(f"{name}: cannot import deluge at {commit[:7]}")
         if not where.is_relative_to(root):
             return self._refuse(f"{name}: imports deluge from outside its worktree")
-        if run["tokens_seen"] > 0 and host.newest_checkpoint(self._out(name)) is None:
-            return self._refuse(f"{name}: has trained {run['tokens_seen']} tokens but no "
-                                f"checkpoint in its run directory")
+        saved = run.get("checkpoint")
+        if saved and host.newest_checkpoint(self._out(name)) is None:
+            # never start over from step 0 once a checkpoint was saved
+            return self._refuse(f"{name}: saved {saved} but its run directory holds "
+                                f"no checkpoint")
         return worktree, data
 
     def _fetch(self, repo: str) -> Optional[Path]:
@@ -214,13 +224,23 @@ class Runner:
         try:
             train = Path(self.fetch_data(repo, self.home / "data"))
         except ValueError as error:
+            self._failing = None
             self._alert(f"{repo}: data failed its checksums: {self._public(error)}")
             self._wait(IDLE_POLL)
             return None
         except Exception as error:  # noqa: BLE001 - no network yet: wait, never crash
             log(f"fetching {repo} failed ({error!r}); trying again")
+            now = self.now()
+            since, alerted = self._failing or (now, False)
+            if not alerted and now - since > FETCH_ALERT:
+                # the type only: the text may hold a URL with a token
+                self._alert(f"{repo}: data fetch failing since "
+                            f"{since.isoformat(timespec='seconds')}: {type(error).__name__}")
+                alerted = True
+            self._failing = (since, alerted)
             self._wait(self._poll)
             return None
+        self._failing = None
         self._data = (repo, train)
         return train
 
@@ -238,6 +258,7 @@ class Runner:
                             out / "train.out", f"deluge-local: training {name}")
         code = self._train(name, proc, out, started)
         now = self.now()
+        self.state = step.note_checkpoint(self.state, self._newest(out), now)
         if code == step.DONE and not (out / host.FINAL_EVAL).is_file():
             # the exporter needs it: never hand off without it
             self.state = step.refuse(step.close_session(self.state, code, now),
@@ -260,6 +281,13 @@ class Runner:
         except Exception as error:  # noqa: BLE001 - a crash, not a crash-looping runner
             log(f"{name}: the trainer did not start: {error!r}")
             return 1
+        self._proc = proc
+        try:
+            return self._watch(name, proc, out, started)
+        finally:
+            self._proc = None
+
+    def _watch(self, name: str, proc, out: Path, started: datetime) -> int:
         if not proc.inhibited:
             self._alert(f"{name}: no sleep block (systemd-inhibit failed); the PC may suspend")
         beat = started + HEARTBEAT
@@ -274,7 +302,9 @@ class Runner:
         return proc.wait()
 
     def _heartbeat(self, out: Path) -> None:
-        self.state = step.touch(self.state, self.now(), progress(out / host.LOG))
+        now = self.now()
+        self.state = step.note_checkpoint(step.touch(self.state, now, progress(out / host.LOG)),
+                                          self._newest(out), now)
         self._push("heartbeat")
         self._retry_pending()
 
@@ -306,6 +336,11 @@ class Runner:
 
     def _out(self, name: str) -> Path:
         return self.home / "runs" / name
+
+    @staticmethod
+    def _newest(out: Path) -> Optional[str]:
+        checkpoint = host.newest_checkpoint(out)
+        return checkpoint.name if checkpoint is not None else None
 
     def _refuse(self, why: str) -> None:
         """Fail the live run with an alert; None, for _preflight to return."""
