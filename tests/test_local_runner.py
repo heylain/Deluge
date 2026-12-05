@@ -154,6 +154,7 @@ class Script:
     start_error: Optional[Exception] = None
     stall: Optional[float] = None   # hours after its start when log.jsonl stops changing
     every: float = 0                # minutes between log writes (0: at every poll)
+    mute: bool = False              # hangs before it writes anything to log.jsonl
 
 
 class FakeProcess:
@@ -183,6 +184,8 @@ class FakeProcess:
         self.ends = self.began_at + timedelta(hours=s.hours)
         self.inhibited = s.inhibited
         self.out.mkdir(parents=True, exist_ok=True)
+        if s.mute:
+            return
         records = s.log if s.log is not None else [step_record(n) for n in range(1, s.steps + 1)]
         with open(self.out / "log.jsonl", "a") as f:
             for record in records:
@@ -208,7 +211,8 @@ class FakeProcess:
         if self.saved_at is not None:
             return 2 if now >= self.saved_at else None
         if now < self.ends:
-            self._logged(now)
+            if not self.script.mute:
+                self._logged(now)
             return None
         return self.script.code
 
@@ -743,9 +747,10 @@ def test_a_stall_counts_from_the_session_start_not_an_old_log(world):
     (out / "log.jsonl").write_text("")
     old = (T0 - timedelta(days=2)).timestamp()
     os.utime(out / "log.jsonl", (old, old))              # left by an earlier session
-    world.scripts["r1"] = [Script(hours=100, stall=0.0), Script()]
+    world.scripts["r1"] = [Script(hours=100, mute=True), Script()]
     world.run()
     assert world.procs[0].killed_at == T0 + timedelta(minutes=30)
+    assert alerts(world) == [STALLED]
 
 
 def test_a_slow_but_advancing_log_is_never_killed(world):
