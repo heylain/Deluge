@@ -291,6 +291,63 @@ def test_a_state_unreadable_everywhere_starts_empty_with_an_alert(repos):
     assert clone.read_state()["alert"]["message"] == UNREADABLE
 
 
+KEPT = "state file on master unreadable; kept the runner's last state (the hand edit was not applied)"
+
+
+def _push_human_state(repos, data: bytes):
+    human = repos["human"]
+    git(human, "pull", "--quiet", "origin", "master")
+    (human / STATE).parent.mkdir(parents=True, exist_ok=True)
+    (human / STATE).write_bytes(data)
+    git(human, "add", "-f", str(STATE))
+    git(human, "commit", "-m", "hand edit")
+    git(human, "push", "origin", "master")
+
+
+@pytest.mark.parametrize("typo", [b'{"done": [,,]}\n', b'{"status": "\xff"}\n'],
+                         ids=["json", "not-utf8"])
+def test_a_typo_pushed_to_master_keeps_the_state_from_before_the_pull(repos, typo):
+    # The runner pulls before it reads, so the typo reaches the working copy,
+    # HEAD and origin/master alike: only the pre-pull commit still has the state.
+    runner = repos["runner"]
+    clone = Clone(runner, sleep=lambda s: None, now=lambda: T)
+    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}],
+            "pending": [{"name": "r1"}]}
+    assert clone.push_state(good, "stopped") is True
+    _push_human_state(repos, typo)
+
+    assert clone.pull() is True
+    assert (runner / STATE).read_bytes() == typo
+    state = clone.read_state()
+    assert state["alert"] == {"message": KEPT, "time": T.isoformat(timespec="seconds")}
+    assert {**state, "alert": None, "updated": None} == {**good, "updated": None}
+
+    assert clone.push_state(state, "runner started") is True     # master is healed
+    shown = git(repos["origin"], "show", f"master:{STATE.as_posix()}")
+    assert json.loads(shown)["pending"] == [{"name": "r1"}]
+
+
+def test_a_readable_hand_edit_pushed_to_master_is_taken_without_an_alert(repos):
+    clone = repos["clone"]
+    assert clone.push_state({**initial_state(), "done": [{"name": "r0"}]}, "one") is True
+    edited = {**initial_state(), "done": [{"name": "r0"}, {"name": "r9"}]}
+    _push_human_state(repos, json.dumps(edited).encode())
+    assert clone.pull() is True
+    assert clone.read_state() == edited
+
+
+def test_a_non_utf8_state_file_is_unreadable_not_a_crash(repos):
+    runner, clone = repos["runner"], repos["clone"]
+    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}]}
+    assert clone.push_state(good, "one") is True
+    (runner / STATE).write_bytes(b'{"status": "\xff"}')      # working copy
+    assert clone.read_state() == good
+    _commit_state_text(runner, "x")                          # HEAD: also not UTF-8
+    (runner / STATE).write_bytes(b'{"status": "\xfe"}')
+    git(runner, "commit", "-qam", "bytes")
+    assert clone.read_state() == good                        # origin/master's
+
+
 def test_a_missing_state_file_is_a_fresh_start_without_an_alert(repos):
     assert repos["clone"].read_state() == initial_state()
 
