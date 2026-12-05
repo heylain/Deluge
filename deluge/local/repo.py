@@ -20,6 +20,8 @@ from .step import State, initial_state, set_alert
 ROUNDS = 5
 TIMEOUT = 120           # seconds for any git call: a hung network is a failure
 UNREADABLE = "state file unreadable; started from an empty state"
+KEPT = ("state file on master unreadable; kept the runner's last state "
+        "(the hand edit was not applied)")
 
 
 class Clone:
@@ -29,12 +31,15 @@ class Clone:
         self._run = run_cmd
         self._sleep = sleep
         self._now = now
+        self._before: Optional[str] = None      # HEAD before the last pull()
 
     def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
         cmd = ["git", *args]
         try:
+            # surrogateescape: bytes that are not UTF-8 (a hand-edited state in
+            # `git show`) must not raise; _parse rejects them
             return self._run(cmd, cwd=cwd or self.path, capture_output=True, text=True,
-                             timeout=TIMEOUT)
+                             errors="surrogateescape", timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             # exit 124, as timeout(1): every caller already treats non-zero as failed
             return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {TIMEOUT} s")
@@ -73,6 +78,8 @@ class Clone:
 
     def pull(self) -> bool:
         self._clear_stale_lock()
+        r = self._git("rev-parse", "--verify", "--quiet", "HEAD")
+        self._before = r.stdout.strip() if r.returncode == 0 else None
         return self._pull() == "ok"
 
     def head(self) -> str:
@@ -85,29 +92,42 @@ class Clone:
     @staticmethod
     def _parse(text: str) -> Optional[State]:
         try:
+            text.encode("utf-8")        # escaped non-UTF-8 bytes raise here
             data = json.loads(text)
-        except ValueError:
+        except ValueError:              # UnicodeError and JSONDecodeError alike
             return None
         return {**initial_state(), **data} if isinstance(data, dict) else None
 
+    def _show(self, ref: Optional[str]) -> Optional[State]:
+        if ref is None:
+            return None
+        shown = self._git("show", f"{ref}:{STATE.as_posix()}")
+        return self._parse(shown.stdout) if shown.returncode == 0 else None
+
     def read_state(self) -> State:
         """The working copy's state; a missing file is a fresh start. An unreadable
-        one (a write cut short, a hand-edit typo) falls back to HEAD's, then
-        origin/master's; only if all fail, an empty state with an alert, so the
+        one (not JSON, not UTF-8) falls back to HEAD's; then to HEAD's from before
+        the last pull(), with an alert: the runner pulls before it reads, so a typo
+        pushed to master is in the working copy, HEAD and origin/master alike, and
+        only the pre-pull commit still has the runner's state; then to
+        origin/master's. Only if all fail, an empty state with an alert, so the
         public `done` history is never replaced in silence."""
         f = self.path / STATE
         try:
             text = f.read_text()
         except FileNotFoundError:
             return initial_state()
-        except OSError:
+        except (OSError, ValueError):   # ValueError: UnicodeDecodeError
             text = ""
         state = self._parse(text)
-        for ref in ("HEAD", "origin/master"):
+        if state is None:
+            state = self._show("HEAD")
+        if state is None:
+            state = self._show(self._before)
             if state is not None:
-                return state
-            shown = self._git("show", f"{ref}:{STATE.as_posix()}")
-            state = self._parse(shown.stdout) if shown.returncode == 0 else None
+                return set_alert(state, KEPT, self._now())
+        if state is None:
+            state = self._show("origin/master")
         if state is not None:
             return state
         return set_alert(initial_state(), UNREADABLE, self._now())

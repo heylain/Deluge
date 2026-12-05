@@ -107,11 +107,14 @@ tail -f ~/.local/share/deluge-local/runs/<name>/train.out
 The runner owns `.github/local/state.json`. Edit it on master (from
 `~/dev/Deluge` or GitHub) only while the runner is stopped; it is picked up at
 the next start, since the runner pulls before it reads the state. A hand edit
-made while it runs is overwritten. If the file is unreadable (a write cut
-short, a typo), the runner falls back to the copy in its clone's last commit,
-then to master's; if neither is readable (a typo pushed to master), it starts
-from an empty state and alerts. (The file is public, so it holds names,
-commits, times and counts only.)
+made while it runs is overwritten. If the file is unreadable (a typo, bytes
+that are not UTF-8), the runner falls back to the copy in its clone's last
+commit. A typo pushed to master is in that commit too, since the runner pulls
+before it reads: it then keeps its own state from before the pull, and alerts
+that the edit was not applied (fix the edit and push it again, with the runner
+stopped). Only if no copy is readable does it start from an empty state, with
+an alert. (The file is public, so it holds names, commits, times and counts
+only.)
 
 ## Adding a run from the phone
 
@@ -157,6 +160,10 @@ alert text is also in `status`.
 - **Name already taken:** the run's name is used in the Kaggle or Vast state,
   or has results in `docs/results/runs/`. Rename it in `runs.yaml`. (A name
   that already ran here is skipped without an email.)
+- **State file on master unreadable; kept the runner's last state:** a hand
+  edit pushed to master did not parse. The runner went on from its state
+  before the pull and pushed it over the edit. Stop the runner, redo the edit
+  and push it again.
 - **State file unreadable:** no readable state in the clone, its last commit
   or master, so the runner started from an empty state. The `done` history is
   still in git: with the runner stopped, restore the file from an earlier
