@@ -11,6 +11,11 @@ on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+  # The runner on the owner's machine pushes a finished run's record here; the
+  # run exports at once, not at the next hour. (Still no pull_request.)
+  push:
+    branches: [master]
+    paths: [".github/local/state.json"]
 
 concurrency:
   group: export
@@ -41,7 +46,7 @@ jobs:
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}     # a Vast run's results come from the scratch bucket
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}     # a Vast or local run's results come from the scratch bucket
         run: |
           set +e
           python -m deluge.chain.export --step results

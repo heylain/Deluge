@@ -1,0 +1,36 @@
+name: local-watch
+
+# Emails the owner (GitHub's own failed-run mail) when a push to the local
+# runner's state file brings a new alert, and when the PC has gone silent (no
+# update for 13 h) while `running`. `stopped` and `idle` never fail that check.
+# It runs every 6 h, so despite GitHub's 5-24 h schedule lag a silent PC is
+# reported within about a day.
+on:
+  push:
+    branches: [master]
+    paths: [".github/local/state.json"]
+  schedule:
+    - cron: "41 3,9,15,21 * * *"   # every 6 h; 08:11 Adelaide in summer is one
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Full history: a push can carry a backlog of commits, and the check
+      # compares with the commit before the push (github.event.before).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: >-
+          python -m deluge.local.watch
+          --event ${{ github.event_name == 'push' && 'push' || 'schedule' }}
+          --before "${{ github.event.before }}"

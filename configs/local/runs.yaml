@@ -1,0 +1,15 @@
+# The local queue: runs on the owner's own GPU, one at a time, by the runner in
+# deluge/local/. A name already done or live in any system (this queue, the
+# Vast queue or the Kaggle chain's) is never run again -- rename to rerun.
+#
+#   name:        [a-z0-9-], lowercase letters, digits and single hyphens
+#   model/train: config paths from the repo root
+#   model_impl:  factory, default deluge.model:build
+#   data:        <owner>/<repo>:train.bin (a Hugging Face dataset repo; the
+#                runner always trains on its train.bin). Never `synthetic`:
+#                a local run needs a held-out set to finish
+#   gpu:         the GPU model the run is pinned to, e.g. "RTX 5070 Ti"
+#   micro_batch: sequences per forward pass; must divide 64 (global batch
+#                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
+#   export:      true | false: whether the run is exported once it is done
+runs: []

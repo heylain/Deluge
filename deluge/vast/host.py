@@ -89,12 +89,13 @@ def gpu_matches(name: str, gpu: str) -> bool:
     return name == gpu or name.endswith(" " + gpu)
 
 
-def hf_download(repo: str, filename: str, dest: Path) -> None:
+def hf_download(repo: str, filename: str, dest: Path, token: Optional[str] = None) -> None:
     from huggingface_hub import hf_hub_download
-    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write).
-    # A KeyError, before any download, if it is missing.
+    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write):
+    # the one given, else HF_DATA_TOKEN -- a KeyError, before any download, if
+    # neither is there.
     hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest,
-                    token=os.environ["HF_DATA_TOKEN"])
+                    token=token if token is not None else os.environ["HF_DATA_TOKEN"])
 
 
 def sha256(path: Path) -> str:
@@ -105,10 +106,11 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def fetch_data(repo: str, dest: Path) -> Path:
-    """The dataset's files in dest, checked; returns train.bin."""
+def fetch_data(repo: str, dest: Path, token: Optional[str] = None) -> Path:
+    """The dataset's files in dest, checked; returns train.bin. `token` as in
+    hf_download."""
     for filename in DATA_FILES:
-        hf_download(repo, filename, dest)
+        hf_download(repo, filename, dest, token)
     checksums = json.loads((dest / "checksums.json").read_text())
     for filename in DATA_FILES[:-1]:
         expected = checksums.get(filename)

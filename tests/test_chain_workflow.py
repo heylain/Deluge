@@ -74,9 +74,12 @@ def load_export():
     return workflow, workflow.get("on", workflow.get(True))
 
 
-def test_export_runs_hourly_and_by_hand_only():
+def test_export_runs_hourly_by_hand_and_on_a_local_state_push():
     workflow, triggers = load_export()
-    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert set(triggers) == {"schedule", "workflow_dispatch", "push"}
+    assert "pull_request" not in triggers
+    assert triggers["push"] == {"branches": ["master"],
+                                "paths": [".github/local/state.json"]}
     assert triggers["schedule"] == [{"cron": "17 * * * *"}]
     assert workflow["concurrency"] == {"group": "export", "cancel-in-progress": False}
     assert workflow["permissions"] == {"contents": "write"}

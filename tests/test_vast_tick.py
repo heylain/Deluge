@@ -683,3 +683,14 @@ def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, 
         tick_module.main(["--state", str(files[0])])
     err = capsys.readouterr().err
     assert missing in err and TOKEN not in err
+
+
+def test_taken_names_includes_local_runs(tmp_path):
+    chain = tmp_path / "chain.json"
+    chain.write_text(json.dumps({"run": {"name": "c1"}, "done": [{"name": "c2"}]}))
+    missing = tmp_path / "no-local.json"
+    assert tick_module.taken_names(chain, missing) == {"c1", "c2"}
+    local = tmp_path / "local.json"
+    local.write_text(json.dumps({"run": {"name": "l1"}, "pending": [{"name": "l2"}],
+                                 "done": [{"name": "l3"}]}))
+    assert tick_module.taken_names(chain, local) == {"c1", "c2", "l1", "l2", "l3"}
