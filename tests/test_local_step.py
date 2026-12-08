@@ -216,6 +216,24 @@ def test_three_runner_starts_in_six_hours_alert_once():
     assert s["alert"] is None
 
 
+def test_a_start_after_a_clean_stop_is_not_a_restart():
+    # Starting by hand after a stop (bedtime, spare time, a reboot) is not a crash.
+    s = initial_state()
+    for h in (0, 1, 2, 3):
+        s = step.note_start(s, at(h))
+        s = step.set_status(s, "running", at(h))
+        s = step.set_status(s, "stopped", at(h + 0.5))
+    assert s["alert"] is None
+    # Starts that find the state still `running` (the runner died) still count;
+    # the first one here follows the last clean stop, so it does not.
+    for h in (10, 11, 12):
+        s = step.note_start(s, at(h))
+        s = step.set_status(s, "running", at(h))
+    assert s["alert"] is None
+    s = step.note_start(s, at(13))
+    assert s["alert"]["message"] == "runner restarted 3 times in 6 h"
+
+
 def test_state_is_json_and_public():
     s = initial_state()
     s, _ = step.pick(s, [entry("t")], {"t"}, T0)

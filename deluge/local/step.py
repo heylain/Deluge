@@ -195,7 +195,10 @@ def note_start(state: State, now: datetime) -> State:
     new = _next(state, now)
     kept = [t for t in new["restarts"]
             if now - datetime.fromisoformat(t) <= RESTART_WINDOW]
-    kept.append(_iso(now))
+    # A state left `stopped` means the last runner stopped cleanly (by hand, at a
+    # reboot), so this start is not a restart; one that died leaves `running`.
+    if state["status"] != "stopped":
+        kept.append(_iso(now))
     new["restarts"] = kept
     if len(kept) == RESTART_ALERT_AT:
         _alert(new, f"runner restarted {len(kept)} times in 6 h", now)

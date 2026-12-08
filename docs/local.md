@@ -179,7 +179,8 @@ alert text is also in `status`.
 - **No sleep block:** `systemd-inhibit` failed, so the PC may suspend mid-run.
 - **Runner restarted 3 times in 6 h:** systemd keeps bringing it back (each
   time a little later, up to 1 h apart), but something is crashing it. Read
-  `journalctl --user -u deluge-local`.
+  `journalctl --user -u deluge-local`. Starts after a clean stop (by hand, or
+  a reboot) do not count.
 - **Silent for 13 h:** the check, every 6 h, found `running` with no update
   for 13 h (the runner refreshes it at least every 6 h, also while it waits):
   the PC is off, stuck in Windows or crashed. If the BIOS setting is right,
