@@ -1,6 +1,6 @@
 {
   "status": "running",
-  "updated": "2026-12-08T23:20:52+00:00",
+  "updated": "2026-12-08T23:20:57+00:00",
   "run": {
     "name": "m1-a1s-conv",
     "run_id": "m1-a1s-conv@2026-12-08T23:20:52+00:00",
@@ -15,10 +15,17 @@
       "micro_batch": 2,
       "export": true
     },
-    "sessions": 0,
+    "sessions": 1,
     "crash_streak": 0,
     "tokens_seen": 0,
-    "history": []
+    "history": [
+      {
+        "session": 1,
+        "start": "2026-12-08T23:20:57+00:00",
+        "end": null,
+        "exit_code": null
+      }
+    ]
   },
   "pending": [],
   "alert": {
