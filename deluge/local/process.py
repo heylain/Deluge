@@ -40,9 +40,11 @@ class TrainProcess:
         try:
             if self.inhibit:
                 self._start_holder()
+            # unbuffered: else train.out fills in 8 KB blocks, hours apart
             self.trainer = subprocess.Popen(
                 self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
-                stdin=subprocess.DEVNULL, start_new_session=True)
+                stdin=subprocess.DEVNULL, start_new_session=True,
+                env={**os.environ, "PYTHONUNBUFFERED": "1"})
         except BaseException:
             self._log.close()
             self._log = None

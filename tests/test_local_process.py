@@ -198,3 +198,18 @@ def test_a_failed_start_leaves_no_sleep_block(procs, tmp_path):
         p.start()
     assert p.holder is None
     assert not held(p)
+
+
+def test_the_trainers_output_reaches_the_log_while_it_runs(procs, tmp_path):
+    # A Python child writing to a file buffers 8 KB unless told not to, so
+    # `tail -f train.out` would show nothing for hours.
+    code = "print('step 10', flush=False); import time; time.sleep(30)"
+    p = TrainProcess([sys.executable, "-c", code], tmp_path, tmp_path / "train.out",
+                     f"deluge test {uuid.uuid4()}", inhibit=False)
+    procs.append(p)
+    p.start()
+    deadline = time.monotonic() + 10
+    while b"step 10" not in (tmp_path / "train.out").read_bytes():
+        assert time.monotonic() < deadline, "the line stayed in the child's buffer"
+        time.sleep(0.1)
+    assert p.trainer.poll() is None                     # still running
