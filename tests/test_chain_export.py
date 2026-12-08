@@ -563,7 +563,8 @@ def test_main_builds_the_scratch_only_for_a_due_vast_record(tmp_path, monkeypatc
     (tmp_path / "vast.json").write_text(json.dumps(state(VAST)))
     (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
     base = ["--state", str(tmp_path / "chain.json"), "--config", str(tmp_path / "export.yaml"),
-            "--vast-state", str(tmp_path / "vast.json"), "--root", str(tmp_path / "r")]
+            "--vast-state", str(tmp_path / "vast.json"),
+            "--local-state", str(tmp_path / "no-local.json"), "--root", str(tmp_path / "r")]
     (tmp_path / "r" / "v1-run").mkdir(parents=True)
     (tmp_path / "r" / "v1-run" / "final_eval.json").write_text("{}")
     # The vast record's results are done, its checkpoint is due: scratch is built.
@@ -573,7 +574,8 @@ def test_main_builds_the_scratch_only_for_a_due_vast_record(tmp_path, monkeypatc
     (tmp_path / "r" / "v1-run" / "export.json").write_text("{}")
     export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r"),
-                 "--vast-state", str(tmp_path / "none.json")])
+                 "--vast-state", str(tmp_path / "none.json"),
+                 "--local-state", str(tmp_path / "no-local.json")])
     assert built == []
 
 
@@ -591,6 +593,7 @@ def test_main_without_hf_token_still_exports_kaggle_records(tmp_path, monkeypatc
     (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
     code = export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
                         "--vast-state", str(tmp_path / "vast.json"),
+                        "--local-state", str(tmp_path / "no-local.json"),
                         "--config", str(tmp_path / "export.yaml"),
                         "--vast-config", str(tmp_path / "vast.yaml"),
                         "--root", str(tmp_path / "r")])
@@ -627,6 +630,7 @@ def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
     mark(tmp_path / "r", "v1-run", "final_eval.json", "export.json")
     export.main(["--step", "checkpoint", "--state", str(tmp_path / "chain.json"),
                  "--vast-state", str(tmp_path / "vast.json"),
+                 "--local-state", str(tmp_path / "no-local.json"),
                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")])
     assert len(built) == 1
 

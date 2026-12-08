@@ -69,7 +69,7 @@ def test_runbook_exists():
     for needle in ("33.88", "systemctl --user start deluge-local",
                    "enable --now deluge-local", "Restore on AC power loss",
                    "deluge.local status", "state.json", "journalctl --user -u deluge-local -f",
-                   "## Rehearsal", "Not yet run"):
+                   "## Rehearsal", "Run 2026-12-09"):
         assert needle in text
 
 
@@ -86,7 +86,7 @@ def test_runbook_covers_the_final_review_fixes():
             "picked up at the next start",
             "runs/<new>/",                                                  # F5 revive
             "hf-xet 1.8.0",                                                  # F7
-            "upload took",
+            "Hand-off upload",
             "120 s",                                                         # F8
             "every 6 h", "13 h",                                             # F9
             "No training progress for 30 min",                               # F1
