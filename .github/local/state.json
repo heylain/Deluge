@@ -3,7 +3,7 @@
   "updated": "2026-12-08T22:37:30+00:00",
   "run": null,
   "pending": [],
-  "alert": "test alert",
+  "alert": null,
   "restarts": [
     "2026-12-08T22:17:38+00:00",
     "2026-12-08T22:24:31+00:00"
