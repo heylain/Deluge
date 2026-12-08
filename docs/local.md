@@ -217,5 +217,28 @@ and `claude-remote.service`, run `systemctl --user daemon-reload`, then delete
 
 ## Rehearsal
 
-Not yet run. When it is, record with its numbers how long each hand-off
-upload took (the journal's `<name>: hand-off upload done after <n> s` lines).
+Run 2026-12-09 (`rehearse-local`: A0_scan_only, `configs/train/rehearse.yaml`,
+80 steps, micro_batch 2, this PC's RTX 5070 Ti, driver 620.85.02). Every check
+in plan Task 10 held.
+
+| What | Measured |
+|---|---|
+| Dataset fetch (4.6 GB, first start) | about 3 min, start push to session 1 |
+| Training rate | 39.5k tok/s (Vast's rented 5070 Ti: 21.9k) |
+| Stop (`systemctl --user stop`) | 8 s, with a stop-point save at step 28, so session 2 resumed from 28, not 20 |
+| Final eval | 197 s, against the 30 min stall limit |
+| Session 2 (steps 28-80 plus evals) | 10 min wall, 587 s in the trainer |
+| Hand-off upload (1.32 GB checkpoint) | 71 s (about 150 Mbit/s on a 200 Mbit/s uplink), against the 45 min limit |
+| Export | `handed off` push 22:35:58 UTC, results and checkpoint committed by the following export run, scratch bucket empty after |
+| `full_loss` | 6.4512, against `rehearse-m1-5070ti`'s 6.4493: +0.0019 (limit 0.02) |
+
+State: `done` has `rehearse-local` with platform `local`, 2 sessions, exit codes
+`[2, 0]`, no `failed`. The Hub's size and sha256 match `export.json`. The text
+has no home path, username or hostname. `systemd-inhibit --list` showed
+`deluge-local` (sleep:idle) while training, and nothing when stopped or idle.
+
+Alert path: a pushed state with `"alert": "test alert"` failed `local-watch`
+(which is what sends GitHub's email), and the revert passed. The failure was a
+traceback: watch reads `alert["message"]`, and the runner always writes
+`{"message": ..., "time": ...}`. To fake an alert by hand, use that object
+form.

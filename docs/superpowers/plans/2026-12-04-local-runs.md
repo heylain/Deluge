@@ -406,11 +406,11 @@
 
 ### Task 10: Local rehearsal (needs the user's yes: it pushes to master and uses the GPU)
 
-- [ ] **Step 1: Install.** Run `bash ops/local/setup.sh`. Then `systemctl --user enable --now claude-remote` (the user's step, with their yes), and confirm the session shows in the app.
-- [ ] **Step 2: Queue.** Append `rehearse-local` to `configs/local/runs.yaml`: `model: configs/ablations/A0_scan_only.yaml`, `train: configs/train/rehearse.yaml` (80 steps, checkpoint every 20), `data: HeyLain/deluge-long4k:train.bin`, `gpu: RTX 5070 Ti`, `micro_batch: 2`, `export: true`. Commit and push.
-- [ ] **Step 3: Start, and stop mid-run.** `systemctl --user start deluge-local`. When `status` shows step ≥ 25, `systemctl --user stop deluge-local`. Expect `status: stopped`, `crash_streak` 0, `runs/rehearse-local/` holding `step-000000020.pt`, and a pushed `local: stopped rehearse-local`.
-- [ ] **Step 4: Resume to the end.** Start it again. Expect session 2 to start from step 20 on the same commit and finish. Within minutes of the `handed off` push, the export workflow runs on the push.
-- [ ] **Step 5: Check, all must hold.**
+- [x] **Step 1: Install.** Run `bash ops/local/setup.sh`. Then `systemctl --user enable --now claude-remote` (the user's step, with their yes), and confirm the session shows in the app.
+- [x] **Step 2: Queue.** Append `rehearse-local` to `configs/local/runs.yaml`: `model: configs/ablations/A0_scan_only.yaml`, `train: configs/train/rehearse.yaml` (80 steps, checkpoint every 20), `data: HeyLain/deluge-long4k:train.bin`, `gpu: RTX 5070 Ti`, `micro_batch: 2`, `export: true`. Commit and push.
+- [x] **Step 3: Start, and stop mid-run.** `systemctl --user start deluge-local`. When `status` shows step ≥ 25, `systemctl --user stop deluge-local`. Expect `status: stopped`, `crash_streak` 0, `runs/rehearse-local/` holding `step-000000020.pt`, and a pushed `local: stopped rehearse-local`.
+- [x] **Step 4: Resume to the end.** Start it again. Expect session 2 to start from step 20 on the same commit and finish. Within minutes of the `handed off` push, the export workflow runs on the push.
+- [x] **Step 5: Check, all must hold.**
   - The state's `done` has `rehearse-local`: platform `local`, `sessions` 2, history exit codes `[2, 0]`, no `failed`.
   - `docs/results/runs/rehearse-local/` has `final_eval.json`, `evals.csv` (steps 40, 80), `train.csv`, `platform.json` (gpu, history) and `export.json` (`"source": "local"`).
   - The Hub's `get_paths_info` matches `export.json`'s size and sha256.
@@ -419,8 +419,8 @@
   - `full_loss` is within 0.02 of `rehearse-m1-5070ti`'s 6.4493 (same GPU model, seed and data; a resume in between). Record the difference.
   - `systemd-inhibit --list` showed `deluge-local` while training and not after.
   - The state's text has no home path, username or hostname.
-- [ ] **Step 6: Check the alert path.** With the runner stopped, commit a copy of the state with `alert` set to `"test alert"` on master and push (the user's yes). Expect `local-watch` to fail and GitHub's email to arrive. Revert that commit, push, and expect `local-watch` to pass.
-- [ ] **Step 7: Record.** A "Rehearsal" section in `docs/local.md` with the numbers. Commit and push.
+- [x] **Step 6: Check the alert path.** With the runner stopped, commit a copy of the state with `alert` set to `"test alert"` on master and push (the user's yes). Expect `local-watch` to fail and GitHub's email to arrive. Revert that commit, push, and expect `local-watch` to pass.
+- [x] **Step 7: Record.** A "Rehearsal" section in `docs/local.md` with the numbers. Commit and push.
 
 ### Task 11: Batch 2 (needs the user's yes to queue)
 
