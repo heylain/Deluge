@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated": "2026-12-08T22:20:50+00:00",
+  "status": "stopped",
+  "updated": "2026-12-08T22:24:22+00:00",
   "run": {
     "name": "rehearse-local",
     "run_id": "rehearse-local@2026-12-08T22:17:41+00:00",
@@ -17,15 +17,16 @@
     },
     "sessions": 1,
     "crash_streak": 0,
-    "tokens_seen": 0,
+    "tokens_seen": 7340032,
     "history": [
       {
         "session": 1,
         "start": "2026-12-08T22:20:50+00:00",
-        "end": null,
-        "exit_code": null
+        "end": "2026-12-08T22:24:22+00:00",
+        "exit_code": 2
       }
-    ]
+    ],
+    "checkpoint": "step-000000028.pt"
   },
   "pending": [],
   "alert": null,
