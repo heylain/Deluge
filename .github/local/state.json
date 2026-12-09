@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated": "2026-12-09T18:08:56+00:00",
+  "status": "stopped",
+  "updated": "2026-12-09T22:23:00+00:00",
   "run": {
     "name": "m1-a1d-cfc-s1",
     "run_id": "m1-a1d-cfc-s1@2026-12-09T12:08:49+00:00",
@@ -17,13 +17,13 @@
     },
     "sessions": 1,
     "crash_streak": 0,
-    "tokens_seen": 0,
+    "tokens_seen": 1483210752,
     "history": [
       {
         "session": 1,
         "start": "2026-12-09T12:08:53+00:00",
-        "end": null,
-        "exit_code": null
+        "end": "2026-12-09T22:23:00+00:00",
+        "exit_code": 2
       }
     ],
     "progress": {
@@ -31,7 +31,7 @@
       "tokens_seen": 870318080,
       "tokens_per_second": 40543.75
     },
-    "checkpoint": "step-000003048.pt"
+    "checkpoint": "step-000005658.pt"
   },
   "pending": [],
   "alert": {
