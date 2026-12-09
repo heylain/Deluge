@@ -1,6 +1,6 @@
 {
-  "status": "stopped",
-  "updated": "2026-12-09T22:44:12+00:00",
+  "status": "running",
+  "updated": "2026-12-09T22:44:18+00:00",
   "run": {
     "name": "m1-a1d-cfc-s1",
     "run_id": "m1-a1d-cfc-s1@2026-12-09T12:08:49+00:00",
@@ -15,7 +15,7 @@
       "micro_batch": 2,
       "export": true
     },
-    "sessions": 1,
+    "sessions": 2,
     "crash_streak": 0,
     "tokens_seen": 1483210752,
     "history": [
@@ -24,6 +24,12 @@
         "start": "2026-12-09T12:08:53+00:00",
         "end": "2026-12-09T22:23:00+00:00",
         "exit_code": 2
+      },
+      {
+        "session": 2,
+        "start": "2026-12-09T22:44:18+00:00",
+        "end": null,
+        "exit_code": null
       }
     ],
     "progress": {
