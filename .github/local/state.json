@@ -1,6 +1,6 @@
 {
-  "status": "stopped",
-  "updated": "2026-12-09T07:49:25+00:00",
+  "status": "running",
+  "updated": "2026-12-09T07:49:33+00:00",
   "run": {
     "name": "m1-a1s-lru",
     "run_id": "m1-a1s-lru@2026-12-09T02:11:14+00:00",
@@ -15,7 +15,7 @@
       "micro_batch": 2,
       "export": true
     },
-    "sessions": 1,
+    "sessions": 2,
     "crash_streak": 0,
     "tokens_seen": 206045184,
     "history": [
@@ -24,6 +24,12 @@
         "start": "2026-12-09T02:11:17+00:00",
         "end": "2026-12-09T03:34:49+00:00",
         "exit_code": 2
+      },
+      {
+        "session": 2,
+        "start": "2026-12-09T07:49:33+00:00",
+        "end": null,
+        "exit_code": null
       }
     ],
     "checkpoint": "step-000000786.pt"
