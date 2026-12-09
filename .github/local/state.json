@@ -1,6 +1,6 @@
 {
   "status": "running",
-  "updated": "2026-12-09T12:08:53+00:00",
+  "updated": "2026-12-09T18:08:56+00:00",
   "run": {
     "name": "m1-a1d-cfc-s1",
     "run_id": "m1-a1d-cfc-s1@2026-12-09T12:08:49+00:00",
@@ -25,7 +25,13 @@
         "end": null,
         "exit_code": null
       }
-    ]
+    ],
+    "progress": {
+      "step": 3320,
+      "tokens_seen": 870318080,
+      "tokens_per_second": 40543.75
+    },
+    "checkpoint": "step-000003048.pt"
   },
   "pending": [],
   "alert": {
