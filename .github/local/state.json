@@ -1,6 +1,6 @@
 {
   "status": "running",
-  "updated": "2026-12-11T11:44:49+00:00",
+  "updated": "2026-12-11T17:44:53+00:00",
   "run": {
     "name": "m1-a1d-conv-s1",
     "run_id": "m1-a1d-conv-s1@2026-12-10T04:12:08+00:00",
@@ -32,7 +32,12 @@
         "exit_code": null
       }
     ],
-    "checkpoint": "step-000002852.pt"
+    "checkpoint": "step-000006858.pt",
+    "progress": {
+      "step": 7059,
+      "tokens_seen": 1850474496,
+      "tokens_per_second": 51395.9
+    }
   },
   "pending": [],
   "alert": {
