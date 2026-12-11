@@ -1,33 +1,8 @@
 {
   "status": "idle",
-  "updated": "2026-12-11T20:01:26+00:00",
+  "updated": "2026-12-11T20:02:50+00:00",
   "run": null,
-  "pending": [
-    {
-      "name": "m1-a1d-conv-s1",
-      "run_id": "m1-a1d-conv-s1@2026-12-10T04:12:08+00:00",
-      "commit": "d5049c70bef2c856c8d2afd9167dc87fbaffd15e",
-      "sessions": 2,
-      "finished": "2026-12-11T20:01:26+00:00",
-      "export": true,
-      "platform": "local",
-      "gpu": "RTX 5070 Ti",
-      "history": [
-        {
-          "session": 1,
-          "start": "2026-12-10T04:12:11+00:00",
-          "end": "2026-12-10T08:17:44+00:00",
-          "exit_code": 2
-        },
-        {
-          "session": 2,
-          "start": "2026-12-11T11:44:49+00:00",
-          "end": "2026-12-11T20:01:26+00:00",
-          "exit_code": 0
-        }
-      ]
-    }
-  ],
+  "pending": [],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
     "time": "2026-12-08T23:20:49+00:00"
@@ -126,6 +101,30 @@
           "session": 2,
           "start": "2026-12-09T22:44:18+00:00",
           "end": "2026-12-10T04:10:21+00:00",
+          "exit_code": 0
+        }
+      ]
+    },
+    {
+      "name": "m1-a1d-conv-s1",
+      "run_id": "m1-a1d-conv-s1@2026-12-10T04:12:08+00:00",
+      "commit": "d5049c70bef2c856c8d2afd9167dc87fbaffd15e",
+      "sessions": 2,
+      "finished": "2026-12-11T20:01:26+00:00",
+      "export": true,
+      "platform": "local",
+      "gpu": "RTX 5070 Ti",
+      "history": [
+        {
+          "session": 1,
+          "start": "2026-12-10T04:12:11+00:00",
+          "end": "2026-12-10T08:17:44+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 2,
+          "start": "2026-12-11T11:44:49+00:00",
+          "end": "2026-12-11T20:01:26+00:00",
           "exit_code": 0
         }
       ]
