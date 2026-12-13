@@ -1,45 +1,33 @@
 {
-  "status": "running",
-  "updated": "2026-12-13T18:42:30+00:00",
-  "run": {
-    "name": "m1-a1d-conv-s2",
-    "run_id": "m1-a1d-conv-s2@2026-12-12T20:13:25+00:00",
-    "commit": "488d5123003f3d1af789475fa709add7dd1228d4",
-    "entry": {
-      "model_impl": "deluge.model:build",
+  "status": "idle",
+  "updated": "2026-12-13T21:24:13+00:00",
+  "run": null,
+  "pending": [
+    {
       "name": "m1-a1d-conv-s2",
-      "model": "configs/ablations/A1_conv_baseline.yaml",
-      "train": "configs/train/dev_seed2.yaml",
-      "data": "HeyLain/deluge-long4k:train.bin",
+      "run_id": "m1-a1d-conv-s2@2026-12-12T20:13:25+00:00",
+      "commit": "488d5123003f3d1af789475fa709add7dd1228d4",
+      "sessions": 2,
+      "finished": "2026-12-13T21:24:13+00:00",
+      "export": true,
+      "platform": "local",
       "gpu": "RTX 5070 Ti",
-      "micro_batch": 2,
-      "export": true
-    },
-    "sessions": 2,
-    "crash_streak": 0,
-    "tokens_seen": 672399360,
-    "history": [
-      {
-        "session": 1,
-        "start": "2026-12-12T20:13:28+00:00",
-        "end": "2026-12-12T23:54:02+00:00",
-        "exit_code": 2
-      },
-      {
-        "session": 2,
-        "start": "2026-12-13T12:42:19+00:00",
-        "end": null,
-        "exit_code": null
-      }
-    ],
-    "checkpoint": "step-000006477.pt",
-    "progress": {
-      "step": 6762,
-      "tokens_seen": 1772617728,
-      "tokens_per_second": 51493.35
+      "history": [
+        {
+          "session": 1,
+          "start": "2026-12-12T20:13:28+00:00",
+          "end": "2026-12-12T23:54:02+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 2,
+          "start": "2026-12-13T12:42:19+00:00",
+          "end": "2026-12-13T21:24:13+00:00",
+          "exit_code": 0
+        }
+      ]
     }
-  },
-  "pending": [],
+  ],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
     "time": "2026-12-08T23:20:49+00:00"
