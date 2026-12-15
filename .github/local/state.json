@@ -1,39 +1,8 @@
 {
   "status": "idle",
-  "updated": "2026-12-15T14:25:07+00:00",
+  "updated": "2026-12-15T14:26:24+00:00",
   "run": null,
-  "pending": [
-    {
-      "name": "m1-a1d-cfc-s3",
-      "run_id": "m1-a1d-cfc-s3@2026-12-13T21:25:27+00:00",
-      "commit": "a94fbfefb7f0a25465024227e44a85361bab97a6",
-      "sessions": 3,
-      "finished": "2026-12-15T14:25:07+00:00",
-      "export": true,
-      "platform": "local",
-      "gpu": "RTX 5070 Ti",
-      "history": [
-        {
-          "session": 1,
-          "start": "2026-12-13T21:25:29+00:00",
-          "end": "2026-12-13T23:50:02+00:00",
-          "exit_code": 2
-        },
-        {
-          "session": 2,
-          "start": "2026-12-14T12:23:45+00:00",
-          "end": "2026-12-15T00:01:37+00:00",
-          "exit_code": 2
-        },
-        {
-          "session": 3,
-          "start": "2026-12-15T12:53:04+00:00",
-          "end": "2026-12-15T14:25:07+00:00",
-          "exit_code": 0
-        }
-      ]
-    }
-  ],
+  "pending": [],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
     "time": "2026-12-08T23:20:49+00:00"
@@ -210,6 +179,36 @@
           "session": 2,
           "start": "2026-12-13T12:42:19+00:00",
           "end": "2026-12-13T21:24:13+00:00",
+          "exit_code": 0
+        }
+      ]
+    },
+    {
+      "name": "m1-a1d-cfc-s3",
+      "run_id": "m1-a1d-cfc-s3@2026-12-13T21:25:27+00:00",
+      "commit": "a94fbfefb7f0a25465024227e44a85361bab97a6",
+      "sessions": 3,
+      "finished": "2026-12-15T14:25:07+00:00",
+      "export": true,
+      "platform": "local",
+      "gpu": "RTX 5070 Ti",
+      "history": [
+        {
+          "session": 1,
+          "start": "2026-12-13T21:25:29+00:00",
+          "end": "2026-12-13T23:50:02+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 2,
+          "start": "2026-12-14T12:23:45+00:00",
+          "end": "2026-12-15T00:01:37+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 3,
+          "start": "2026-12-15T12:53:04+00:00",
+          "end": "2026-12-15T14:25:07+00:00",
           "exit_code": 0
         }
       ]
