@@ -1,6 +1,6 @@
 {
-  "status": "stopped",
-  "updated": "2026-12-16T13:09:37+00:00",
+  "status": "running",
+  "updated": "2026-12-16T13:12:20+00:00",
   "run": {
     "name": "m1-a1d-conv-s3",
     "run_id": "m1-a1d-conv-s3@2026-12-15T14:26:28+00:00",
@@ -15,7 +15,7 @@
       "micro_batch": 2,
       "export": true
     },
-    "sessions": 1,
+    "sessions": 2,
     "crash_streak": 0,
     "tokens_seen": 1495531520,
     "history": [
@@ -24,6 +24,12 @@
         "start": "2026-12-15T14:26:30+00:00",
         "end": "2026-12-15T22:34:06+00:00",
         "exit_code": 2
+      },
+      {
+        "session": 2,
+        "start": "2026-12-16T13:12:20+00:00",
+        "end": null,
+        "exit_code": null
       }
     ],
     "progress": {
