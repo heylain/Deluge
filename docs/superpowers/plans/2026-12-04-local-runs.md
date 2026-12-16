@@ -424,7 +424,7 @@
 
 ### Task 11: Batch 2 (needs the user's yes to queue)
 
-- [ ] **Step 1: Queue** the eight runs in the spec's order ("The queue" table), every one `data: HeyLain/deluge-long4k:train.bin`, `gpu: RTX 5070 Ti`, `micro_batch: 2`, `export: true`. Check that the suite still passes (`test_shipped_files_load`). Commit and push.
-- [ ] **Step 2: Nights.** The user starts it at bedtime (`systemctl --user start deluge-local`). After the first night, check that `m1-a1s-conv` exported.
-- [ ] **Step 3: Before leaving.** `systemctl --user enable --now deluge-local claude-remote`. The user checks the BIOS power-restore setting. Then `status` shows `running`.
-- [ ] **Step 4: When all eight have exported**, follow the M1 plan step 6 (`python scripts/m1_verdict.py a1`, plus the early read). That analysis is outside this plan.
+- [x] **Step 1: Queue** the eight runs in the spec's order ("The queue" table), every one `data: HeyLain/deluge-long4k:train.bin`, `gpu: RTX 5070 Ti`, `micro_batch: 2`, `export: true`. Check that the suite still passes (`test_shipped_files_load`). Commit and push.
+- [x] **Step 2: Nights.** The user starts it at bedtime (`systemctl --user start deluge-local`). After the first night, check that `m1-a1s-conv` exported.
+- [-] **Step 3: Before leaving.** (Not needed: batch 2 finished on manual starts, 2026-12-09 to 2026-12-16; `deluge-local` stays disabled.) `systemctl --user enable --now deluge-local claude-remote`. The user checks the BIOS power-restore setting. Then `status` shows `running`.
+- [x] **Step 4: When all eight have exported**, follow the M1 plan step 6 (`python scripts/m1_verdict.py a1`, plus the early read). That analysis is outside this plan.
