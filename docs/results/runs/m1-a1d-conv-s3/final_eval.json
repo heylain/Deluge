@@ -1,0 +1,25 @@
+{
+  "step": 8621,
+  "tokens_seen": 2259943424,
+  "seed": 7777,
+  "total_tokens": 2260000000,
+  "seq_len": 4096,
+  "mixer": "gated_conv",
+  "data": {
+    "dataset": "HuggingFaceFW/fineweb-edu",
+    "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+    "train_tokens": 2400002115
+  },
+  "full_loss": 2.9869549159802227,
+  "full_tokens": 25313280,
+  "subset_loss": 3.02609464621376,
+  "subset_tokens": 1998848,
+  "buckets": {
+    "0-512": 3.039475061515314,
+    "512-1536": 2.9811948696333395,
+    "1536-4096": 2.978754905411957
+  },
+  "decay": null,
+  "state_rms": null,
+  "skipped_steps": 0
+}
