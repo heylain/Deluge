@@ -111,17 +111,19 @@ If ablation A1 (§11) shows no gain over gated conv on text, the architecture pi
 
 Standard GQA with RoPE (θ = 1M), sliding window W over recent tokens, **plus** one summary KV pair per completed chunk of C tokens for the whole context.
 
-**Summary source.** At the end of chunk j (token position p_j = (j+1)·C − 1), take the residual-stream hidden state x_{p_j} entering this attention layer, concatenated with the RMSNormed CfC state h_{p_j} from the immediately preceding CfC-mix layer; project with W_sk, W_sv to a K/V pair per KV head. Position for RoPE = p_j (the chunk's last token), so summaries and window tokens live in one positional frame.
+**Summary source.** At the end of chunk j (token position p_j = (j+1)·C − 1; a ragged tail shorter than C gets no summary), take the attention block's pre-normed input x̂_{p_j} (what W_q, W_k, W_v see), concatenated with the source CfC-mix layer's state as its own readout RMSNorm gives it, norm_h(h)_{p_j} (the immediately preceding layer, `summary_sources: [-1]`); project with W_sk, W_sv to a K/V pair per KV head. Position for RoPE = p_j (the chunk's last token), so summaries and window tokens live in one positional frame.
 
 **Mask (exact, identical in train and inference).** Token t attends to:
 - window tokens s with t − W < s ≤ t, and
-- summary j for every chunk with p_j < t − W (chunks fully outside the window). Chunks overlapping the window are seen through their raw tokens only — no double counting.
+- summary j for every chunk with p_j ≤ t − W (chunks fully outside the window). Not p_j < t − W: under that, at t = p_j + W chunk j's last token has just left the window but its summary is not yet visible, so the whole chunk is invisible to that query (M2 stage 1 design, S7). Chunks overlapping the window are seen through their raw tokens only — no double counting.
+
+The price of no double counting: the chunk straddling the window's trailing edge is not wholly outside the window, so its summary is not visible, and its tokens at or before t − W have left the window. Up to C − 1 tokens are seen neither raw nor summarised.
 
 **Cache at inference.** Ring buffer of W KV pairs + growing list of ⌊L/C⌋ summary pairs → O(W + L/C). At 32k, C=64: 512 summaries.
 
 **Learned sink KV pairs.** Each attention layer has n_sink = 4 learned K/V pairs per KV head that are always present in the cache and never evicted from the window. They serve as attention sinks (stability) and as the attention half of the baked-in system prompt (§15). They carry no RoPE (position-free).
 
-**Global diagnostic.** Dev config only: one attention layer with full causal attention, used to measure how much retrieval the summary path loses.
+**Global-attention arm (G).** Built as an arm of ablation A2 (§11), not as the dev-config diagnostic first planned: A0's config with one attention layer, block 8 of 12 (`global_layers: [1]`), on full causal attention. It runs beside the summary arm at the dev budget, to measure how much retrieval the summary path loses: see `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` (§5.3 the arm, §7 the rule).
 
 ---
 
@@ -238,7 +240,7 @@ Whole struct at target v1 ≈ a few hundred KB excluding the KV ring; copy = sna
 |---|---|---|
 | A0 | Dev config, dense FFN, no MoD, window-only attention | Does the scan train stably? |
 | A1 | CfC-mix vs gated conv (B3) vs LRU (B4) | Is CfC worth having on text at all? |
-| A2 | + chunk-summary attention | How much retrieval survives O(L/C) cache? |
+| A2 | + chunk-summary attention, against a G arm (A0 + one global-attention layer) | How much retrieval survives O(L/C) cache, and does it recover at least half of what full attention gives? Decided by the rule pre-registered in `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` §7 |
 | A3 | + MoD with Δ-gap coupling; ablate Δ-gap → Δ=1 | Does continuous time do work under MoD? |
 | A4 | + MTP head | Draft acceptance rate vs quality cost |
 | A5 | dense FFN → MoE (v2) | Quality at matched active; decode speedup at int4 |
@@ -265,7 +267,7 @@ Go/no-go after A1: if CfC does not beat the conv by the margin pre-registered in
 
 1. **M0** — What exists before M1: repo, config system with derived parameter counts, the training harness, the Kaggle chain, reference scans. (The scan kernel moved to M3 and A0 to M1. The branch that built the harness is called `m1-training-harness`, from before this numbering.)
 2. **M1** — The model on PyTorch kernels; A0 (the hybrid trains stably to the loss of a matched transformer); the A1 result and the go/no-go. Design: `docs/superpowers/specs/2026-10-01-m1-design.md`; results: `docs/results/m1.md`. Done 2026-12-17: A0 stable but behind (carried forward after its diagnosis); A1 **GO** (CfC beats the gated conv by 0.120 nats, against a bar of 0.0115).
-3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale. Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
+3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale, in three stages, each with its own design, plan and batch (design `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` §2): stage 1 chunk summaries and the global-layer arm (A2); stage 2 MoD (A3); stage 3 the MTP head (A4). Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
 4. **M3** — Target v1 remote run (50B tokens). Baselines B1/B3 trained alongside. Preconditions: the Triton chunked scan and the kernel registry, with parity tests against the references; param counts and compute budget re-derived from `config.py` (§2.1); and every §16 **M3** question answered.
 5. **M4** — Decode engine: int4, CUDA graphs, snapshots, speculative rollback. Speed numbers vs B1.
 6. **M5** — v2 MoE run and A5.

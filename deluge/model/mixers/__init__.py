@@ -12,9 +12,14 @@ from .lru import LRU
 __all__ = ["Attention", "CfC", "GatedConv", "LRU", "make_mixer"]
 
 
-def make_mixer(cfg: ModelConfig, slot: str, out_std: float) -> nn.Module:
-    """The mixer for a "C" slot (cfg.mixer) or an "A" slot (always attention)."""
+def make_mixer(cfg: ModelConfig, slot: str, out_std: float,
+               full: bool = False) -> nn.Module:
+    """The mixer for a "C" slot (cfg.mixer) or an "A" slot (always attention).
+    full: attention over the whole sequence, no window (the global layer, M2
+    design 5.3); only an attention mixer has a window to drop."""
     mixer = cfg.mixer if slot == "C" else AttentionMixer()
+    if full and not isinstance(mixer, AttentionMixer):
+        raise ValueError(f"full applies to attention only, not to {mixer!r}")
     if isinstance(mixer, CfCMixer):
         return CfC(cfg.d_model, mixer, out_std)
     if isinstance(mixer, LRUMixer):
@@ -22,5 +27,5 @@ def make_mixer(cfg: ModelConfig, slot: str, out_std: float) -> nn.Module:
     if isinstance(mixer, GatedConvMixer):
         return GatedConv(cfg.d_model, mixer, out_std)
     if isinstance(mixer, AttentionMixer):
-        return Attention(cfg, out_std)
+        return Attention(cfg, out_std, full)
     raise TypeError(f"no module for mixer config {mixer!r}")

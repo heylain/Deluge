@@ -133,3 +133,37 @@ def test_newest_readable_searches_seed_dirs(tmp_path):
 
 def test_newest_readable_is_none_when_nothing_loads(tmp_path):
     assert Checkpointer(tmp_path).newest_readable() is None
+
+
+TINY_A2 = dict(d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=8, chunk=4,
+               summary_sources=[-1], global_layers=[], vocab_size=128,
+               tie_embeddings=True, n_units=2, n_sink=2,
+               ffn={"type": "dense", "d_ff": 128}, mod=None, mtp=None,
+               mixer={"type": "cfc", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
+                      "delta_aware": True, "a_min": 0.9, "a_max": 0.999})
+
+
+def test_a2_checkpoint_round_trips(tmp_path):
+    # The batch stops and resumes every night: the summary projections must
+    # come back with the rest of the model.
+    torch = pytest.importorskip("torch")
+    from deluge.config import ModelConfig
+    from deluge.model import build
+
+    cfg = ModelConfig.from_dict(TINY_A2)
+    torch.manual_seed(0)
+    model = build(cfg)
+    torch.manual_seed(1)
+    fresh = build(cfg)
+    Checkpointer(tmp_path).save(1, {"model": model}, {})
+    Checkpointer(tmp_path).load_latest({"model": fresh})
+
+    for i in (3, 7):
+        for name in ("W_sk", "W_sv"):
+            assert torch.equal(getattr(fresh.blocks[i].mixer, name).weight,
+                               getattr(model.blocks[i].mixer, name).weight), (i, name)
+    tokens = torch.randint(0, 128, (2, 33), generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        expected, _ = model(tokens[:, :-1], tokens[:, 1:], "none")
+        got, _ = fresh(tokens[:, :-1], tokens[:, 1:], "none")
+    assert torch.equal(got, expected)

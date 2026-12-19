@@ -2,20 +2,23 @@
 contracts the trainer and the evaluator call."""
 
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
 
-from deluge.config import ModelConfig, load_model_config
+from deluge.config import ConfigError, ModelConfig, load_model_config
 from deluge.model import build
 from deluge.model.init import STD
+from deluge.model.mixers import attention
 
 REPO = Path(__file__).resolve().parents[1]
-ARMS = ["A0_scan_only", "A1_conv_baseline", "A1_lru_baseline", "A0_transformer_baseline"]
+ARMS = ["A0_scan_only", "A1_conv_baseline", "A1_lru_baseline", "A0_transformer_baseline",
+        "A2_chunk_summary", "A2_global_layer"]
 
 TINY = dict(d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=16, chunk=8,
-            summary_sources=[], vocab_size=128, tie_embeddings=True, n_units=1,
+            summary_sources=[], global_layers=[], vocab_size=128, tie_embeddings=True, n_units=1,
             n_sink=2, ffn={"type": "dense", "d_ff": 128}, mod=None, mtp=None)
 TINY_MIXERS = {
     "cfc": {"type": "cfc", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
@@ -28,6 +31,20 @@ TINY_MIXERS = {
 
 def tiny(kind: str) -> ModelConfig:
     return ModelConfig.from_dict({**TINY, "mixer": TINY_MIXERS[kind]})
+
+
+def tiny_a2(kind: str = "cfc", **overrides) -> ModelConfig:
+    """Chunk summaries from the C slot before each attention block. Window 8
+    and chunk 4 over T = 32, so most queries see summaries; two units, so the
+    second unit runs on a stream the first unit's summaries have changed."""
+    return ModelConfig.from_dict({**TINY, "mixer": TINY_MIXERS[kind], "window": 8,
+                                  "chunk": 4, "n_units": 2, "summary_sources": [-1],
+                                  **overrides})
+
+
+def batch(seed: int = 1, time: int = 32):
+    tokens = torch.randint(0, 128, (2, time + 1), generator=torch.Generator().manual_seed(seed))
+    return tokens[:, :-1], tokens[:, 1:]
 
 
 def arm(name: str) -> ModelConfig:
@@ -148,7 +165,131 @@ def test_no_weight_decay_names_the_conv_buffers_and_the_sinks():
     assert all(n.endswith(("conv_buf0", "sink_k", "sink_v")) for n in names)
 
 
-def test_m2_features_are_refused_rather_than_ignored():
-    # dev.yaml has chunk summaries on; building it would silently drop them.
-    with pytest.raises(NotImplementedError, match="M2"):
-        build(load_model_config(REPO / "configs/model/dev.yaml"))
+@pytest.mark.parametrize("name", ["A3_mod_delta_gap", "A4_mtp"])
+def test_m2_stages_2_and_3_are_still_refused(name):
+    # Built, they would silently drop MoD or the MTP head.
+    with pytest.raises(NotImplementedError, match="MoD|MTP"):
+        build(arm(name))
+
+
+# ---- chunk summaries and the global layer (M2 stage 1) ---------------------- #
+
+def test_the_summary_path_receives_gradient():
+    torch.manual_seed(0)
+    model = build(tiny_a2())
+    assert model.summary_plan == {3: (2,), 7: (6,)}
+    loss, _ = model(*batch())
+    loss.backward()
+    for i in (3, 7):
+        mixer = model.blocks[i].mixer
+        assert mixer.W_sk.weight.grad.abs().sum() > 0, i
+        assert mixer.W_sv.weight.grad.abs().sum() > 0, i
+
+
+def test_a2_reports_stats_for_every_recurrent_layer():
+    # Every CfC layer, source or not: the stability rule reads them per layer,
+    # and a source block that dropped its stats would go unjudged.
+    torch.manual_seed(0)
+    model = build(tiny_a2())
+    inputs, targets = batch()
+    with torch.no_grad():
+        _, stats = model(inputs, targets, "none")
+    assert stats["decay_lambda"].shape == (2, 3 * 2, 4)
+    assert stats["state_rms"].shape == (2, 3 * 2)
+
+    torch.manual_seed(1)
+    a0 = build(tiny_a2(summary_sources=[]))
+    missing, unexpected = model.load_state_dict(a0.state_dict(), strict=False)
+    assert unexpected == []
+    assert sorted(missing) == sorted(f"blocks.{i}.mixer.{name}.weight"
+                                     for i in (3, 7) for name in ("W_sk", "W_sv"))
+    with torch.no_grad():
+        _, a2_stats = model(inputs, targets, "none")
+        _, a0_stats = a0(inputs, targets, "none")
+    # Unit 0's layers (block 2 the source) run before any summary is read, so
+    # the source path must leave them exactly as A0's; later units differ
+    # legitimately, as summaries change the residual stream.
+    for key in ("decay_lambda", "state_rms"):
+        assert torch.equal(a2_stats[key][:, :3], a0_stats[key][:, :3]), key
+
+
+def test_no_position_sees_its_future_through_summaries():
+    torch.manual_seed(0)
+    model = build(tiny_a2())
+    t0 = 20
+    tokens = torch.randint(0, 128, (2, 33), generator=torch.Generator().manual_seed(1))
+    changed = tokens.clone()
+    changed[:, t0:] = (tokens[:, t0:] + 1) % 128    # inputs[:, t0:], targets[:, t0 - 1:]
+    with torch.no_grad():
+        before, _ = model(tokens[:, :-1], tokens[:, 1:], "none")
+        after, _ = model(changed[:, :-1], changed[:, 1:], "none")
+    torch.testing.assert_close(after[:, :t0 - 1], before[:, :t0 - 1])
+    assert not torch.equal(after[:, t0 - 1:], before[:, t0 - 1:])
+
+
+def test_only_the_named_attention_layer_is_global():
+    with torch.device("meta"):
+        model = build(arm("A2_global_layer"))
+    assert model.blocks[7].mixer.window is None
+    assert model.blocks[3].mixer.window == 512
+    assert model.blocks[11].mixer.window == 512
+    assert model.summary_plan == {}
+
+
+@pytest.mark.parametrize("offset, why", [(-4, "attention block"), (-5, "before block 0")])
+def test_a_summary_source_must_be_a_c_slot(offset, why):
+    # -4 names the attention block of the unit before; -5 reaches past block 0
+    # from the first unit's attention block (3).
+    with pytest.raises(ConfigError, match=why):
+        build(tiny_a2(summary_sources=[offset]))
+
+
+def test_a_gated_conv_model_summarises_the_residual_stream_alone():
+    # The gated conv has no state (config.py costs its summaries at d_model):
+    # no source block, and each attention block reads x-hat alone.
+    torch.manual_seed(0)
+    model = build(tiny_a2("gated_conv"))
+    assert model.summary_plan == {3: (), 7: ()}
+    assert model.blocks[3].mixer.W_sk.in_features == 64
+    loss, _ = model(*batch())
+    assert torch.isfinite(loss)
+
+
+@contextmanager
+def sdpa_backends_restored():
+    """The first CUDA attention call pins SDPA to one backend for the process
+    (attention.py); put the flags back, as a0_cuda_digest does, so CPU
+    attention tests that run after this one keep the math backend."""
+    be = torch.backends.cuda
+    flags = (be.flash_sdp_enabled(), be.math_sdp_enabled(),
+             be.cudnn_sdp_enabled(), be.mem_efficient_sdp_enabled())
+    pinned = attention._pinned
+    try:
+        yield
+    finally:
+        be.enable_flash_sdp(flags[0])
+        be.enable_math_sdp(flags[1])
+        be.enable_cudnn_sdp(flags[2])
+        be.enable_mem_efficient_sdp(flags[3])
+        attention._pinned = pinned
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a2_trains_a_step_under_fp16_autocast():
+    # norm_h returns fp32, x-hat is fp32 and W_sk runs in fp16: a dtype
+    # mismatch in the summary concat or the key concat would crash only here.
+    with sdpa_backends_restored():
+        torch.manual_seed(0)
+        model = build(tiny_a2()).cuda()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cuda")
+        inputs, targets = (t.cuda() for t in batch())
+        with torch.autocast("cuda", dtype=torch.float16):
+            loss, _ = model(inputs, targets)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        assert torch.isfinite(loss)
+        for name, p in model.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        scaler.step(optimizer)
+        scaler.update()

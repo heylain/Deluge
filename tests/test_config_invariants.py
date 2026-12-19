@@ -34,6 +34,7 @@ DEV = dict(
     window=512,
     chunk=64,
     summary_sources=[-1],
+    global_layers=[],
     vocab_size=32000,
     tie_embeddings=True,
     n_units=3,
@@ -533,3 +534,31 @@ def test_a4_arms_differ_only_in_whether_the_block_is_shared():
     assert own.mtp.share_trunk_block is False
     assert shared.mtp.share_trunk_block is True
     assert dataclasses.replace(shared, mtp=own.mtp) == own
+
+
+def test_dev_has_no_global_layer():
+    assert load_model_config(REPO / "configs/model/dev.yaml").global_layers == ()
+
+
+def test_g_differs_from_a0_only_in_its_global_layer():
+    a0 = load_model_config(REPO / "configs/ablations/A0_scan_only.yaml")
+    g = load_model_config(REPO / "configs/ablations/A2_global_layer.yaml")
+    assert g.global_layers == (1,)
+    assert dataclasses.replace(g, global_layers=()) == a0
+
+
+def test_g_has_a0s_parameter_count():
+    a0 = load_model_config(REPO / "configs/ablations/A0_scan_only.yaml")
+    g = load_model_config(REPO / "configs/ablations/A2_global_layer.yaml")
+    assert g.params().total == a0.params().total
+
+
+@pytest.mark.parametrize("bad", [[3], [-1], [1, 1]])
+def test_rejects_a_global_layer_that_is_not_one_attention_layer(bad):
+    with pytest.raises(ConfigError, match="global_layers"):
+        make_config(summary_sources=[], global_layers=bad)
+
+
+def test_rejects_global_layers_with_summaries():
+    with pytest.raises(ConfigError, match="global_layers"):
+        make_config(summary_sources=[-1], global_layers=[1])

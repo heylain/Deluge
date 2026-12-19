@@ -183,3 +183,23 @@ def test_the_conv_buffer_carries_the_last_inputs():
     weight = torch.randn(3, 1, 4)
     _, buffer = causal_depthwise_conv(u, weight, torch.zeros(2, 3, 3))
     assert torch.equal(buffer, u[:, -3:])
+
+
+# ---- chunk summaries (M2 design 5.1) ---------------------------------------- #
+
+@pytest.mark.parametrize("kind", ["cfc", "lru"])
+def test_forward_with_summaries_matches_forward_and_reads_the_state_at_chunk_ends(kind):
+    # Perturbed, so a zero h0 or W_f cannot hide a wrong index. T = 100 has a
+    # ragged tail (12 whole chunks of 8, 4 tokens over) and crosses a scan tile.
+    module = perturbed(MIXERS[kind])
+    x = torch.randn(2, 100, D)
+    every = 8
+    with torch.no_grad():
+        y, state = module(x)
+        y_s, state_s, ends = module.forward_with_summaries(x, every)
+        assert torch.equal(y_s, y)
+        assert torch.equal(state_s.h, state.h)
+        assert ends.shape == (2, 12, 24)
+        for j in range(12):
+            p_j = (j + 1) * every - 1
+            torch.testing.assert_close(ends[:, j], module.norm_h(module(x[:, :p_j + 1])[1].h))

@@ -12,6 +12,11 @@ n_sink: 4                  # learned, never-evicted KV pairs per KV head (spec 5
 # Spec 16 leaves "every CfC layer" open; it is this list, not a code change.
 summary_sources: [-1]
 
+# Attention layers, counted from 0 (one per unit, so block 4*i + 3), whose
+# window is the whole sequence. The G arm of M2 stage 1. Empty is A0's
+# window-only attention; it cannot be combined with summary_sources.
+global_layers: []
+
 # Mixture-of-Depths. Off by default: the ladder starts at A0 (no MoD) and the
 # A3 configs switch it on. Set to a block to enable:
 #   mod:

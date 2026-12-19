@@ -45,6 +45,7 @@ from deluge.eval.m1 import (A0_RUNS, A1_CFC, A1_CONV, EARLY_RUNS, ROLES,  # noqa
 REPO = Path(__file__).resolve().parents[1]
 RUNS = REPO / "docs/results/runs"
 PAGE = REPO / "docs/results/m1.md"
+DESIGN = "design 8.2"           # where the roles' configs are, for refuse()
 
 
 def load(root: Path, names):
@@ -57,11 +58,14 @@ def load(root: Path, names):
         raise SystemExit(str(error)) from None
 
 
-def refuse(problems) -> None:
+def refuse(problems, design: str) -> None:
+    """Exit naming each problem, if there are any. design is where the roles'
+    model and train configs are pre-registered: M1's "design 8.2"; m2_verdict.py
+    passes its own."""
     if problems:
         raise SystemExit("not judging: " + "".join(f"\n  - {p}" for p in problems)
                          + "\nRerun each named run with its role's model and train "
-                           "configs (design 8.2) under a new name, and read it with "
+                           f"configs ({design}) under a new name, and read it with "
                            "--run ROLE=RUN.")
 
 
@@ -107,7 +111,7 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
     cfc_s1, cfc_s2, xfmr = (judged[role] for role in A0_RUNS)
     blocks = {}
     if args.verdict == "a0":
-        refuse(role_problems(judged) + data_problems([cfc_s1, cfc_s2, xfmr]))
+        refuse(role_problems(judged) + data_problems([cfc_s1, cfc_s2, xfmr]), DESIGN)
         a0 = a0_verdict(cfc_s1, cfc_s2, xfmr)
         blocks["a0"] = render_a0([cfc_s1, cfc_s2, xfmr], a0)
         print(f"A0: {a0.outcome}")
@@ -123,7 +127,7 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
             [baseline] = load(root, [args.early_baseline])
             baseline_problems = role_problems({A0_RUNS[0]: baseline})
         refuse(role_problems({**judged, **early, **binding}) + baseline_problems
-               + data_problems(list(binding.values())))
+               + data_problems(list(binding.values())), DESIGN)
         a0 = a0_verdict(cfc_s1, cfc_s2, xfmr)
         if a0.noise0 is not None and early:     # in units of A0's noise
             blocks["early"] = render_early(baseline, list(early.values()), a0.noise0)

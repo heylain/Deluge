@@ -1,0 +1,9 @@
+# G: A0 with one attention layer seeing the whole sequence (M2 stage 1).
+#
+# Attention block 8 of 12 (global layer 1) attends over every earlier token
+# instead of a window. Read against A0 and A2 by deluge/eval/m2.py. Same
+# parameters as A0: only the mask changes. Extends A0, not dev, so the pair is
+# a controlled one-diff comparison.
+extends: A0_scan_only.yaml
+
+global_layers: [1]

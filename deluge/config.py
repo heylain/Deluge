@@ -396,6 +396,7 @@ class ModelConfig:
     window: int
     chunk: int
     summary_sources: Tuple[int, ...]
+    global_layers: Tuple[int, ...]
     vocab_size: int
     tie_embeddings: bool
     n_units: int
@@ -437,6 +438,21 @@ class ModelConfig:
                 f"summary projections, and costing them as if they did would "
                 f"break the transformer's parameter match. Set summary_sources: []"
             )
+        # One attention layer per unit (block 4*i + 3), so an index is a unit.
+        if any(i not in range(self.n_units) for i in self.global_layers) or (
+            len(set(self.global_layers)) != len(self.global_layers)
+        ):
+            raise ConfigError(
+                f"global_layers {self.global_layers} must be distinct indices of "
+                f"attention layers, each in range(n_units) = range({self.n_units}): "
+                f"there is one attention layer per unit"
+            )
+        if self.global_layers and self.summary_sources:
+            raise ConfigError(
+                f"global_layers {self.global_layers} cannot be combined with "
+                f"summary_sources {self.summary_sources}: a global layer already "
+                f"sees every token raw, and stage 1 tests the two paths apart"
+            )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ModelConfig":
@@ -451,6 +467,8 @@ class ModelConfig:
             data["mtp"] = _build(MTPConfig, data["mtp"], "mtp")
         if "summary_sources" in data:
             data["summary_sources"] = tuple(data["summary_sources"])
+        if "global_layers" in data:
+            data["global_layers"] = tuple(data["global_layers"])
         return _build(cls, data, "config")
 
     # ---- derived shapes -------------------------------------------------- #
