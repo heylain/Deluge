@@ -6,6 +6,8 @@
     python scripts/m2_a2_analysis.py context [--heldout PATH] [--batch N]
     python scripts/m2_a2_analysis.py passkey [--heldout PATH] [--batch N]
     python scripts/m2_a2_analysis.py mass    [--heldout PATH] [--batch N]
+    python scripts/m2_a2_analysis.py MODE --run m2-a2-sum-s2=m2-a2-sum-s2-b
+    python scripts/m2_a2_analysis.py MODE --extra rehearse-m2-sum
 
 Run by hand once the batch has exported; its numbers are for the prose in
 docs/results/m2.md, and it writes nothing. The arms are deluge/eval/m2.py's:
@@ -13,6 +15,14 @@ A0 = m1-a1d-cfc-s1..3 (M1's, reused), S = m2-a2-sum-s1..3 (chunk summaries),
 G = m2-a2-glob-s1..3 (attention layer 1, block 8 of 12, global). A run not
 exported yet -- or, for the GPU modes, not in configs/local/runs.yaml -- is
 named as missing and skipped.
+
+--run ROLE=RUN reads RUN in place of the run a role names, inside its arm, as
+scripts/m2_verdict.py does, so the measures come from the runs the verdict
+judged: pass the verdict's --run flags here too. The rerun must be an m2-* run,
+and no run stands in for two roles. --extra NAME also reads NAME, any exported
+run (the GPU modes: listed in configs/local/runs.yaml), e.g. a rehearsal, as
+?1, ?2, ...: in no arm, never averaged with anything. Both are repeatable, and
+each mode starts by naming the runs they changed.
 
   trajectory  per in-run eval (evals.csv): each arm's subset loss and position
               buckets, mean over its seeds, and the gaps A0 - S and A0 - G
@@ -23,15 +33,18 @@ named as missing and skipped.
   passkey     every run: the nats per digit a 5-digit key buys when it sits d
               tokens before the query that asks for it, one trial per piece
               of the first SUBSET_PIECES, digits from default_rng(0)
-  mass        the S and G runs: per attention layer, the attention probability
-              on sinks, summaries, window tokens and far tokens (beyond the
-              window: G's full layer only), queries [3584, 4096), 16 pieces
+  mass        the S and G runs, and any --extra: per attention layer, the
+              attention probability on sinks, summaries, window tokens and far
+              tokens (beyond the window: G's full layer only), queries
+              [3584, 4096), 16 pieces
 
 The GPU modes build each model from its run's `model:` config in
 configs/local/runs.yaml and load the checkpoint export.json names on the Hub
 (HF_HUB_DISABLE_XET=1: hf_xet hung on this machine). They evaluate in eval
 mode, without grad, under the fp16 autocast the runs trained with, as
-scripts/m1_a0_diagnosis.py does.
+scripts/m1_a0_diagnosis.py does. Every run's config is checked against the arm
+it recorded before anything is downloaded, and each run's row prints as soon as
+it is measured, so a failed download loses no run already measured.
 
 passkey tokenizes its sentences with the dataset's tokenizer
 (provenance.json), which needs the tokenizers package; .venv-cuda lacks it:
@@ -40,7 +53,8 @@ passkey tokenizes its sentences with the dataset's tokenizer
 
 import os
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")    # read when huggingface_hub is imported
+os.environ["HF_HUB_DISABLE_XET"] = "1"    # read when huggingface_hub is imported; an
+                                           # inherited 0 or empty would bring xet back
 
 import argparse  # noqa: E402
 import csv  # noqa: E402
@@ -50,7 +64,7 @@ import statistics  # noqa: E402
 import sys  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Dict, List, Sequence  # noqa: E402
+from typing import Dict, List, Sequence, Tuple  # noqa: E402
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -60,6 +74,7 @@ sys.path.insert(0, str(ROOT))
 
 from deluge.config import load_model_config  # noqa: E402
 from deluge.eval import probes  # noqa: E402
+from deluge.eval.m1 import repeated_runs  # noqa: E402
 from deluge.eval.m2 import A2_A0, A2_GLOB, A2_SUM  # noqa: E402
 from deluge.local.queue import load_queue  # noqa: E402
 from deluge.model import build  # noqa: E402
@@ -69,6 +84,8 @@ RESULTS = ROOT / "docs/results/runs"
 QUEUE = ROOT / "configs/local/runs.yaml"
 HELDOUT = Path("~/.local/share/deluge-local/data/heldout.bin").expanduser()
 ARMS = {"A0": A2_A0, "S": A2_SUM, "G": A2_GLOB}
+EXTRA = "?"                       # --extra runs are ?1, ?2, ...: in no arm
+DEVICE = "cuda"
 PIECE_LEN = 4097
 TARGET = 3584                     # the last 512 positions of a 4096 sequence
 CONTEXTS = (0, 256, 512, 1024, 2048, 3584)
@@ -114,11 +131,11 @@ def read_evals(run: str) -> Dict[int, Dict[str, float]]:
                 for row in csv.DictReader(handle)}
 
 
-def mode_trajectory() -> None:
+def mode_trajectory(arms: Dict[str, Tuple[str, ...]]) -> None:
     print(f"trajectory: in-run evals (evals.csv, the first {SUBSET_PIECES} held-out "
           f"pieces), mean over each arm's seeds")
     means, seeds = {}, {}
-    for arm, runs in ARMS.items():
+    for arm, runs in arms.items():
         found = available(runs, ("evals.csv",))
         if found:
             evals = [read_evals(run) for run in found]
@@ -142,11 +159,11 @@ def mode_trajectory() -> None:
                   + "".join(cell(g) for g in gap))
 
 
-def mode_decays() -> None:
+def mode_decays(arms: Dict[str, Tuple[str, ...]]) -> None:
     print("decays: memory 1 / (1 - a) per recurrent layer, a the median and the longest "
           "head's (final_eval.json), mean over seeds")
     memory = {}
-    for arm, runs in ARMS.items():
+    for arm, runs in arms.items():
         found = available(runs, ("final_eval.json",))
         if found:
             decays = [json.loads((RESULTS / run / "final_eval.json").read_text())["decay"]
@@ -167,19 +184,26 @@ def local_queue() -> Dict[str, dict]:
     return {entry["name"]: entry for entry in load_queue(QUEUE)}
 
 
-def load_run(run: str, queue: Dict[str, dict]):
-    """The exported run's model on cuda in eval mode, built from its own model
-    config, the checkpoint loaded as scripts/m1_a0_diagnosis.py loads it."""
-    from huggingface_hub import hf_hub_download
+def run_config(run: str, queue: Dict[str, dict]):
+    """The run's model config, from its configs/local/runs.yaml entry. A0 and G
+    have the same weights, so a wrong config would load silently: raises
+    ValueError unless the config's arm is the one the run recorded (M1's files
+    predate the fields, and missing reads as window-only, as deluge/eval/m1.py
+    reads it)."""
     cfg = load_model_config(ROOT / queue[run]["model"])
-    # A0 and G have the same weights, so a wrong config would load silently:
-    # check the arm against what the run recorded (M1's files predate the
-    # fields, and missing reads as window-only, as deluge/eval/m1.py reads it).
     final = json.loads((RESULTS / run / "final_eval.json").read_text())
     recorded = (tuple(final.get("summary_sources", [])), tuple(final.get("global_layers", [])))
     if recorded != (cfg.summary_sources, cfg.global_layers):
-        sys.exit(f"{run}: {queue[run]['model']} has summary_sources {cfg.summary_sources} "
-                 f"and global_layers {cfg.global_layers}, but the run recorded {recorded}")
+        raise ValueError(f"{queue[run]['model']} has summary_sources {cfg.summary_sources} "
+                         f"and global_layers {cfg.global_layers}, but the run recorded "
+                         f"{recorded}")
+    return cfg
+
+
+def load_run(run: str, cfg):
+    """The exported run's model on DEVICE in eval mode, built from cfg
+    (run_config), the checkpoint loaded as scripts/m1_a0_diagnosis.py loads it."""
+    from huggingface_hub import hf_hub_download
     export = json.loads((RESULTS / run / "export.json").read_text())
     path = hf_hub_download(export["hf_repo"], export["path"])
     model = build(cfg)
@@ -191,13 +215,25 @@ def load_run(run: str, queue: Dict[str, dict]):
         payload = torch.load(path, map_location="cpu", weights_only=True)
     model.load_state_dict({k.removeprefix("module."): v
                            for k, v in payload["state"]["model"].items()})
-    return model.cuda().eval()
+    return model.to(DEVICE).eval()
 
 
-def gpu_runs(queue: Dict[str, dict], arms: Sequence[str] = tuple(ARMS)):
-    """(arm, run) for each run of arms that can be loaded; names the rest."""
-    return [(arm, run) for arm in arms
-            for run in available(ARMS[arm], ("export.json", "final_eval.json"), queue)]
+def gpu_runs(arms: Dict[str, Tuple[str, ...]]):
+    """(arm, run, config) for each run of arms that can be loaded; names the
+    rest. Every run's config is checked before anything is downloaded, so a
+    wrong one costs no measured run: exits naming each."""
+    queue = local_queue()
+    found = [(arm, run) for arm, runs in arms.items()
+             for run in available(runs, ("export.json", "final_eval.json"), queue)]
+    checked, problems = [], []
+    for arm, run in found:
+        try:
+            checked.append((arm, run, run_config(run, queue)))
+        except ValueError as error:
+            problems.append(f"{run}: {error}")
+    if problems:
+        sys.exit("refused before any download:" + "".join(f"\n  - {p}" for p in problems))
+    return checked
 
 
 @contextmanager
@@ -212,35 +248,45 @@ def pieces(heldout: Path, n: int) -> np.ndarray:
     return np.asarray(tokens[:n * PIECE_LEN], dtype=np.int64).reshape(n, PIECE_LEN)
 
 
-def print_by_run(table: Dict[str, Dict[str, list]], columns: Sequence, unit: str) -> None:
-    """Rows per run, then each arm's mean over the runs it has; table is
-    arm -> run -> one value per column."""
+def print_header(columns: Sequence, unit: str) -> None:
     print(f"    {'run':<16}" + "".join(f"{c:>10}" for c in columns) + f"   ({unit})")
-    for runs in table.values():
-        for run, values in runs.items():
-            print(f"    {run:<16}" + "".join(cell(v) for v in values))
+
+
+def print_row(run: str, values: Sequence) -> None:
+    """One run's row, as soon as it is measured: a later run that fails loses
+    nothing already printed."""
+    print(f"    {run:<16}" + "".join(cell(v) for v in values), flush=True)
+
+
+def print_means(table: Dict[str, Dict[str, list]]) -> None:
+    """Each arm's mean over the runs it has (table: arm -> run -> one value per
+    column); never the --extra runs', which share no arm."""
     for arm, runs in table.items():
-        mean = [statistics.fmean(column) for column in zip(*runs.values())]
-        print(f"    {f'{arm} mean of {len(runs)}':<16}" + "".join(cell(v) for v in mean))
+        if arm in ARMS:
+            mean = [statistics.fmean(column) for column in zip(*runs.values())]
+            print(f"    {f'{arm} mean of {len(runs)}':<16}" + "".join(cell(v) for v in mean))
 
 
-def mode_context(heldout: Path, batch: int) -> None:
+def mode_context(arms: Dict[str, Tuple[str, ...]], heldout: Path, batch: int) -> None:
     print(f"context: loss on positions [{TARGET}, 4096) given only the K tokens before "
           f"{TARGET}; the first {SUBSET_PIECES} pieces")
+    runs = gpu_runs(arms)
+    if not runs:
+        return
     data = pieces(heldout, SUBSET_PIECES)
+    print_header([f"K {k}" for k in CONTEXTS] + [f"512->{CONTEXTS[-1]}"],
+                 "nats; the last column is the gain from K 512 to the whole piece")
     table: Dict[str, Dict[str, list]] = {}
-    queue = local_queue()
-    for arm, run in gpu_runs(queue):
-        model = load_run(run, queue)
+    for arm, run, cfg in runs:
+        model = load_run(run, cfg)
         with evaluating():
             losses = probes.context_losses(model, data, CONTEXTS, TARGET, batch)
         del model
         torch.cuda.empty_cache()
         table.setdefault(arm, {})[run] = [losses[k] for k in CONTEXTS] + [
             losses[512] - losses[CONTEXTS[-1]]]
-    if table:
-        print_by_run(table, [f"K {k}" for k in CONTEXTS] + [f"512->{CONTEXTS[-1]}"],
-                     "nats; the last column is the gain from K 512 to the whole piece")
+        print_row(run, table[arm][run])
+    print_means(table)
 
 
 def passkey_tokens(digits: np.ndarray):
@@ -276,39 +322,45 @@ def passkey_tokens(digits: np.ndarray):
     return digit_ids, prefix, suffix, query
 
 
-def mode_passkey(heldout: Path, batch: int) -> None:
+def mode_passkey(arms: Dict[str, Tuple[str, ...]], heldout: Path, batch: int) -> None:
+    print(f"passkey: (log p of the 5 digits with the key - without) / 5, the key's first "
+          f"digit d tokens before the answer's; {SUBSET_PIECES} trials, one per piece")
+    runs = gpu_runs(arms)
+    if not runs:
+        return
     data = pieces(heldout, SUBSET_PIECES)
     digits = np.random.default_rng(0).integers(0, 10, size=(SUBSET_PIECES, 5))
     digit_ids, prefix, suffix, query = passkey_tokens(digits)
-    print(f"passkey: (log p of the 5 digits with the key - without) / 5, the key's first "
-          f"digit d tokens before the answer's; {SUBSET_PIECES} trials, one per piece")
+    print_header([f"d {d}" for d in DISTANCES], "nats per digit")
     table: Dict[str, Dict[str, list]] = {}
-    queue = local_queue()
-    for arm, run in gpu_runs(queue):
-        model = load_run(run, queue)
+    for arm, run, cfg in runs:
+        model = load_run(run, cfg)
         with evaluating():
             table.setdefault(arm, {})[run] = [
                 probes.passkey_gain(model, data, digit_ids, prefix, suffix, query, d, batch,
-                                    "cuda") for d in DISTANCES]
+                                    DEVICE) for d in DISTANCES]
         del model
         torch.cuda.empty_cache()
-    if table:
-        print_by_run(table, [f"d {d}" for d in DISTANCES], "nats per digit")
+        print_row(run, table[arm][run])
+    print_means(table)
 
 
-def mode_mass(heldout: Path, batch: int) -> None:
+def mode_mass(arms: Dict[str, Tuple[str, ...]], heldout: Path, batch: int) -> None:
     print(f"mass: attention probability per attention layer (blocks 4, 8, 12 of 12), "
-          f"queries [{TARGET}, 4096), the first {MASS_PIECES} pieces")
+          f"queries [{TARGET}, 4096), the first {MASS_PIECES} pieces; S, G and --extra runs")
+    runs = gpu_runs({arm: names for arm, names in arms.items() if arm != "A0"})
+    if not runs:
+        return
     data = pieces(heldout, MASS_PIECES)
     queries = slice(TARGET, PIECE_LEN - 1)
     keys = ("sinks", "summaries", "window", "far")
+    print(f"    {'run':<16}{'layer':>6}" + "".join(f"{k:>10}" for k in keys))
     table: Dict[str, Dict[str, List[Dict[str, float]]]] = {}
-    queue = local_queue()
-    for arm, run in gpu_runs(queue, ("S", "G")):
-        model = load_run(run, queue)
+    for arm, run, cfg in runs:
+        model = load_run(run, cfg)
         sums = None
         for first in range(0, MASS_PIECES, batch):
-            inputs = torch.from_numpy(data[first:first + batch, :-1]).cuda()
+            inputs = torch.from_numpy(data[first:first + batch, :-1]).to(DEVICE)
             with evaluating():
                 layers = probes.attention_mass(model, inputs, queries)
             sums = sums or [dict.fromkeys(keys, 0.0) for _ in layers]
@@ -319,36 +371,77 @@ def mode_mass(heldout: Path, batch: int) -> None:
         torch.cuda.empty_cache()
         table.setdefault(arm, {})[run] = [{k: v / MASS_PIECES for k, v in layer.items()}
                                           for layer in sums]
-    if not table:
-        return
-    print(f"    {'run':<16}{'layer':>6}" + "".join(f"{k:>10}" for k in keys))
-    for runs in table.values():
-        for run, layers in runs.items():
-            for i, layer in enumerate(layers):
-                print(f"    {run:<16}{i:>6}" + "".join(cell(layer[k]) for k in keys))
+        for i, layer in enumerate(table[arm][run]):
+            print(f"    {run:<16}{i:>6}" + "".join(cell(layer[k]) for k in keys), flush=True)
     for arm, runs in table.items():
+        if arm not in ARMS:
+            continue
         for i, layer in enumerate(zip(*runs.values())):
             print(f"    {f'{arm} mean of {len(runs)}':<16}{i:>6}"
                   + "".join(cell(statistics.fmean(seed[k] for seed in layer)) for k in keys))
 
 
-def main() -> None:
+def parse(argv=None):
+    """(args, arms): arms is arm -> its runs, deluge/eval/m2.py's roles with
+    each --run substituted in place, then each --extra run alone as ?1, ?2, ...
+    Exits with a usage error, naming it, for a run that cannot be read as asked."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("mode", choices=["trajectory", "decays", "context", "passkey", "mass"])
     parser.add_argument("--heldout", type=Path, default=HELDOUT,
                         help=f"the dataset's heldout.bin (default {HELDOUT})")
     parser.add_argument("--batch", type=int, default=4)
-    args = parser.parse_args()
+    parser.add_argument("--run", action="append", default=[], metavar="ROLE=RUN",
+                        help="read RUN in place of ROLE's run, inside its arm, e.g. "
+                             "m2-a2-sum-s1=m2-a2-sum-s1-b; repeatable")
+    parser.add_argument("--extra", action="append", default=[], metavar="NAME",
+                        help="also read NAME, in no arm (?1, ?2, ...), e.g. "
+                             "rehearse-m2-sum; repeatable")
+    args = parser.parse_args(argv)
+
+    roles = [role for runs in ARMS.values() for role in runs]
+    reruns = dict(item.partition("=")[::2] for item in args.run)
+    for role, name in reruns.items():
+        if role not in roles:
+            parser.error(f"--run {role}={name}: {role} is not one of {', '.join(roles)}")
+        if not name.startswith("m2-"):
+            parser.error(f"--run {role}={name}: a rerun must be an m2-* run")
+    resolved = {role: reruns.get(role, role) for role in roles}
+    repeated = repeated_runs(resolved)
+    if repeated:
+        parser.error("; ".join(repeated))
+    read = {name: role for role, name in resolved.items()}
+    for i, name in enumerate(args.extra):
+        if name in read:
+            parser.error(f"--extra {name}: already read for {read[name]}")
+        if name in args.extra[:i]:
+            parser.error(f"--extra {name}: given twice")
+    arms = {arm: tuple(resolved[role] for role in runs) for arm, runs in ARMS.items()}
+    arms.update({f"{EXTRA}{i}": (name,) for i, name in enumerate(args.extra, 1)})
+    return args, arms
+
+
+def describe(arms: Dict[str, Tuple[str, ...]]) -> None:
+    """Name the runs --run and --extra changed, so the numbers say what they are."""
+    for arm, runs in arms.items():
+        if arm not in ARMS:
+            print(f"reading {arm} = {runs[0]} (--extra: in no arm, never averaged)")
+        elif runs != ARMS[arm]:
+            print(f"reading {arm} = {', '.join(runs)} (--run)")
+
+
+def main(argv=None) -> None:
+    args, arms = parse(argv)
+    describe(arms)
     if args.mode == "trajectory":
-        mode_trajectory()
+        mode_trajectory(arms)
     elif args.mode == "decays":
-        mode_decays()
+        mode_decays(arms)
     elif args.mode == "context":
-        mode_context(args.heldout, args.batch)
+        mode_context(arms, args.heldout, args.batch)
     elif args.mode == "passkey":
-        mode_passkey(args.heldout, args.batch)
+        mode_passkey(arms, args.heldout, args.batch)
     else:
-        mode_mass(args.heldout, args.batch)
+        mode_mass(arms, args.heldout, args.batch)
 
 
 if __name__ == "__main__":
