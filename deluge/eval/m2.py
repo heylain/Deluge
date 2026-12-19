@@ -82,15 +82,30 @@ def a2_verdict(a0: Sequence[Run], summaries: Sequence[Run], glob: Sequence[Run])
 
 
 def render_a2(runs: Sequence[Run], verdict: A2Verdict) -> str:
+    """The runs, the numbers, the two tests the outcome came from, the outcome.
+    A number rounded for print can land on the far side of a boundary from the
+    value the rule judged (R 0.4951 prints 0.50 at 2 dp), so the numbers carry
+    6 places (R 4), and the two tests are printed as a2_verdict decides them:
+    the same comparisons, with its EPS."""
     lines = [runs_table(runs), ""]
     if verdict.outcome == "no verdict":
         lines.append("**No verdict:** a run is unstable. Debug, fix, and rerun under "
                      "new names; instability is not an outcome.")
     else:
-        r = "n/a (d_G <= 0)" if verdict.r is None else f"{verdict.r:.2f}"
-        lines += [f"noise = {verdict.noise:.4f} nats; bar 2 x noise / sqrt(3) = "
-                  f"{verdict.bar:.4f}; d_S = mean(A0) - mean(S) = {verdict.d_s:+.4f}; "
-                  f"d_G = mean(A0) - mean(G) = {verdict.d_g:+.4f}; R = d_S / d_G = {r}; "
-                  f"mean(S) - mean(G) = {verdict.s_minus_g:+.4f}.", "",
+        r = "n/a (d_G <= 0)" if verdict.r is None else f"{verdict.r:.4f}"
+        global_helps = verdict.d_g >= verdict.bar - EPS
+        if global_helps:        # then d_G > 0, so R is a number
+            second = f"R >= {R_FLOOR}: {_yes(verdict.r >= R_FLOOR - EPS)}"
+        else:
+            second = f"summaries help (d_S >= bar): {_yes(verdict.d_s >= verdict.bar - EPS)}"
+        lines += [f"noise = {verdict.noise:.6f} nats; bar 2 x noise / sqrt(3) = "
+                  f"{verdict.bar:.6f}; d_S = mean(A0) - mean(S) = {verdict.d_s:+.6f}; "
+                  f"d_G = mean(A0) - mean(G) = {verdict.d_g:+.6f}; R = d_S / d_G = {r}; "
+                  f"mean(S) - mean(G) = {verdict.s_minus_g:+.6f}.", "",
+                  f"global helps (d_G >= bar): {_yes(global_helps)}; {second}.", "",
                   f"**A2: {verdict.outcome}.**"]
     return "\n".join(lines)
+
+
+def _yes(test: bool) -> str:
+    return "yes" if test else "no"

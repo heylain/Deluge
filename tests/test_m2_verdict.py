@@ -61,8 +61,8 @@ def test_the_floor_binds_when_every_arm_is_tight():
 def test_the_noisiest_arm_sets_the_bar(noisy):
     sd = {"a0": 0.001, "summaries": 0.001, "global": 0.001, noisy: 0.02}
     v = a2_verdict(*three((3.0, sd["a0"]), (3.0, sd["summaries"]), (3.0, sd["global"])))
-    assert v.noise == pytest.approx(math.sqrt(2) * 0.02)
-    assert v.bar == pytest.approx(2 * math.sqrt(2) * 0.02 / math.sqrt(3))
+    assert v.noise == pytest.approx(math.sqrt(2) * 0.02, abs=1e-12)
+    assert v.bar == pytest.approx(2 * math.sqrt(2) * 0.02 / math.sqrt(3), abs=1e-12)
 
 
 def test_global_helps_and_summaries_recover_half():
@@ -75,6 +75,8 @@ def test_global_helps_and_summaries_recover_half():
 
 def test_global_helps_and_summaries_recover_less():
     v = a2_verdict(*three(s=(3.0 - 0.0099, 0.001), g=(2.98, 0.001)))
+    assert v.d_s == pytest.approx(0.0099, abs=1e-12)
+    assert v.d_g == pytest.approx(0.02, abs=1e-12)
     assert v.outcome == "GLOBAL"
     assert v.r == pytest.approx(0.0099 / 0.02, abs=1e-12)
 
@@ -82,34 +84,80 @@ def test_global_helps_and_summaries_recover_less():
 def test_summaries_under_the_bar_still_stay_on_the_half_floor():
     # The builder-check case (design 7): d_s just under the bar, d_g over it.
     v = a2_verdict(*three(s=(3.0 - 0.011, 0.001), g=(3.0 - 0.012, 0.001)))
-    assert v.d_s < v.bar
-    assert v.outcome == "SUMMARIES" and v.r == pytest.approx(0.011 / 0.012)
+    assert v.d_s == pytest.approx(0.011, abs=1e-12) and v.d_s < v.bar
+    assert v.d_g == pytest.approx(0.012, abs=1e-12)
+    assert v.outcome == "SUMMARIES" and v.r == pytest.approx(0.011 / 0.012, abs=1e-12)
 
 
-def test_global_exactly_at_the_bar_helps():
-    v = a2_verdict(*three(g=(3.0 - BAR, 0.001)))
-    assert v.outcome == "GLOBAL" and v.r == pytest.approx(0.0, abs=1e-9)
+def test_summaries_clearing_the_bar_do_not_rescue_a_low_r():
+    # The owner's decision (design 7): with the global layer helping, R >= 0.5
+    # alone decides. Summaries that clear the bar against A0 but recover 40% of
+    # the global layer's gain give GLOBAL.
+    v = a2_verdict(*three(s=(3.0 - 0.012, 0.001), g=(3.0 - 0.030, 0.001)))
+    assert v.d_s == pytest.approx(0.012, abs=1e-12) and v.d_s > v.bar
+    assert v.d_g == pytest.approx(0.030, abs=1e-12)
+    assert v.r == pytest.approx(0.4, abs=1e-12)
+    assert v.outcome == "GLOBAL"
+
+
+# The A0 means the bar-boundary tests run at. A gain of exactly BAR computed at
+# mean 3.0 lands 2.0e-16 above the bar, where >, >= and a dropped EPS all pass;
+# at 2.87 it lands 2.4e-16 below, where only the rule's EPS puts it on the bar.
+BOUNDARY_MEANS = (3.0, 2.87)
+
+
+def at_the_bar(mean, which):
+    """The three arms, all at this mean, but which ("s" or "g") one BAR better."""
+    means = {"a0": mean, "s": mean, "g": mean, which: mean - BAR}
+    return three((means["a0"], 0.001), (means["s"], 0.001), (means["g"], 0.001))
+
+
+@pytest.mark.parametrize("which", ["s", "g"])
+def test_the_boundary_means_land_on_both_sides_of_the_bar(which):
+    # Guard: the boundary tests below test the EPS only while this holds.
+    misses = []
+    for mean in BOUNDARY_MEANS:
+        v = a2_verdict(*at_the_bar(mean, which))
+        misses.append((v.d_s if which == "s" else v.d_g) - v.bar)
+    assert min(misses) < 0 < max(misses) and max(map(abs, misses)) < 1e-15
+
+
+@pytest.mark.parametrize("mean", BOUNDARY_MEANS)
+def test_global_exactly_at_the_bar_helps(mean):
+    v = a2_verdict(*at_the_bar(mean, "g"))
+    assert v.bar == pytest.approx(BAR, abs=1e-12)
+    assert v.d_g == pytest.approx(BAR, abs=1e-12) and v.d_s == pytest.approx(0.0, abs=1e-12)
+    assert v.outcome == "GLOBAL" and v.r == pytest.approx(0.0, abs=1e-12)
 
 
 def test_global_just_under_the_bar_does_not_help():
     v = a2_verdict(*three(s=(3.0 - 0.005, 0.001), g=(3.0 - (BAR - 1e-6), 0.001)))
+    assert v.d_s == pytest.approx(0.005, abs=1e-12)
+    assert v.d_g == pytest.approx(BAR - 1e-6, abs=1e-12)
     assert v.outcome == "WINDOW-ONLY"        # neither clears the bar
-    assert v.r == pytest.approx(0.005 / (BAR - 1e-6))
+    assert v.r == pytest.approx(0.005 / (BAR - 1e-6), abs=1e-12)
 
 
-def test_without_global_summaries_at_the_bar_go_in():
-    v = a2_verdict(*three(s=(3.0 - BAR, 0.001)))
-    assert v.outcome == "SUMMARIES" and v.d_g == pytest.approx(0.0, abs=1e-9)
+@pytest.mark.parametrize("mean", BOUNDARY_MEANS)
+def test_without_global_summaries_at_the_bar_go_in(mean):
+    v = a2_verdict(*at_the_bar(mean, "s"))
+    assert v.bar == pytest.approx(BAR, abs=1e-12)
+    assert v.d_s == pytest.approx(BAR, abs=1e-12) and v.d_g == pytest.approx(0.0, abs=1e-12)
+    assert v.outcome == "SUMMARIES" and v.r is None
 
 
 def test_without_global_summaries_under_the_bar_stay_out():
     v = a2_verdict(*three(s=(3.0 - (BAR - 1e-6), 0.001)))
+    assert v.d_s == pytest.approx(BAR - 1e-6, abs=1e-12)
+    assert v.d_g == pytest.approx(0.0, abs=1e-12)
     assert v.outcome == "WINDOW-ONLY"
 
 
 @pytest.mark.parametrize("g_mean", [3.0, 3.01])
 def test_r_is_none_when_global_does_not_beat_a0(g_mean):
     v = a2_verdict(*three(s=(2.98, 0.001), g=(g_mean, 0.001)))
+    assert v.d_s == pytest.approx(0.02, abs=1e-12)
+    assert v.d_g == pytest.approx(3.0 - g_mean, abs=1e-12)
     assert v.r is None
     assert v.outcome == "SUMMARIES"          # d_g <= 0: summaries judged on their own
     assert v.s_minus_g == pytest.approx(2.98 - g_mean, abs=1e-12)
@@ -117,6 +165,7 @@ def test_r_is_none_when_global_does_not_beat_a0(g_mean):
 
 def test_the_gap_between_the_paths_is_reported_whatever_the_outcome():
     v = a2_verdict(*three(s=(3.0, 0.001), g=(2.98, 0.001)))
+    assert v.d_s == pytest.approx(0.0, abs=1e-12) and v.d_g == pytest.approx(0.02, abs=1e-12)
     assert v.outcome == "GLOBAL"
     assert v.s_minus_g == pytest.approx(0.02, abs=1e-12)
 
@@ -256,6 +305,18 @@ def test_an_arm_run_named_as_a0_is_refused_and_nothing_written(tmp_path):
     assert page.read_text() == PAGE
 
 
+def test_a_refusal_points_at_the_m2_design(tmp_path):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    export(root, "m2-a2-sum-s1-b", 2.99, role=A2_GLOB[0])      # G's config, read as S
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit) as refused:
+        m2_verdict.main(["a2", "--run", f"{A2_SUM[0]}=m2-a2-sum-s1-b"], root=root, page=page)
+    assert "train configs (M2 stage 1 design 6.2, and 5.4 for A0)" in str(refused.value)
+    assert "design 8.2" not in str(refused.value)
+    assert page.read_text() == PAGE
+
+
 def test_runs_on_different_data_are_refused(tmp_path):
     root, page = tmp_path / "runs", tmp_path / "m2.md"
     export_all(root)
@@ -319,9 +380,61 @@ def test_the_dry_run_reads_any_name_and_writes_nothing(tmp_path, capsys):
     assert page.read_text() == PAGE
 
 
+def printed_tests(text):
+    """The line of render_a2's output that gives the two tests."""
+    [line] = [line for line in text.splitlines() if line.startswith("global helps")]
+    return line
+
+
 def test_render_names_every_number():
     v = a2_verdict(*three(s=(2.99, 0.001), g=(2.98, 0.001)))
     runs = [*three()[0], *three()[1], *three()[2]]
     text = render_a2(runs, v)
     assert text.rstrip().endswith("**A2: SUMMARIES.**")
-    assert f"{v.bar:.4f}" in text and "R = d_S / d_G = 0.50" in text
+    for shown in ("noise = 0.010000 nats", "bar 2 x noise / sqrt(3) = 0.011547;",
+                  "d_S = mean(A0) - mean(S) = +0.010000;",
+                  "d_G = mean(A0) - mean(G) = +0.020000;", "R = d_S / d_G = 0.5000;",
+                  "mean(S) - mean(G) = +0.010000."):
+        assert shown in text
+    assert printed_tests(text) == "global helps (d_G >= bar): yes; R >= 0.5: yes."
+
+
+def test_a_near_boundary_r_prints_on_the_side_it_was_judged():
+    # R 0.495: at 2 dp it printed 0.50 beside GLOBAL.
+    v = a2_verdict(*three(s=(3.0 - 0.0099, 0.001), g=(2.98, 0.001)))
+    text = render_a2([], v)
+    assert v.outcome == "GLOBAL" and "R = d_S / d_G = 0.4950;" in text
+    assert printed_tests(text) == "global helps (d_G >= bar): yes; R >= 0.5: no."
+
+
+def test_a_near_boundary_gain_prints_on_the_side_it_was_judged():
+    # d_S 0.01153 against a bar of 0.011547: at 4 dp both printed 0.0115.
+    v = a2_verdict(*three(s=(3.0 - 0.01153, 0.001)))
+    text = render_a2([], v)
+    assert v.outcome == "WINDOW-ONLY"
+    assert "= 0.011547;" in text and "d_S = mean(A0) - mean(S) = +0.011530;" in text
+    assert printed_tests(text) == "global helps (d_G >= bar): no; summaries help (d_S >= bar): no."
+
+
+CASES = [dict(s=(2.99, 0.001), g=(2.98, 0.001)), dict(s=(3.0 - 0.0099, 0.001), g=(2.98, 0.001)),
+         dict(s=(3.0 - 0.011, 0.001), g=(3.0 - 0.012, 0.001)),
+         dict(s=(3.0 - 0.012, 0.001), g=(3.0 - 0.030, 0.001)),
+         dict(s=(3.0 - 0.005, 0.001), g=(3.0 - (BAR - 1e-6), 0.001)),
+         dict(s=(3.0 - (BAR - 1e-6), 0.001)), dict(s=(2.98, 0.001), g=(3.01, 0.001)),
+         dict(s=(3.0, 0.001), g=(2.98, 0.001)), dict(s=(3.0 - 0.01153, 0.001))]
+
+
+@pytest.mark.parametrize("arms", [three(**case) for case in CASES]
+                         + [at_the_bar(mean, which) for mean in BOUNDARY_MEANS
+                            for which in ("s", "g")])
+def test_the_printed_tests_give_the_printed_outcome(arms):
+    # Design 7, read off the printed tests: the record can be checked by eye.
+    v = a2_verdict(*arms)
+    text = render_a2([], v)
+    first, second = printed_tests(text).rstrip(".").split("; ")
+    if first.endswith(": yes"):
+        expected = "SUMMARIES" if second == "R >= 0.5: yes" else "GLOBAL"
+    else:
+        expected = "SUMMARIES" if second == "summaries help (d_S >= bar): yes" else "WINDOW-ONLY"
+    assert first.startswith("global helps (d_G >= bar): ")
+    assert expected == v.outcome and text.rstrip().endswith(f"**A2: {expected}.**")

@@ -37,6 +37,9 @@ from m1_verdict import load, refuse  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 RUNS = REPO / "docs/results/runs"
 PAGE = REPO / "docs/results/m2.md"
+# Where the roles' configs are, for refuse(): the M2 stage 1 design's batch
+# table, and its A0 fallback (docs/superpowers/specs/2026-12-17-m2-stage1-design.md).
+DESIGN = "M2 stage 1 design 6.2, and 5.4 for A0"
 
 
 def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
@@ -68,7 +71,7 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
 
     judged = dict(zip(roles, load(root, [resolved[role] for role in roles])))
     refuse(role_problems(judged, ROLES, ROLE_FIELDS, SEED_ROLES)
-           + data_problems(list(judged.values())))
+           + data_problems(list(judged.values())), DESIGN)
     a0, summaries, glob = ([judged[role] for role in group]
                            for group in (A2_A0, A2_SUM, A2_GLOB))
     verdict = a2_verdict(a0, summaries, glob)

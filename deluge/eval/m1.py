@@ -133,11 +133,11 @@ def role_problems(runs: Dict[str, Run], roles=ROLES, fields=ROLE_FIELDS,
         for role in group:
             if role in runs:
                 by_seed.setdefault(runs[role].seed, []).append(role)
-        for seed, roles in by_seed.items():
-            if len(roles) > 1:
+        for seed, names in by_seed.items():
+            if len(names) > 1:
                 problems.append(
-                    f"{' and '.join(roles)} read runs with the same seed {seed} "
-                    f"({', '.join(runs[role].name for role in roles)})")
+                    f"{' and '.join(names)} read runs with the same seed {seed} "
+                    f"({', '.join(runs[role].name for role in names)})")
     return problems
 
 

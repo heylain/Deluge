@@ -322,6 +322,7 @@ def test_a_run_queued_with_another_roles_seed_is_refused(tmp_path):
     message = str(refused.value)
     assert "m1-a1d-cfc-s2: m1-a1d-cfc-s2 has seed 1234" in message
     assert "m1-a1d-cfc-s1 and m1-a1d-cfc-s2 read runs with the same seed 1234" in message
+    assert "train configs (design 8.2) under a new name" in message
 
 
 @pytest.mark.parametrize("field, value", [("mixer", "lru"), ("total_tokens", 500_000_000)])
