@@ -111,11 +111,13 @@ If ablation A1 (§11) shows no gain over gated conv on text, the architecture pi
 
 Standard GQA with RoPE (θ = 1M), sliding window W over recent tokens, **plus** one summary KV pair per completed chunk of C tokens for the whole context.
 
-**Summary source.** At the end of chunk j (token position p_j = (j+1)·C − 1), take the residual-stream hidden state x_{p_j} entering this attention layer, concatenated with the RMSNormed CfC state h_{p_j} from the immediately preceding CfC-mix layer; project with W_sk, W_sv to a K/V pair per KV head. Position for RoPE = p_j (the chunk's last token), so summaries and window tokens live in one positional frame.
+**Summary source.** At the end of chunk j (token position p_j = (j+1)·C − 1; a ragged tail shorter than C gets no summary), take the attention block's pre-normed input x̂_{p_j} (what W_q, W_k, W_v see), concatenated with the source CfC-mix layer's state as its own readout RMSNorm gives it, norm_h(h)_{p_j} (the immediately preceding layer, `summary_sources: [-1]`); project with W_sk, W_sv to a K/V pair per KV head. Position for RoPE = p_j (the chunk's last token), so summaries and window tokens live in one positional frame.
 
 **Mask (exact, identical in train and inference).** Token t attends to:
 - window tokens s with t − W < s ≤ t, and
-- summary j for every chunk with p_j < t − W (chunks fully outside the window). Chunks overlapping the window are seen through their raw tokens only — no double counting.
+- summary j for every chunk with p_j ≤ t − W (chunks fully outside the window). Not p_j < t − W: under that, at t = p_j + W chunk j's last token has just left the window but its summary is not yet visible, so the whole chunk is invisible to that query (M2 stage 1 design, S7). Chunks overlapping the window are seen through their raw tokens only — no double counting.
+
+The price of no double counting: the chunk straddling the window's trailing edge is not wholly outside the window, so its summary is not visible, and its tokens at or before t − W have left the window. Up to C − 1 tokens are seen neither raw nor summarised.
 
 **Cache at inference.** Ring buffer of W KV pairs + growing list of ⌊L/C⌋ summary pairs → O(W + L/C). At 32k, C=64: 512 summaries.
 
