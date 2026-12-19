@@ -320,7 +320,8 @@ from deluge.train.trainer import build_evaluator, main         # noqa: E402
 
 TINY_MODEL = dict(
     d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=16, chunk=8,
-    summary_sources=[], vocab_size=128, tie_embeddings=True, n_units=1, n_sink=2,
+    summary_sources=[], global_layers=[], vocab_size=128, tie_embeddings=True,
+    n_units=1, n_sink=2,
     ffn={"type": "dense", "d_ff": 128}, mod=None, mtp=None,
     mixer={"type": "cfc", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
            "delta_aware": True, "a_min": 0.9, "a_max": 0.999})

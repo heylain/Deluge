@@ -18,7 +18,7 @@ from deluge.model.rope import apply_rope, rope_angles
 
 TIME = 24
 TINY = dict(d_model=64, mixer={"type": "attention"}, n_heads=4, n_kv_heads=2,
-            head_dim=16, window=8, chunk=8, summary_sources=[], vocab_size=97,
+            head_dim=16, window=8, chunk=8, summary_sources=[], global_layers=[], vocab_size=97,
             tie_embeddings=True, n_units=1, n_sink=2,
             ffn={"type": "dense", "d_ff": 128}, mod=None, mtp=None)
 
