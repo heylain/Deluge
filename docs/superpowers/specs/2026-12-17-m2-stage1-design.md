@@ -1,6 +1,6 @@
 # M2 stage 1: chunk summaries (A2) — design
 
-Date: 2026-12-17 · Status: approved 2026-12-17 · Plan: not yet written
+Date: 2026-12-17 · Status: approved 2026-12-17 · Plan: `docs/superpowers/plans/2026-12-17-m2-stage1.md`
 
 This is the first of M2's three stages (§2). It builds spec §5's chunk-summary
 attention, runs A2 against window-only A0 and against a global-attention arm,
