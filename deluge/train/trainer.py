@@ -267,13 +267,17 @@ def run_identity(cfg: TrainConfig, model_cfg: ModelConfig,
     """What produced the run, for final_eval.json. A run's name is a
     hand-written label in runs.yaml; the verdict checks these fields against
     the role the name claims (deluge/eval/m1.py). data is the dataset's
-    identity from its provenance, or None without one."""
+    identity from its provenance, or None without one. summary_sources and
+    global_layers name the M2 arm; M2 roles check them too (M1's files lack
+    them and read as window-only)."""
     mixer = next(kind for kind, cls in MIXER_TYPES.items() if type(model_cfg.mixer) is cls)
     data = None if provenance is None else {
         "dataset": provenance.get("dataset"), "revision": provenance.get("revision"),
         "train_tokens": (provenance.get("tokens") or {}).get("train")}
     return {"seed": cfg.seed, "total_tokens": cfg.total_tokens, "seq_len": cfg.seq_len,
-            "mixer": mixer, "data": data}
+            "mixer": mixer, "data": data,
+            "summary_sources": list(model_cfg.summary_sources),
+            "global_layers": list(model_cfg.global_layers)}
 
 
 def data_fingerprint(data: Path, provenance: Optional[Dict[str, Any]]) -> str:

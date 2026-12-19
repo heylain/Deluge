@@ -176,6 +176,18 @@ def test_a_run_is_read_back_from_what_the_exporter_writes(tmp_path):
     assert loaded.buckets["1536-4096"] == pytest.approx(3.2)
 
 
+def test_an_m1_run_reads_as_window_only(tmp_path):
+    export(tmp_path, "m1-a0-cfc-s1", 3.3)
+    loaded = load_run(tmp_path / "m1-a0-cfc-s1")
+    assert loaded.summary_sources == () and loaded.global_layers == ()
+
+
+def test_a_run_reads_back_the_arm_it_recorded(tmp_path):
+    export(tmp_path, "m1-a0-cfc-s1", 3.3, summary_sources=[-1], global_layers=[1])
+    loaded = load_run(tmp_path / "m1-a0-cfc-s1")
+    assert loaded.summary_sources == (-1,) and loaded.global_layers == (1,)
+
+
 def test_replace_block_writes_only_between_the_markers():
     text = "intro\n<!-- m1_verdict:a0 -->\nold\n<!-- /m1_verdict:a0 -->\noutro\n"
     assert replace_block(text, "a0", "new") == (

@@ -26,7 +26,7 @@ import re
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 EPS = 1e-12
 NOISE_FLOOR = 0.01            # nats; stops a lucky close pair setting the bar
@@ -80,6 +80,9 @@ class Run:
     seq_len: Optional[int] = None
     mixer: Optional[str] = None
     data: Optional[Dict[str, Any]] = None
+    # The M2 arm; M1's files predate these, and empty is window-only.
+    summary_sources: Tuple[int, ...] = ()
+    global_layers: Tuple[int, ...] = ()
 
 
 def load_run(directory: Path) -> Run:
@@ -107,6 +110,8 @@ def load_run(directory: Path) -> Run:
                steps=int(final["step"]), skipped_steps=int(final["skipped_steps"]),
                buckets=dict(final.get("buckets") or {}),
                in_run_nonfinite=len(in_run) - len(finite),
+               summary_sources=tuple(final.get("summary_sources", [])),
+               global_layers=tuple(final.get("global_layers", [])),
                **{key: final[key] for key in IDENTITY})
 
 

@@ -466,6 +466,17 @@ def test_the_run_identity_names_the_mixer_type_and_no_data_without_provenance():
         assert identity["mixer"] == kind and identity["data"] is None
 
 
+def test_the_run_identity_names_the_arm():
+    from deluge.train.trainer import run_identity
+
+    cfg = TrainConfig(**BUDGET)
+    for path, expected in (("A0_scan_only", ([], [])), ("A2_chunk_summary", ([-1], [])),
+                           ("A2_global_layer", ([], [1]))):
+        identity = run_identity(cfg, load_model_config(REPO / f"configs/ablations/{path}.yaml"),
+                                None)
+        assert (identity["summary_sources"], identity["global_layers"]) == expected
+
+
 def test_a_resume_onto_other_data_is_refused(tmp_path):
     from deluge.train.loop import ResumeMismatch
 
