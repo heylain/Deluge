@@ -123,7 +123,7 @@ The price of no double counting: the chunk straddling the window's trailing edge
 
 **Learned sink KV pairs.** Each attention layer has n_sink = 4 learned K/V pairs per KV head that are always present in the cache and never evicted from the window. They serve as attention sinks (stability) and as the attention half of the baked-in system prompt (§15). They carry no RoPE (position-free).
 
-**Global diagnostic.** Dev config only: one attention layer with full causal attention, used to measure how much retrieval the summary path loses.
+**Global-attention arm (G).** Built as an arm of ablation A2 (§11), not as the dev-config diagnostic first planned: A0's config with one attention layer, block 8 of 12 (`global_layers: [1]`), on full causal attention. It runs beside the summary arm at the dev budget, to measure how much retrieval the summary path loses: see `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` (§5.3 the arm, §7 the rule).
 
 ---
 
