@@ -115,18 +115,20 @@ def load_run(directory: Path) -> Run:
                **{key: final[key] for key in IDENTITY})
 
 
-def role_problems(runs: Dict[str, Run]) -> List[str]:
-    """How the runs read for these roles differ from ROLES: a mixer, budget or
-    seed other than the role's, or seed roles of one arm reading one seed --
-    one run's seed noise counted twice. Empty means each run is its role."""
+def role_problems(runs: Dict[str, Run], roles=ROLES, fields=ROLE_FIELDS,
+                  seed_roles=SEED_ROLES) -> List[str]:
+    """How the runs read for these roles differ from the roles table: a mixer,
+    budget or seed other than the role's, or seed roles of one arm reading one
+    seed -- one run's seed noise counted twice. Empty means each run is its role.
+    The defaults are M1's tables; M2 passes its own (deluge/eval/m2.py)."""
     problems = []
     for role, run in runs.items():
-        for name, expected in zip(ROLE_FIELDS, ROLES[role]):
+        for name, expected in zip(fields, roles[role]):
             found = getattr(run, name)
             if found != expected:
                 problems.append(f"{role}: {run.name} has {name} {found!r}, but the role "
                                 f"is pre-registered as {name} {expected!r}")
-    for group in SEED_ROLES:
+    for group in seed_roles:
         by_seed: Dict[Any, List[str]] = {}
         for role in group:
             if role in runs:
@@ -298,11 +300,11 @@ def render_a1(runs: Sequence[Run], verdict: A1Verdict) -> str:
     return "\n".join(lines)
 
 
-def replace_block(text: str, key: str, body: str) -> str:
-    """Put body between <!-- m1_verdict:key --> and <!-- /m1_verdict:key -->,
-    leaving everything outside the markers alone."""
-    pattern = re.compile(rf"(<!-- m1_verdict:{key} -->\n).*?(\n<!-- /m1_verdict:{key} -->)",
+def replace_block(text: str, key: str, body: str, prefix: str = "m1_verdict") -> str:
+    """Put body between <!-- prefix:key --> and <!-- /prefix:key -->, leaving
+    everything outside the markers alone."""
+    pattern = re.compile(rf"(<!-- {prefix}:{key} -->\n).*?(\n<!-- /{prefix}:{key} -->)",
                          re.DOTALL)
     if not pattern.search(text):
-        raise ValueError(f"no <!-- m1_verdict:{key} --> block to write into")
+        raise ValueError(f"no <!-- {prefix}:{key} --> block to write into")
     return pattern.sub(lambda m: m.group(1) + body + m.group(2), text, count=1)

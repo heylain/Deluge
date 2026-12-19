@@ -240,7 +240,7 @@ Whole struct at target v1 ≈ a few hundred KB excluding the KV ring; copy = sna
 |---|---|---|
 | A0 | Dev config, dense FFN, no MoD, window-only attention | Does the scan train stably? |
 | A1 | CfC-mix vs gated conv (B3) vs LRU (B4) | Is CfC worth having on text at all? |
-| A2 | + chunk-summary attention | How much retrieval survives O(L/C) cache? |
+| A2 | + chunk-summary attention, against a G arm (A0 + one global-attention layer) | How much retrieval survives O(L/C) cache, and does it recover at least half of what full attention gives? Decided by the rule pre-registered in `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` §7 |
 | A3 | + MoD with Δ-gap coupling; ablate Δ-gap → Δ=1 | Does continuous time do work under MoD? |
 | A4 | + MTP head | Draft acceptance rate vs quality cost |
 | A5 | dense FFN → MoE (v2) | Quality at matched active; decode speedup at int4 |
@@ -267,7 +267,7 @@ Go/no-go after A1: if CfC does not beat the conv by the margin pre-registered in
 
 1. **M0** — What exists before M1: repo, config system with derived parameter counts, the training harness, the Kaggle chain, reference scans. (The scan kernel moved to M3 and A0 to M1. The branch that built the harness is called `m1-training-harness`, from before this numbering.)
 2. **M1** — The model on PyTorch kernels; A0 (the hybrid trains stably to the loss of a matched transformer); the A1 result and the go/no-go. Design: `docs/superpowers/specs/2026-10-01-m1-design.md`; results: `docs/results/m1.md`. Done 2026-12-17: A0 stable but behind (carried forward after its diagnosis); A1 **GO** (CfC beats the gated conv by 0.120 nats, against a bar of 0.0115).
-3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale. Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
+3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale, in three stages, each with its own design, plan and batch (design `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` §2): stage 1 chunk summaries and the global-layer arm (A2); stage 2 MoD (A3); stage 3 the MTP head (A4). Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
 4. **M3** — Target v1 remote run (50B tokens). Baselines B1/B3 trained alongside. Preconditions: the Triton chunked scan and the kernel registry, with parity tests against the references; param counts and compute budget re-derived from `config.py` (§2.1); and every §16 **M3** question answered.
 5. **M4** — Decode engine: int4, CUDA graphs, snapshots, speculative rollback. Speed numbers vs B1.
 6. **M5** — v2 MoE run and A5.

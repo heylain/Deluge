@@ -129,6 +129,7 @@ deluge/
 │   │
 │   └── eval/
 │       ├── m1.py               # the pre-registered A0/A1 rules (M1 design 7.3, 8.3)
+│       ├── m2.py               # the pre-registered A2 rule (M2 stage 1 design 7)
 │       ├── perplexity.py
 │       ├── tasks/              # lm-eval-harness adapters
 │       ├── niah.py             # needle placement inside vs outside window, multi-needle
@@ -139,6 +140,7 @@ deluge/
 │   ├── prepare_data.py         # corpus -> uint16 .bin + provenance .json (measure, long, stream)
 │   ├── kaggle_prep.py          # renders the Kaggle CPU kernel that runs prepare_data.py long
 │   ├── m1_verdict.py           # writes the M1 verdict tables into docs/results/m1.md
+│   ├── m2_verdict.py           # writes the A2 verdict table into docs/results/m2.md
 │   ├── export.py
 │   ├── bench.py
 │   ├── run_ladder.sh           # runs A0..A5 in order on the dev config
