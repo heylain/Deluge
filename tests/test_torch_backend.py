@@ -406,7 +406,7 @@ def test_evals_leave_training_bit_identical(tmp_path):
 
 
 def write_run_inputs(tmp_path, train_overrides=None, piece_len=33, heldout=True,
-                     provenance=None):
+                     provenance=None, model_overrides=None):
     """A tiny model config, a 4-step budget, and data in pieces of piece_len."""
     data = tmp_path / "data"
     data.mkdir()
@@ -415,7 +415,7 @@ def write_run_inputs(tmp_path, train_overrides=None, piece_len=33, heldout=True,
         heldout_pieces(3, piece_len, seed=1).tofile(data / "heldout.bin")
     (data / "provenance.json").write_text(json.dumps({"piece_len": piece_len,
                                                       **(provenance or {})}))
-    (tmp_path / "model.yaml").write_text(yaml.safe_dump(TINY_MODEL))
+    (tmp_path / "model.yaml").write_text(yaml.safe_dump({**TINY_MODEL, **(model_overrides or {})}))
     budget = {**BUDGET, "total_tokens": 256 * 4, "checkpoint_every_tokens": 256 * 2,
               "eval_every_tokens": 256 * 2, **(train_overrides or {})}
     (tmp_path / "train.yaml").write_text(yaml.safe_dump(budget))
@@ -441,6 +441,20 @@ def test_a_run_with_a_heldout_set_evaluates_and_finishes(tmp_path):
     assert main(argv) == 0
     rerun = [json.loads(line) for line in (run / "log.jsonl").read_text().splitlines()]
     assert [r["event"] for r in rerun].count("final_eval") == 1
+
+
+@pytest.mark.parametrize("arm", [{"summary_sources": [-1]}, {"global_layers": [0]}],
+                         ids=["summaries", "global"])
+def test_an_m2_arm_trains_through_to_its_final_eval(tmp_path, arm):
+    # Otherwise M2's rehearsals would be the first end-to-end run of an A2 or G
+    # model: the record names the arm, and every recurrent layer reports its
+    # decays, a summary source included. T 32, W 16, C 8: summaries are seen.
+    assert main(write_run_inputs(tmp_path, model_overrides=arm)) == 0
+    final = json.loads((tmp_path / "run" / "final_eval.json").read_text())
+    assert final["step"] == 4
+    assert {key: final[key] for key in ("summary_sources", "global_layers")} == {
+        "summary_sources": [], "global_layers": [], **arm}
+    assert len(final["decay"]["max"]) == 3 and len(final["state_rms"]) == 3
 
 
 def test_final_eval_records_what_produced_the_run(tmp_path):
