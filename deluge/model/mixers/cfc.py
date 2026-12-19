@@ -15,7 +15,7 @@ The decay, gate and readout CfC shares with the LRU (lru.py) are defined once,
 in GatedScanBase and gated_scan_readout below.
 """
 
-from typing import Union
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -34,16 +34,26 @@ from .base import causal_depthwise_conv, no_gap
 SCAN_CHUNK = 64
 
 
-def gated_scan_readout(mixer: nn.Module, x: torch.Tensor, v: torch.Tensor,
-                       log_a: torch.Tensor, h0: torch.Tensor):
+def gated_scan_readout(
+        mixer: nn.Module, x: torch.Tensor, v: torch.Tensor, log_a: torch.Tensor,
+        h0: torch.Tensor, every: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """The part CfC and the LRU share: scan b * v from h0, then the gated
-    readout. Returns (y, h after the last token)."""
+    readout. Returns (y, h after the last token, ends).
+
+    ends is None unless every is given. Then it is norm_h(h) at the last token
+    of each complete chunk of every tokens, p_j = (j+1) every - 1, as
+    [B, T // every, d_inner] fp32: what a chunk summary reads (M2 design 5.1,
+    S8). It is a slice of the tensor the readout already multiplies, so a
+    source layer computes exactly what it computes without summaries.
+    """
     b = input_scale(log_a)                                        # [B, T, H] fp32
     per_head = v.shape[-1] // log_a.shape[-1]
     bv = b.repeat_interleave(per_head, dim=-1) * v.float()
     states, h_last = head_chunked_scan(log_a, bv, h0, SCAN_CHUNK)
-    y = mixer.W_out(mixer.norm_h(states) * F.silu(mixer.W_g(x)))
-    return y, h_last
+    normed = mixer.norm_h(states)
+    y = mixer.W_out(normed * F.silu(mixer.W_g(x)))
+    return y, h_last, None if every is None else normed[:, every - 1::every]
 
 
 class GatedScanBase(nn.Module):
@@ -106,6 +116,16 @@ class CfC(GatedScanBase):
             self.conv_buf0.zero_()
 
     def forward(self, x, state=None, delta=None):
+        y, state, _ = self._run(x, state, delta, None)
+        return y, state
+
+    def forward_with_summaries(self, x: torch.Tensor, every: int):
+        """forward(x) on a fresh sequence (state None, Delta = 1), plus the
+        chunk-end states a summary reads: (y, state, ends), ends as
+        gated_scan_readout returns it."""
+        return self._run(x, None, None, every)
+
+    def _run(self, x, state, delta, every):
         batch = x.shape[0]
         if state is None:
             h0 = self.h0.expand(batch, -1)
@@ -115,5 +135,5 @@ class CfC(GatedScanBase):
         conv, buffer = causal_depthwise_conv(self.W_v(x), self.conv, buffer)
         lam = self.decay(x)
         log_a = -lam if delta is None else -delta.unsqueeze(-1).float() * lam
-        y, h_last = gated_scan_readout(self, x, F.silu(conv), log_a, h0)
-        return y, MixerState(h=h_last, conv_buf=buffer, gap=no_gap(x))
+        y, h_last, ends = gated_scan_readout(self, x, F.silu(conv), log_a, h0, every)
+        return y, MixerState(h=h_last, conv_buf=buffer, gap=no_gap(x)), ends

@@ -14,7 +14,15 @@ with x the pre-normed residual stream [batch, time, d_model].
   delta=None  Delta = 1, the only value M1 uses. MoD's gaps are M2.
 
 Recurrent mixers also have decay(x) -> lambda [batch, time, heads], which the
-model reads for spec 7's stability monitors.
+model reads for spec 7's stability monitors, and
+
+    forward_with_summaries(x, every) -> (y, state, ends)
+
+forward(x) on a fresh sequence (state None, Delta = 1), plus ends, norm_h(h)
+at the last token of each complete chunk of every tokens, [batch,
+time // every, d_inner]: what a chunk summary reads when the layer is a
+summary source (M2 design 5.1). Attention's forward also takes
+summary_states, the ends of its sources, when its layer has summaries on.
 """
 
 import torch
