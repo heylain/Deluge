@@ -233,9 +233,23 @@ def test_two_seed_roles_reading_one_seed_are_named():
 
 # ---- reading exports and writing m2.md ------------------------------------------- #
 
-def export(root, name, loss, role=None, in_run=(3.5, 3.4), arm_keys=True, **overrides):
+# One session's env, as every session of m1-a1d-cfc-s1..3 recorded it.
+SESSION = {"torch": "2.14.0+cu130", "cuda": "13.0", "cudnn": 92400,
+           "gpu_names": ["NVIDIA GeForce RTX 5070 Ti"], "gpu_count": 1,
+           "driver": "620.85.02", "micro_batch": 2, "data_parallel": False}
+
+
+def platform(sessions=2):
+    """platform.json as deluge/chain/export.py writes it for a local run."""
+    return {"env": [dict(SESSION) for _ in range(sessions)], "gpu": "RTX 5070 Ti",
+            "history": [{"session": i + 1, "exit_code": 0} for i in range(sessions)]}
+
+
+def export(root, name, loss, role=None, in_run=(3.5, 3.4), arm_keys=True,
+           platform_json=None, **overrides):
     """Write a run the way deluge/chain/export.py does, trained as role (by
-    default the role its name is). arm_keys=False writes an M1-era file."""
+    default the role its name is). arm_keys=False writes an M1-era file;
+    platform_json is its platform.json (default: A0's software, two sessions)."""
     role = role or name
     mixer, total_tokens, seed, summary, glob = ROLES.get(
         role, ("cfc", 20_971_520, 1234, (), ()))
@@ -250,6 +264,7 @@ def export(root, name, loss, role=None, in_run=(3.5, 3.4), arm_keys=True, **over
         "decay": {"min": [0.9], "median": [0.95], "max": [0.999]}, "state_rms": [1.0]}))
     write_csv(out / "evals.csv", [eval_row({"step": 190 * (i + 1), "subset_loss": v})
                                   for i, v in enumerate(in_run)])
+    (out / "platform.json").write_text(json.dumps(platform_json or platform()))
 
 
 def export_all(root, a0=(3.00, 3.001, 3.002), s=(2.99, 2.991, 2.992), g=(2.98, 2.981, 2.982)):
@@ -438,3 +453,144 @@ def test_the_printed_tests_give_the_printed_outcome(arms):
         expected = "SUMMARIES" if second == "summaries help (d_S >= bar): yes" else "WINDOW-ONLY"
     assert first.startswith("global helps (d_G >= bar): ")
     assert expected == v.outcome and text.rstrip().endswith(f"**A2: {expected}.**")
+
+
+# ---- same software as A0 (platform.json) ----------------------------------------- #
+
+def change_platform(root, name, session, field, value):
+    """Set field in one session's env (session 1-based), or the run's gpu (session None)."""
+    path = root / name / "platform.json"
+    info = json.loads(path.read_text())
+    if session is None:
+        info[field] = value
+    else:
+        info["env"][session - 1][field] = value
+    path.write_text(json.dumps(info))
+
+
+def test_m1s_a0_exports_ran_on_one_platform():
+    # The real layout: every session of m1-a1d-cfc-s1..3, against s1's first.
+    problems, note = m2_verdict.platform_check(m2_verdict.RUNS, list(A2_A0), [])
+    assert problems == []
+    assert "driver 620.85.02" in note and "gpu RTX 5070 Ti" in note
+
+
+def test_the_record_names_the_platform_every_run_matched(tmp_path):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    page.write_text(PAGE)
+    assert m2_verdict.main(["a2"], root=root, page=page) == 0
+    text = page.read_text()
+    assert (f"Platform: every session of the nine runs ran on A0's (`{A2_A0[0]}` "
+            f"session 1): cuda 13.0, cudnn 92400, data_parallel false, driver 620.85.02, "
+            f"gpu RTX 5070 Ti,") in text
+    assert "accepted" not in text
+
+
+@pytest.mark.parametrize("name, session, field, value", [
+    (A2_GLOB[2], 2, "driver", "621.10"),            # a yay -Syu mid-batch
+    (A2_SUM[0], 1, "torch", "2.15.0+cu130"),
+    (A2_SUM[1], 2, "cudnn", 92500),
+    (A2_GLOB[0], 1, "micro_batch", 1),
+    (A2_GLOB[1], 2, "data_parallel", True),
+    (A2_SUM[2], 1, "gpu_names", ["NVIDIA GeForce RTX 5080"]),
+    (A2_A0[1], 2, "driver", "621.10"),             # A0's own sessions are checked too
+])
+def test_a_session_on_other_software_is_refused_by_run_session_and_field(
+        tmp_path, name, session, field, value):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    change_platform(root, name, session, field, value)
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit) as refused:
+        m2_verdict.main(["a2"], root=root, page=page)
+    assert f"{name} session {session}: {field} " in str(refused.value)
+    assert page.read_text() == PAGE
+
+
+def test_a_run_on_another_gpu_is_refused(tmp_path):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    change_platform(root, A2_SUM[1], None, "gpu", "RTX 5080")
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit) as refused:
+        m2_verdict.main(["a2"], root=root, page=page)
+    assert (f"{A2_SUM[1]}: gpu RTX 5080, but A0's is RTX 5070 Ti ({A2_A0[0]} session 1); "
+            f"if the owner accepts the difference: --accept-platform 'gpu=RTX 5080'"
+            in str(refused.value))
+    assert page.read_text() == PAGE
+
+
+@pytest.mark.parametrize("damage", ["no file", "no sessions", "a session without env"])
+def test_a_run_whose_platform_cannot_be_read_is_refused(tmp_path, damage):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    path = root / A2_GLOB[0] / "platform.json"
+    if damage == "no file":
+        path.unlink()
+    else:
+        path.write_text(json.dumps({**platform(), "env": [] if damage == "no sessions"
+                                    else [SESSION, None]}))
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit, match=A2_GLOB[0]):
+        m2_verdict.main(["a2"], root=root, page=page)
+    assert page.read_text() == PAGE
+
+
+def test_a_difference_the_owner_accepts_is_judged_and_on_the_record(tmp_path, capsys):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    export(root, "m2-a2-glob-s3-b", 2.982, role=A2_GLOB[2], platform_json=platform(3))
+    for session in (2, 3):
+        change_platform(root, "m2-a2-glob-s3-b", session, "driver", "621.10")
+    page.write_text(PAGE)
+    assert m2_verdict.main(["a2", "--run", f"{A2_GLOB[2]}=m2-a2-glob-s3-b",
+                            "--accept-platform", "driver=621.10"], root=root, page=page) == 0
+    accepted = (", except where the owner accepted a difference (--accept-platform): "
+                "driver 621.10, not A0's 620.85.02, in `m2-a2-glob-s3-b` sessions 2, 3.")
+    assert accepted in page.read_text() and "**A2: SUMMARIES.**" in page.read_text()
+    assert accepted in capsys.readouterr().out
+
+
+def test_an_accepted_difference_covers_only_its_own_value(tmp_path):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    change_platform(root, A2_GLOB[2], 2, "driver", "621.10")
+    change_platform(root, A2_SUM[0], 1, "driver", "622.00")
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit) as refused:
+        m2_verdict.main(["a2", "--accept-platform", "driver=621.10"], root=root, page=page)
+    assert f"{A2_SUM[0]} session 1: driver 622.00" in str(refused.value)
+    assert f"{A2_GLOB[2]} session" not in str(refused.value)
+    assert page.read_text() == PAGE
+
+
+def test_an_accepted_difference_that_is_not_there_is_refused(tmp_path):
+    # A typo would otherwise accept nothing, silently.
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit, match="--accept-platform driver=621.10"):
+        m2_verdict.main(["a2", "--accept-platform", "driver=621.10"], root=root, page=page)
+    assert page.read_text() == PAGE
+
+
+def test_an_accepted_difference_must_name_field_and_value(tmp_path, capsys):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    page.write_text(PAGE)
+    with pytest.raises(SystemExit):
+        m2_verdict.main(["a2", "--accept-platform", "driver"], root=root, page=page)
+    assert "FIELD=VALUE" in capsys.readouterr().err
+    assert page.read_text() == PAGE
+
+
+def test_an_accepted_gpu_is_on_the_record_by_run(tmp_path):
+    root, page = tmp_path / "runs", tmp_path / "m2.md"
+    export_all(root)
+    change_platform(root, A2_SUM[1], None, "gpu", "RTX 5080")
+    page.write_text(PAGE)
+    assert m2_verdict.main(["a2", "--accept-platform", "gpu=RTX 5080"],
+                           root=root, page=page) == 0
+    assert (f"(--accept-platform): gpu RTX 5080, not A0's RTX 5070 Ti, in `{A2_SUM[1]}`."
+            in page.read_text())
