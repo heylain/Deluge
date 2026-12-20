@@ -1,40 +1,33 @@
 {
-  "status": "running",
-  "updated": "2026-12-20T06:25:22+00:00",
-  "run": {
-    "name": "rehearse-m2-sum",
-    "run_id": "rehearse-m2-sum@2026-12-20T06:21:55+00:00",
-    "commit": "aef500799f2d1689dbb88cdb577d405caaf57bdc",
-    "entry": {
-      "model_impl": "deluge.model:build",
+  "status": "idle",
+  "updated": "2026-12-20T06:35:24+00:00",
+  "run": null,
+  "pending": [
+    {
       "name": "rehearse-m2-sum",
-      "model": "configs/ablations/A2_chunk_summary.yaml",
-      "train": "configs/train/rehearse.yaml",
-      "data": "HeyLain/deluge-long4k:train.bin",
+      "run_id": "rehearse-m2-sum@2026-12-20T06:21:55+00:00",
+      "commit": "aef500799f2d1689dbb88cdb577d405caaf57bdc",
+      "sessions": 2,
+      "finished": "2026-12-20T06:35:24+00:00",
+      "export": true,
+      "platform": "local",
       "gpu": "RTX 5070 Ti",
-      "micro_batch": 2,
-      "export": true
-    },
-    "sessions": 2,
-    "crash_streak": 0,
-    "tokens_seen": 6291456,
-    "history": [
-      {
-        "session": 1,
-        "start": "2026-12-20T06:22:01+00:00",
-        "end": "2026-12-20T06:25:04+00:00",
-        "exit_code": 2
-      },
-      {
-        "session": 2,
-        "start": "2026-12-20T06:25:22+00:00",
-        "end": null,
-        "exit_code": null
-      }
-    ],
-    "checkpoint": "step-000000024.pt"
-  },
-  "pending": [],
+      "history": [
+        {
+          "session": 1,
+          "start": "2026-12-20T06:22:01+00:00",
+          "end": "2026-12-20T06:25:04+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 2,
+          "start": "2026-12-20T06:25:22+00:00",
+          "end": "2026-12-20T06:35:24+00:00",
+          "exit_code": 0
+        }
+      ]
+    }
+  ],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
     "time": "2026-12-08T23:20:49+00:00"
