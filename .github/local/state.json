@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated": "2026-12-20T06:22:01+00:00",
+  "status": "stopped",
+  "updated": "2026-12-20T06:25:04+00:00",
   "run": {
     "name": "rehearse-m2-sum",
     "run_id": "rehearse-m2-sum@2026-12-20T06:21:55+00:00",
@@ -17,15 +17,16 @@
     },
     "sessions": 1,
     "crash_streak": 0,
-    "tokens_seen": 0,
+    "tokens_seen": 6291456,
     "history": [
       {
         "session": 1,
         "start": "2026-12-20T06:22:01+00:00",
-        "end": null,
-        "exit_code": null
+        "end": "2026-12-20T06:25:04+00:00",
+        "exit_code": 2
       }
-    ]
+    ],
+    "checkpoint": "step-000000024.pt"
   },
   "pending": [],
   "alert": {
