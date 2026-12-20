@@ -82,3 +82,21 @@ runs:
     gpu: RTX 5070 Ti
     micro_batch: 2
     export: true
+
+  # M2 stage 1 rehearsals (docs/superpowers/plans/2026-12-17-m2-stage1.md
+  # Task 9): one 80-step run per new arm. rehearse-m2-sum is stopped once
+  # mid-run and resumed.
+  - name: rehearse-m2-sum
+    model: configs/ablations/A2_chunk_summary.yaml
+    train: configs/train/rehearse.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti
+    micro_batch: 2
+    export: true
+  - name: rehearse-m2-glob
+    model: configs/ablations/A2_global_layer.yaml
+    train: configs/train/rehearse.yaml
+    data: HeyLain/deluge-long4k:train.bin
+    gpu: RTX 5070 Ti
+    micro_batch: 2
+    export: true

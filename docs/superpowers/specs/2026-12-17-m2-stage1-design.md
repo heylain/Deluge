@@ -204,7 +204,8 @@ Two runs of `configs/train/rehearse.yaml` (80 steps) on the local card:
 `rehearse-m2-sum` (A2) and `rehearse-m2-glob` (G). They pass when, for each:
 - the run exits 0 with `final_eval.json`, and the export workflow commits its
   results and uploads its checkpoint;
-- `peak_reserved_gib` stays at or under 13;
+- `peak_reserved_gib` stays at or under 14.5 (13 until 2026-12-20, the T4's
+  limit; the owner raised it for the 5070 Ti's 15.9 GiB);
 - `tokens_per_second` is recorded, and the batch's hours are re-estimated
   from it;
 - `scripts/m2_verdict.py --dry-run <run>` parses it.
