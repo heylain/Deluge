@@ -1,33 +1,8 @@
 {
   "status": "idle",
-  "updated": "2026-12-20T06:35:24+00:00",
+  "updated": "2026-12-20T06:36:44+00:00",
   "run": null,
-  "pending": [
-    {
-      "name": "rehearse-m2-sum",
-      "run_id": "rehearse-m2-sum@2026-12-20T06:21:55+00:00",
-      "commit": "aef500799f2d1689dbb88cdb577d405caaf57bdc",
-      "sessions": 2,
-      "finished": "2026-12-20T06:35:24+00:00",
-      "export": true,
-      "platform": "local",
-      "gpu": "RTX 5070 Ti",
-      "history": [
-        {
-          "session": 1,
-          "start": "2026-12-20T06:22:01+00:00",
-          "end": "2026-12-20T06:25:04+00:00",
-          "exit_code": 2
-        },
-        {
-          "session": 2,
-          "start": "2026-12-20T06:25:22+00:00",
-          "end": "2026-12-20T06:35:24+00:00",
-          "exit_code": 0
-        }
-      ]
-    }
-  ],
+  "pending": [],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
     "time": "2026-12-08T23:20:49+00:00"
@@ -258,6 +233,30 @@
           "session": 2,
           "start": "2026-12-16T13:12:20+00:00",
           "end": "2026-12-16T17:26:24+00:00",
+          "exit_code": 0
+        }
+      ]
+    },
+    {
+      "name": "rehearse-m2-sum",
+      "run_id": "rehearse-m2-sum@2026-12-20T06:21:55+00:00",
+      "commit": "aef500799f2d1689dbb88cdb577d405caaf57bdc",
+      "sessions": 2,
+      "finished": "2026-12-20T06:35:24+00:00",
+      "export": true,
+      "platform": "local",
+      "gpu": "RTX 5070 Ti",
+      "history": [
+        {
+          "session": 1,
+          "start": "2026-12-20T06:22:01+00:00",
+          "end": "2026-12-20T06:25:04+00:00",
+          "exit_code": 2
+        },
+        {
+          "session": 2,
+          "start": "2026-12-20T06:25:22+00:00",
+          "end": "2026-12-20T06:35:24+00:00",
           "exit_code": 0
         }
       ]
