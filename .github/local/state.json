@@ -1,6 +1,6 @@
 {
   "status": "running",
-  "updated": "2026-12-20T23:13:49+00:00",
+  "updated": "2026-12-21T05:13:52+00:00",
   "run": {
     "name": "m2-a2-glob-s1",
     "run_id": "m2-a2-glob-s1@2026-12-20T23:13:47+00:00",
@@ -25,7 +25,13 @@
         "end": null,
         "exit_code": null
       }
-    ]
+    ],
+    "progress": {
+      "step": 3351,
+      "tokens_seen": 878444544,
+      "tokens_per_second": 40958.8
+    },
+    "checkpoint": "step-000003048.pt"
   },
   "pending": [],
   "alert": {
