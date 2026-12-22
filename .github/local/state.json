@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated": "2026-12-22T20:05:46+00:00",
+  "status": "stopped",
+  "updated": "2026-12-22T20:53:23+00:00",
   "run": {
     "name": "m2-a2-glob-s2",
     "run_id": "m2-a2-glob-s2@2026-12-22T06:24:44+00:00",
@@ -17,7 +17,7 @@
     },
     "sessions": 2,
     "crash_streak": 0,
-    "tokens_seen": 233308160,
+    "tokens_seen": 2105802752,
     "history": [
       {
         "session": 1,
@@ -28,11 +28,11 @@
       {
         "session": 2,
         "start": "2026-12-22T08:05:40+00:00",
-        "end": null,
-        "exit_code": null
+        "end": "2026-12-22T20:53:23+00:00",
+        "exit_code": 2
       }
     ],
-    "checkpoint": "step-000007239.pt",
+    "checkpoint": "step-000008033.pt",
     "progress": {
       "step": 7592,
       "tokens_seen": 1990197248,
