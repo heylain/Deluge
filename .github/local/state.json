@@ -1,7 +1,25 @@
 {
-  "status": "idle",
-  "updated": "2026-12-26T12:53:00+00:00",
-  "run": null,
+  "status": "running",
+  "updated": "2026-12-26T12:53:03+00:00",
+  "run": {
+    "name": "m2-a2-sum-s3",
+    "run_id": "m2-a2-sum-s3@2026-12-26T12:53:03+00:00",
+    "commit": "7f98595c2ec442db4f8b1ae7cd045398681cff85",
+    "entry": {
+      "model_impl": "deluge.model:build",
+      "name": "m2-a2-sum-s3",
+      "model": "configs/ablations/A2_chunk_summary.yaml",
+      "train": "configs/train/dev_seed3.yaml",
+      "data": "HeyLain/deluge-long4k:train.bin",
+      "gpu": "RTX 5070 Ti",
+      "micro_batch": 2,
+      "export": true
+    },
+    "sessions": 0,
+    "crash_streak": 0,
+    "tokens_seen": 0,
+    "history": []
+  },
   "pending": [],
   "alert": {
     "message": "runner restarted 3 times in 6 h",
