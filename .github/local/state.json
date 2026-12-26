@@ -1,6 +1,6 @@
 {
   "status": "running",
-  "updated": "2026-12-26T12:53:06+00:00",
+  "updated": "2026-12-26T18:53:08+00:00",
   "run": {
     "name": "m2-a2-sum-s3",
     "run_id": "m2-a2-sum-s3@2026-12-26T12:53:03+00:00",
@@ -25,7 +25,13 @@
         "end": null,
         "exit_code": null
       }
-    ]
+    ],
+    "progress": {
+      "step": 3330,
+      "tokens_seen": 872939520,
+      "tokens_per_second": 40643.600000000006
+    },
+    "checkpoint": "step-000003048.pt"
   },
   "pending": [],
   "alert": {
