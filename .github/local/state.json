@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated": "2026-12-27T00:53:11+00:00",
+  "status": "stopped",
+  "updated": "2026-12-27T02:57:43+00:00",
   "run": {
     "name": "m2-a2-sum-s3",
     "run_id": "m2-a2-sum-s3@2026-12-26T12:53:03+00:00",
@@ -17,13 +17,13 @@
     },
     "sessions": 1,
     "crash_streak": 0,
-    "tokens_seen": 0,
+    "tokens_seen": 2045509632,
     "history": [
       {
         "session": 1,
         "start": "2026-12-26T12:53:06+00:00",
-        "end": null,
-        "exit_code": null
+        "end": "2026-12-27T02:57:43+00:00",
+        "exit_code": 2
       }
     ],
     "progress": {
@@ -31,7 +31,7 @@
       "tokens_seen": 1744830464,
       "tokens_per_second": 40615.3
     },
-    "checkpoint": "step-000006477.pt"
+    "checkpoint": "step-000007803.pt"
   },
   "pending": [],
   "alert": {
