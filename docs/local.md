@@ -5,8 +5,7 @@ A systemd user service, the runner (`python -m deluge.local run`), picks the
 next run from `configs/local/runs.yaml`, trains it with the trainer, hands the
 result off through the scratch bucket, and moves on. It works from its own
 clone, `~/.local/share/deluge-local/clone`, so your own `~/dev/Deluge` is never
-touched. A second service keeps Claude Remote Control running in
-`~/dev/Deluge`, so you can use the Claude phone app while away.
+touched.
 
 **Cost.** Power is 33.88c/kWh. Batch 2 is about 90 GPU-hours. Only the GPU's
 256 W was measured; the wall draw is an estimate of 0.35-0.45 kW, so about
@@ -24,26 +23,13 @@ It clones the repo into `~/.local/share/deluge-local/clone` (with the `store`
 credential helper), makes a venv there with the pinned versions (torch
 2.14.0+cu130, triton 3.8.0, numpy 2.5.4, pyyaml 6.0.3, huggingface_hub 1.33.0
 and hf-xet 1.8.0, as the Vast image had it: bucket uploads always go through
-hf-xet), copies the two units into `~/.config/systemd/user/` and reloads
+hf-xet), copies the unit into `~/.config/systemd/user/` and reloads
 systemd. It enables and starts nothing, and it is safe to run again (an
-existing clone and venv are reused). After pulling a change to a unit file, run
-it again to copy the new one.
+existing clone and venv are reused). After pulling a change to the unit file,
+run it again to copy the new one.
 
-Then log in to Claude Code once (`claude` in a terminal) before enabling
-claude-remote: the service cannot log in by itself. Then:
-
-```
-systemctl --user enable --now claude-remote
-```
-
-and check the BIOS has "Restore on AC power loss" set to power on. Linux
+Also check the BIOS has "Restore on AC power loss" set to power on. Linux
 cannot see that setting; without it a power cut leaves the PC off.
-
-Remote Control runs as a plain user service and needs no terminal (checked
-2026-12-04: it connected, attached a session and stayed active), so no `tmux`
-wrapper is used. Its output is a terminal UI, so `journalctl --user -u
-claude-remote` shows its status lines mixed with escape codes. The phone app is
-the real interface.
 
 ## Nights
 
@@ -73,8 +59,9 @@ autologin) it resumes from the last checkpoint.
 
 While away, a `stopped` status is never alerted: a reboot that lands in
 Windows, or a runner that cannot start after a pushed code change, stays
-quiet. So check `status` from the phone every couple of days (a Remote Control
-session; if that is offline too, the PC is off or in Windows), and do not push
+quiet. So check `status` from the phone every couple of days (via SSH or a
+remote terminal session; if that is unreachable too, the PC is off or in
+Windows), and do not push
 untested changes to `deluge/local/` while away: the runner runs its clone's
 latest code on its next start, and each hand-off upload runs
 `deluge/local/upload.py` and `deluge/vast/` from the clone as it is then.
@@ -95,7 +82,7 @@ It prints the live run, its step, tokens seen, tokens/s and time left, the
 queue left (entries not done, pending or live), pending hand-offs with how
 long ago they finished, the alert and the last finished runs: `exported` once
 the export workflow has committed the run's `export.json`, `handed off` before
-that, or `failed`. A phone session can run it too.
+that, or `failed`. A remote terminal or SSH session can run it too.
 
 To watch live:
 
@@ -116,10 +103,10 @@ stopped). Only if no copy is readable does it start from an empty state, with
 an alert. (The file is public, so it holds names, commits, times and counts
 only.)
 
-## Adding a run from the phone
+## Adding a run remotely
 
-In a Remote Control session (approve each command in the app): edit
-`configs/local/runs.yaml`, commit with a message starting `local:`, and push.
+Over SSH or a remote terminal session: edit `configs/local/runs.yaml`, commit
+with a message starting `local:`, and push.
 The runner pulls before it picks, so the run is taken after the current one.
 A fix pushed mid-batch reaches the next run that starts, not one already
 running. Run names must be unused across the Kaggle, Vast and local state
@@ -212,9 +199,8 @@ deleted with `rm -rf`, run `git -C ~/.local/share/deluge-local/clone worktree
 prune`.
 
 Keep `data/` (the dataset) unless the disk needs it. Whole removal: stop and
-disable both services, delete `~/.config/systemd/user/deluge-local.service`
-and `claude-remote.service`, run `systemctl --user daemon-reload`, then delete
-`~/.local/share/deluge-local/`.
+disable `deluge-local`, delete `~/.config/systemd/user/deluge-local.service`,
+run `systemctl --user daemon-reload`, then delete `~/.local/share/deluge-local/`.
 
 ## Rehearsal
 

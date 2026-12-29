@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-time (and re-runnable) setup for the local runner. Installs the two
-# systemd units but does not turn either on: see docs/local.md.
+# One-time (and re-runnable) setup for the local runner. Installs the
+# systemd unit but does not turn it on: see docs/local.md.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -38,19 +38,17 @@ uv pip install --python "$venv/bin/python" --extra-index-url "$torch_index" \
     "pyyaml==6.0.3" "huggingface_hub==1.33.0" "hf-xet==1.8.0"
 echo "venv: pinned versions installed"
 
-# 4. Copy (not link) the units, then reload.
+# 4. Copy (not link) the unit, then reload.
 mkdir -p "$units"
 install -m 644 "$repo/ops/local/deluge-local.service" "$units/deluge-local.service"
-install -m 644 "$repo/ops/local/claude-remote.service" "$units/claude-remote.service"
 systemctl --user daemon-reload
-echo "units: installed into $units; systemd reloaded"
+echo "unit: installed into $units; systemd reloaded"
 
 cat <<'NEXT'
 
 Nothing is switched on. Next steps, with the commands, are in docs/local.md:
-  1. Log in to Claude Code once, then turn on the claude-remote service.
-  2. Nights: start the deluge-local service at bedtime.
-  3. Away: enable the deluge-local service before leaving.
-  4. Check the BIOS "Restore on AC power loss" setting.
-  5. Status: cd ~/dev/Deluge && .venv/bin/python -m deluge.local status
+  1. Nights: start the deluge-local service at bedtime.
+  2. Away: enable the deluge-local service before leaving.
+  3. Check the BIOS "Restore on AC power loss" setting.
+  4. Status: cd ~/dev/Deluge && .venv/bin/python -m deluge.local status
 NEXT

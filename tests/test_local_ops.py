@@ -32,19 +32,9 @@ def test_runner_unit():
     assert "WantedBy=default.target" in _keys(text, "Install")
 
 
-def test_remote_unit():
-    text = (OPS / "claude-remote.service").read_text()
-    service = _keys(text, "Service")
-    exec_start = [k for k in service if k.startswith("ExecStart=")][0]
-    assert "remote-control" in exec_start
-    assert "--permission-mode default" in exec_start
-    assert "bypassPermissions" not in text
-    assert exec_start.startswith("ExecStart=%h/.local/bin/claude ")
-    path = [k for k in service if k.startswith("Environment=PATH=")][0]
-    assert path.startswith("Environment=PATH=%h/.local/bin")
-    for line in ("Restart=always", "RestartSec=30", "WorkingDirectory=%h/dev/Deluge"):
-        assert line in service
-    assert "WantedBy=default.target" in _keys(text, "Install")
+def test_remote_unit_retired():
+    assert not (OPS / "claude-remote.service").exists()
+    assert "claude-remote" not in (OPS / "setup.sh").read_text()
 
 
 def test_setup_script():
@@ -76,7 +66,6 @@ def test_runbook_exists():
 def test_runbook_covers_the_final_review_fixes():
     text = " ".join(RUNBOOK.read_text().split())        # wrapping does not matter
     for needle in (
-            "log in to Claude Code once",                                   # F14
             "git -C ~/.local/share/deluge-local/clone worktree remove --force "
             "~/.local/share/deluge-local/worktrees/<name>",
             "worktree prune",
