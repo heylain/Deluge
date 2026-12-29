@@ -277,10 +277,14 @@ def export_all(root, a0=(3.00, 3.001, 3.002), s=(2.99, 2.991, 2.992), g=(2.98, 2
 PAGE = ("# m2\nprose\n<!-- m2_verdict:a2 -->\nNot run yet.\n<!-- /m2_verdict:a2 -->\nmore prose\n")
 
 
-def test_the_results_page_has_the_marker():
+def test_the_results_page_has_the_marker(tmp_path):
     text = (REPO / "docs/results/m2.md").read_text()
     assert "<!-- m2_verdict:a2 -->" in text and "<!-- /m2_verdict:a2 -->" in text
-    assert "## Caveats" in text and "Not run yet." in text
+    assert "## Caveats" in text and "**A2: GLOBAL.**" in text
+    page = tmp_path / "m2.md"
+    page.write_text(text)
+    assert m2_verdict.main(["a2"], page=page) == 0
+    assert page.read_text() == text
 
 
 def test_writes_only_between_the_markers(tmp_path):

@@ -1,8 +1,8 @@
 # CfC–Attention Hybrid — Architecture & Engineering Spec
 
-**Status:** draft v0.2 — 2026-09-11
+**Status:** draft v0.3 — 2026-12-29
 **Author:** seyncia
-**Codename:** Deluge (working; check GitHub/HF for collisions before the repo exists)
+**Codename:** Deluge
 
 ---
 
@@ -10,10 +10,12 @@
 
 A decoder-only language model whose bulk is parallel-scannable Closed-form Continuous-time (CfC) recurrent layers, with a small number of attention layers for exact retrieval. Every design choice is judged by one number: **bytes read per generated token at batch 1 on a 16 GB consumer GPU.** Training runs on remote compute; inference is the constraint.
 
-Two claims the project exists to test:
+Two claims the project started out to test, and where they stand after M1 and M2 stage 1:
 
-1. A gated CfC recurrence beats a gated short convolution as the "cheap" layer type once a few attention layers handle long range. (Liquid AI's hardware-in-the-loop search found the opposite for SSMs; this project's answer is Δ-aware decay + Mixture-of-Depths gaps, see §4.)
-2. Chunk-summary attention over recurrent state gives retrieval quality close to full attention with an O(L/C) cache.
+1. A gated CfC recurrence beats a gated short convolution as the "cheap" layer type once a few attention layers handle long range. **Supported (M1 A1: GO, 2026-12-17, `docs/results/m1.md`):** CfC beat an LFM2-style kernel-3 gated conv by +0.1197 nats (10.4× the pre-registered bar) at 2.26B tokens, though screening put a plain LRU within noise (+0.0033 nats). v0.3 upgrades the recurrent core itself (decoupled decay/write gates, 2D damped-oscillator channels, and an L2-resident continuous-time associative matrix state) in M2 stage 2.
+2. Chunk-summary attention over recurrent state gives retrieval quality close to full attention with an O(L/C) cache. **Not supported at 4k (M2 stage 1 A2: GLOBAL, 2026-12-29, `docs/results/m2.md`):** chunk summaries gained d_S = −0.0000 nats over window-only A0 (+2.7% extra params), whereas making one attention layer global (block 8 of 12) gained d_G = +0.0490 nats (4.24× the bar, R = −0.0007) and retained >90% passkey recall at 3.5k tokens. v0.3 retires chunk summaries in favour of selective global GQA layers (with cross-layer global KV sharing and tight local sliding windows evaluated in M2 stage 3).
+
+**v0.3 direction on MoD vs. MTP (§6, §7, §9):** Per-token Mixture-of-Depths is dropped in v0.3—it conflicts with batched multi-token speculative verification (where a block's DRAM read is skipped only when *every* verified draft token skips simultaneously, `(1 − ρ)^{k+1}`), while continuous-time `Δ_t` selectivity lives natively inside the upgraded recurrent mixer. Instead, v0.3 pairs an **L2-resident self-feeding Recurrent CfC-MTP drafter** (`k = 3` lossless draft tokens, M2 stage 4) with MoE `top-k` and optional static unit-skip (`LayerSkip`) effort dials.
 
 Non-goals: matching frontier quality, multimodal input, training-time throughput records, a thinking mode in v1 (see §14 — v1 is the fast model; effort tiers and reasoning are a follow-on project on the same weights).
 
@@ -40,8 +42,8 @@ Pre-norm residual stack, RMSNorm everywhere. Repeating unit:
 ```
 
 - 3:1 recurrent:attention ratio (Griffin / Jamba / Nemotron-H / LFM2 range).
-- Attention layers are **sliding-window + chunk-summary** (§5). One attention layer per 4 units is made global for the dev config only, as a diagnostic.
-- Mixture-of-Depths (§6) is applied to every second unit's CfC-mix block and its FFN.
+- Attention layers combine **selective global GQA layers** with **local sliding-window GQA layers** (§5; chunk summaries were tested and retired in M2 stage 1, `docs/results/m2.md`, with cross-layer global KV sharing evaluated in M2 stage 3).
+- Per-token Mixture-of-Depths (§6) is retired in v0.3 in favour of lossless multi-token speculative decoding via an L2-resident Recurrent CfC-MTP drafter (§7, §9) and static-shape effort tiers (§14). (Existing v0.2 configs retain the `mod:` field until the v0.3 stage specs replace them.)
 - FFN is dense SwiGLU in v1; MoE in v2 (§8), swapped in without changing anything else.
 - Tied input/output embeddings.
 
@@ -107,9 +109,13 @@ If ablation A1 (§11) shows no gain over gated conv on text, the architecture pi
 
 ---
 
-## 5. Attention layer: sliding window + chunk summaries
+## 5. Attention layer: selective global + sliding window (summaries retired after A2)
 
-Standard GQA with RoPE (θ = 1M), sliding window W over recent tokens, **plus** one summary KV pair per completed chunk of C tokens for the whole context.
+Standard GQA with RoPE (θ = 1M) and `n_sink = 4` learned, position-free sink K/V pairs per KV head.
+
+**M2 stage 1 outcome (`A2: GLOBAL`, 2026-12-29, `docs/results/m2.md`).** Stage 1 tested chunk-summary attention against window-only A0 and against a single global attention layer (`G`, block 8 of 12, `global_layers: [1]`) at 2.26B tokens across three seeds per arm. Summaries transmitted weak needle signal on the passkey probe (+0.24 to +0.47 nats/digit at 1k–3.5k distance vs 0.00 for A0), proving the summary pathway worked as designed, but yielded zero gain on held-out language modelling loss (`d_S = −0.000032` nats), whereas `G` gained `+0.048993` nats (`R = −0.0007 < 0.5`) and retained 90–96% exact passkey recall across 4k tokens. On Target v1 at 32k context, one global GQA `16/4` (`hd = 128`) layer's `int8` KV cache is only ~33.6 MB (~4.8% of `int4` weight bytes/token). Chunk summaries are therefore retired for M3; M2 stage 3 evaluates YOCO-style cross-layer global KV sharing (one global KV producer reused by a later global query layer) alongside `W = 512` local sliding-window layers.
+
+*(Historical record of the A2 chunk-summary design as built and tested in Stage 1:)*
 
 **Summary source.** At the end of chunk j (token position p_j = (j+1)·C − 1; a ragged tail shorter than C gets no summary), take the attention block's pre-normed input x̂_{p_j} (what W_q, W_k, W_v see), concatenated with the source CfC-mix layer's state as its own readout RMSNorm gives it, norm_h(h)_{p_j} (the immediately preceding layer, `summary_sources: [-1]`); project with W_sk, W_sv to a K/V pair per KV head. Position for RoPE = p_j (the chunk's last token), so summaries and window tokens live in one positional frame.
 
@@ -127,7 +133,11 @@ The price of no double counting: the chunk straddling the window's trailing edge
 
 ---
 
-## 6. Mixture-of-Depths (MoD)
+## 6. Mixture-of-Depths (v0.2 historical; retired in v0.3)
+
+> **v0.3 status:** Retired before implementation. Under batched multi-token speculative verification (`k = 3`, verifying 4 tokens per trunk pass, §9), DRAM weight reads for a gated block are skipped only if all 4 tokens skip simultaneously (`(1 − 0.5)^4 = 6.25%`), collapsing MoD's bandwidth savings while introducing dynamic routing overhead and train/inference mismatch. Effort tiers (§14) are instead served by MoE `top-k`, MTP draft length, and optional static whole-unit dropout (`LayerSkip`, evaluated in M2 stage 3) with static CUDA graphs. Continuous-time `Δ_t` remains native to the recurrent scan kernel for selective time-warping and irregular event/audio streams.
+
+*(v0.2 design retained below for config history:)*
 
 Applied to every second (C,C,C,A) unit's CfC-mix + FFN blocks (attention blocks never skip in v1).
 
@@ -169,7 +179,7 @@ L = L_ce
   + [v2] 1e-3 · L_z(moe router); load balance via per-expert bias, no aux loss
 ```
 
-**MTP head.** DeepSeek-style: one extra CfC-mix + FFN block, shared embedding/unembedding, input = W_p [RMSNorm(x_t^{L}); RMSNorm(emb(x_{t+1}))]. Adds ~1 block of params. Depth 2 is an ablation.
+**MTP head (v0.3: L2-resident Recurrent CfC-MTP drafter, M2 stage 4).** A static DeepSeek-style `depth-1` MTP head (`input = W_p [RMSNorm(x_t^{L}); RMSNorm(emb(x_{t+1}))]`) can only draft `k = 1` token at inference because `x_{t+1}^{L}` does not exist until the trunk runs on `x_{t+1}`. In v0.3, a single lightweight CfC + SwiGLU MTP block is trained over `k = 2–3` unrolled recurrent steps to feed its own hidden state forward (`x_t^L → h_{t+1}^{mtp} → h_{t+2}^{mtp} → h_{t+3}^{mtp}`). On the target RTX 5070 Ti (`48.0 MiB` L2 cache on `sm_120`), a slim `int4` MTP block (~22 MiB) paired with a top-4k/8k frequency-ranked draft unembedding shortlist (8–16 MiB `int8`; full 32k vocab verified losslessly by the trunk) fits inside L2 (~30–38 MiB working set, pinnable via `cudaAccessPolicyWindow`) so multi-step drafting avoids GDDR7 thrashing.
 
 **Optimizer / schedule.** AdamW β=(0.9, 0.95), wd 0.1 (no decay on decays λ, norms, biases). Peak LR 3e-4 (dev: 6e-4), 2k warmup, cosine to 10%. Grad clip 1.0. bf16 autocast, fp32 master + scan internals.
 
@@ -267,7 +277,11 @@ Go/no-go after A1: if CfC does not beat the conv by the margin pre-registered in
 
 1. **M0** — What exists before M1: repo, config system with derived parameter counts, the training harness, the Kaggle chain, reference scans. (The scan kernel moved to M3 and A0 to M1. The branch that built the harness is called `m1-training-harness`, from before this numbering.)
 2. **M1** — The model on PyTorch kernels; A0 (the hybrid trains stably to the loss of a matched transformer); the A1 result and the go/no-go. Design: `docs/superpowers/specs/2026-10-01-m1-design.md`; results: `docs/results/m1.md`. Done 2026-12-17: A0 stable but behind (carried forward after its diagnosis); A1 **GO** (CfC beats the gated conv by 0.120 nats, against a bar of 0.0115).
-3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale, in three stages, each with its own design, plan and batch (design `docs/superpowers/specs/2026-12-17-m2-stage1-design.md` §2): stage 1 chunk summaries and the global-layer arm (A2); stage 2 MoD (A3); stage 3 the MTP head (A4). Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
+3. **M2** — Dev-scale architectural completion on the local RTX 5070 Ti, decomposed in v0.3 into four sequential stages so each stage's empirical result shapes the next:
+   - **Stage 1 (Done 2026-12-29, `docs/results/m2.md`):** Chunk summaries vs. one global attention layer (`A2`). Verdict: **`GLOBAL`** (`d_G = +0.0490` nats vs. `d_S = −0.0000` nats; summaries retired).
+   - **Stage 2 (v0.3 Recurrent Core):** Upgrade `CfC` on the `A2_global_layer` backbone (reusing `m2-a2-glob-s1..3` as baseline): decoupled decay `λ_t` and selective write gate `β_t`, 2D damped-oscillator channels `exp(−Δ_t λ_t) R(Δ_t ω_t)`, and continuous-time associative matrix state (`Δ`-SSD / `Δ`-DeltaRule).
+   - **Stage 3 (v0.3 Attention Topology & Static Effort Dial):** Cross-layer global KV sharing (YOCO-style), `n_sink` sweep (`1/4/16`), and optional stochastic unit-dropout (`LayerSkip`) for static `Tier 0` bypass.
+   - **Stage 4 (v0.3 L2-Resident Recurrent CfC-MTP):** Self-feeding `k = 3` CfC-MTP drafter (dedicated slim block vs. trunk-shared block + frequency-ordered vocab shortlist), measured on `k = 1, 2, 3` draft acceptance vs. trunk CE.
 4. **M3** — Target v1 remote run (50B tokens). Baselines B1/B3 trained alongside. Preconditions: the Triton chunked scan and the kernel registry, with parity tests against the references; param counts and compute budget re-derived from `config.py` (§2.1); and every §16 **M3** question answered.
 5. **M4** — Decode engine: int4, CUDA graphs, snapshots, speculative rollback. Speed numbers vs B1.
 6. **M5** — v2 MoE run and A5.
