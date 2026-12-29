@@ -66,3 +66,23 @@ def identity_conv_(weight: torch.Tensor) -> None:
     with torch.no_grad():
         weight.zero_()
         weight[..., -1] = 1.0
+
+
+def write_bias(a_min: float, a_max: float, n_heads: int) -> torch.Tensor:
+    """b_beta = logit(sqrt(1 - a_0^2)), so sigmoid(b_beta) starts at Griffin's
+    per-head input scale while W_beta decouples selective writes during training."""
+    lam = decay_rates(a_min, a_max, n_heads)
+    b0 = torch.sqrt(-torch.expm1(-2.0 * lam))
+    return (torch.log(b0) - torch.log1p(-b0)).float()
+
+
+def oscillator_frequencies(period_max: float, n_pairs: int) -> torch.Tensor:
+    """Geometric base frequencies [n_pairs] from pi (Nyquist) to 2*pi / period_max."""
+    if n_pairs < 1:
+        raise ValueError(f"n_pairs must be >= 1, got {n_pairs}")
+    fast = math.pi
+    slow = 2.0 * math.pi / period_max
+    if n_pairs == 1:
+        return torch.tensor([fast], dtype=torch.float32)
+    steps = torch.arange(n_pairs, dtype=torch.float64) / (n_pairs - 1)
+    return (fast * (slow / fast) ** steps).float()
