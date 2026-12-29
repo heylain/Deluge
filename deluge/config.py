@@ -6,6 +6,7 @@ counts.
 """
 
 from dataclasses import dataclass, fields
+import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -75,6 +76,24 @@ def _check_decay_range(a_min: float, a_max: float) -> None:
         raise ConfigError(f"decay a_min ({a_min}) must not exceed a_max ({a_max})")
 
 
+def _check_v3_common(d_inner: int, n_decay_heads: int, conv_kernel: int,
+                     a_min: float, a_max: float, period_max: float) -> None:
+    if n_decay_heads < 1:
+        raise ConfigError(f"n_decay_heads ({n_decay_heads}) must be at least 1")
+    if d_inner < n_decay_heads:
+        raise ConfigError(
+            f"d_inner ({d_inner}) must be at least n_decay_heads ({n_decay_heads})"
+        )
+    _check_decay_split(d_inner, n_decay_heads)
+    _check_decay_range(a_min, a_max)
+    if conv_kernel < 1:
+        raise ConfigError(f"conv_kernel ({conv_kernel}) must be at least 1")
+    if not (2.0 <= period_max < math.inf):
+        raise ConfigError(
+            f"period_max ({period_max}) must be finite and >= 2.0 (the discrete Nyquist period)"
+        )
+
+
 @dataclass(frozen=True)
 class CfCMixer:
     """Delta-aware gated recurrence. Gates are input-only (ADR-0001)."""
@@ -116,6 +135,110 @@ class CfCMixer:
             + (k - 1) * di      # learned initial conv buffer
             + di                # RMSNorm over h
             + d                 # pre-norm
+        )
+
+
+@dataclass(frozen=True)
+class CfCV3Mixer:
+    """v0.3 vector-state CfC: decoupled decay/write gates + 2D damped oscillators."""
+
+    d_inner: int
+    n_decay_heads: int
+    conv_kernel: int
+    delta_aware: bool
+    a_min: float
+    a_max: float
+    period_max: float
+
+    def __post_init__(self) -> None:
+        _check_v3_common(self.d_inner, self.n_decay_heads, self.conv_kernel,
+                         self.a_min, self.a_max, self.period_max)
+        per_head = self.d_inner // self.n_decay_heads
+        if per_head < 2 or per_head % 2:
+            raise ConfigError(
+                f"channels per head ({per_head}) must be even and >= 2 for 2D oscillator pairs"
+            )
+
+    @property
+    def channels_per_decay_head(self) -> int:
+        return self.d_inner // self.n_decay_heads
+
+    @property
+    def state_width(self) -> int:
+        return self.d_inner
+
+    @property
+    def uses_delta(self) -> bool:
+        return self.delta_aware
+
+    def params(self, d_model: int) -> int:
+        d, di, h, k = d_model, self.d_inner, self.n_decay_heads, self.conv_kernel
+        return (
+            d * di                  # W_v
+            + k * di                # depthwise conv
+            + 3 * (d * h + h)       # W_f/b_f, W_beta/b_beta, W_omega/b_omega
+            + d * di + di           # W_g, b_g
+            + di * d                # W_out
+            + di                    # learned h0
+            + (k - 1) * di          # learned conv_buf0
+            + di                    # HeadRMSNorm over h
+            + d                     # pre-norm
+        )
+
+
+@dataclass(frozen=True)
+class CfCDeltaMixer:
+    """v0.3 associative matrix-state CfC: continuous-time DeltaRule + 2D oscillators."""
+
+    d_inner: int
+    n_decay_heads: int
+    d_state: int
+    conv_kernel: int
+    delta_aware: bool
+    a_min: float
+    a_max: float
+    period_max: float
+
+    def __post_init__(self) -> None:
+        _check_v3_common(self.d_inner, self.n_decay_heads, self.conv_kernel,
+                         self.a_min, self.a_max, self.period_max)
+        if self.d_state < 2 or self.d_state % 2:
+            raise ConfigError(
+                f"d_state ({self.d_state}) must be even and >= 2 for 2D oscillator key/query pairs"
+            )
+
+    @property
+    def channels_per_decay_head(self) -> int:
+        return self.d_inner // self.n_decay_heads
+
+    @property
+    def conv_width(self) -> int:
+        return self.d_inner + 2 * self.n_decay_heads * self.d_state
+
+    @property
+    def state_width(self) -> int:
+        return self.d_inner * self.d_state
+
+    @property
+    def uses_delta(self) -> bool:
+        return self.delta_aware
+
+    def params(self, d_model: int) -> int:
+        d, di, h, dk, k = (d_model, self.d_inner, self.n_decay_heads,
+                           self.d_state, self.conv_kernel)
+        qk = h * dk
+        cw = self.conv_width
+        return (
+            d * di                  # W_v
+            + 2 * d * qk            # W_q, W_k
+            + k * cw                # fused depthwise conv over [v, q, k]
+            + 3 * (d * h + h)       # W_f/b_f, W_beta/b_beta, W_omega/b_omega
+            + d * di + di           # W_g, b_g
+            + di * d                # W_out
+            + di * dk               # learned S0 [H, P, d_state]
+            + (k - 1) * cw          # learned conv_buf0
+            + di                    # HeadRMSNorm over readout
+            + d                     # pre-norm
         )
 
 
@@ -202,9 +325,11 @@ class AttentionMixer:
         return False
 
 
-MIXER_TYPES = {"cfc": CfCMixer, "gated_conv": GatedConvMixer, "lru": LRUMixer,
+MIXER_TYPES = {"cfc": CfCMixer, "cfc_v3": CfCV3Mixer, "cfc_delta": CfCDeltaMixer,
+               "gated_conv": GatedConvMixer, "lru": LRUMixer,
                "attention": AttentionMixer}
-MixerConfig = Union[CfCMixer, GatedConvMixer, LRUMixer, AttentionMixer]
+MixerConfig = Union[CfCMixer, CfCV3Mixer, CfCDeltaMixer,
+                    GatedConvMixer, LRUMixer, AttentionMixer]
 
 
 def _build_mixer(data: Dict[str, Any]) -> MixerConfig:
@@ -437,6 +562,12 @@ class ModelConfig:
                 f"{self.summary_sources}): the C-slot attention layers have no "
                 f"summary projections, and costing them as if they did would "
                 f"break the transformer's parameter match. Set summary_sources: []"
+            )
+        if isinstance(self.mixer, (CfCV3Mixer, CfCDeltaMixer)) and self.summary_sources:
+            raise ConfigError(
+                f"v0.3 recurrent mixers take no summary_sources (got "
+                f"{self.summary_sources}): chunk summaries were retired after M2 stage 1. "
+                f"Set summary_sources: []"
             )
         # One attention layer per unit (block 4*i + 3), so an index is a unit.
         if any(i not in range(self.n_units) for i in self.global_layers) or (

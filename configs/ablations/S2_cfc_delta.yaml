@@ -1,0 +1,17 @@
+# M: M2 stage 2 associative matrix-state v0.3 CfC (DeltaRule, d_state 32) on G.
+#
+# Adds L2-resident continuous-time Householder associative state S [12, 72, 32]
+# per C-slot (972 KiB fp32 across 9 layers). Sized to G's weight bytes via
+# d_inner 864 (P = 72, multiple of 8): 109,783,716 params (-0.213% vs G).
+extends: A2_global_layer.yaml
+
+mixer:
+  type: cfc_delta
+  d_inner: 864
+  n_decay_heads: 12
+  d_state: 32
+  conv_kernel: 4
+  delta_aware: true
+  a_min: 0.9
+  a_max: 0.999
+  period_max: 4096.0

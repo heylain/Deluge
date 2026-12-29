@@ -6,7 +6,9 @@ import yaml
 
 from deluge.config import (
     AttentionMixer,
+    CfCDeltaMixer,
     CfCMixer,
+    CfCV3Mixer,
     ConfigError,
     DenseFFN,
     GatedConvMixer,
@@ -562,3 +564,61 @@ def test_rejects_a_global_layer_that_is_not_one_attention_layer(bad):
 def test_rejects_global_layers_with_summaries():
     with pytest.raises(ConfigError, match="global_layers"):
         make_config(summary_sources=[-1], global_layers=[1])
+
+
+CFC_V3 = {"type": "cfc_v3", "d_inner": 1152, "n_decay_heads": 12,
+          "conv_kernel": 4, "delta_aware": True, "a_min": 0.9,
+          "a_max": 0.999, "period_max": 4096.0}
+CFC_DELTA = {"type": "cfc_delta", "d_inner": 864, "n_decay_heads": 12,
+             "d_state": 32, "conv_kernel": 4, "delta_aware": True,
+             "a_min": 0.9, "a_max": 0.999, "period_max": 4096.0}
+
+
+def test_accepts_cfc_v3_and_cfc_delta_configs():
+    v = make_config(summary_sources=[], global_layers=[1], mixer=CFC_V3)
+    m = make_config(summary_sources=[], global_layers=[1], mixer=CFC_DELTA)
+    assert isinstance(v.mixer, CfCV3Mixer)
+    assert isinstance(m.mixer, CfCDeltaMixer)
+    assert v.mixer.channels_per_decay_head == 96
+    assert m.mixer.channels_per_decay_head == 72
+    assert v.mixer.state_width == 1152
+    assert m.mixer.state_width == 864 * 32
+    assert m.mixer.conv_width == 864 + 2 * 12 * 32
+
+
+@pytest.mark.parametrize("name, total", [
+    ("S2_cfc_v3", 110_183_748),
+    ("S2_cfc_delta", 109_783_716),
+])
+def test_s2_arms_match_design_parameter_counts_and_differ_from_g_only_in_mixer(name, total):
+    g = ablation("A2_global_layer")
+    arm = ablation(name)
+    assert arm.params().total == total
+    assert abs(arm.params().total - g.params().total) / g.params().total < 0.0025
+    assert dataclasses.replace(arm, mixer=g.mixer) == g
+
+
+@pytest.mark.parametrize("bad_mixer, match", [
+    ({**CFC_V3, "n_decay_heads": 0}, "n_decay_heads"),
+    ({**CFC_V3, "d_inner": 0}, "d_inner"),
+    ({**CFC_V3, "d_inner": 36}, "even"),
+    ({**CFC_V3, "conv_kernel": 0}, "conv_kernel"),
+    ({**CFC_V3, "period_max": 1.5}, "period_max"),
+    ({**CFC_V3, "period_max": float("inf")}, "period_max"),
+    ({**CFC_V3, "period_max": float("nan")}, "period_max"),
+    ({**CFC_DELTA, "n_decay_heads": 0}, "n_decay_heads"),
+    ({**CFC_DELTA, "d_inner": 0}, "d_inner"),
+    ({**CFC_DELTA, "d_state": 0}, "d_state"),
+    ({**CFC_DELTA, "d_state": 31}, "d_state"),
+    ({**CFC_DELTA, "conv_kernel": 0}, "conv_kernel"),
+    ({**CFC_DELTA, "period_max": 1.9}, "period_max"),
+])
+def test_rejects_invalid_v3_and_delta_mixer_shapes(bad_mixer, match):
+    with pytest.raises(ConfigError, match=match):
+        make_config(summary_sources=[], global_layers=[1], mixer=bad_mixer)
+
+
+@pytest.mark.parametrize("mixer", [CFC_V3, CFC_DELTA])
+def test_v3_mixers_refuse_retired_chunk_summaries(mixer):
+    with pytest.raises(ConfigError, match="summary_sources"):
+        make_config(summary_sources=[-1], global_layers=[], mixer=mixer)

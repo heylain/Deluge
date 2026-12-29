@@ -1,0 +1,16 @@
+# V: M2 stage 2 vector-state v0.3 CfC on the A2_global_layer backbone.
+#
+# Decoupled per-head decay lambda_t and selective write gate beta_t, plus
+# Nyquist-bounded 2D damped-oscillator channels (period_max 4096). Keeps G's
+# d_inner 1152 (P = 96): 110,183,748 params (+0.151% vs G's 110,017,644).
+extends: A2_global_layer.yaml
+
+mixer:
+  type: cfc_v3
+  d_inner: 1152
+  n_decay_heads: 12
+  conv_kernel: 4
+  delta_aware: true
+  a_min: 0.9
+  a_max: 0.999
+  period_max: 4096.0
