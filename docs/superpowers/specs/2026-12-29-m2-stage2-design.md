@@ -106,7 +106,9 @@ Given pre-normed block input `x_t ∈ ℝ^{d_model}` (`[B, T, d_model]`) and opt
    `rot(rot(z, φ), −φ) = z`, `‖rot(z, φ)‖₂ = ‖z‖₂`, and `rot(rot(z, φ_1), φ_2) = rot(z, φ_1 + φ_2)`.
 
 5. **Per-head readout normalisation (`HeadRMSNorm`):**
-   Given head outputs `u ∈ ℝ^{..., H, P}` (or flattened `[..., H · P]`), `HeadRMSNorm(n_heads=H, head_dim=P, eps=1e-6)` computes RMS in `fp32` independently over the `P` channels of each head `h`, scales by a 1-D trainable gain `weight ∈ ℝ^{H · P}` (`1`-init), flattens to `[..., d_inner]`, and returns `fp32` (matching `RMSNorm`'s behavior on `fp32` scan states before `F.silu(W_g(x))` and `W_out`).
+   `HeadRMSNorm(n_heads=H, head_dim=P, eps=1e-6)` is strictly shape-preserving on flattened tensors `[..., H · P] -> [..., H · P]` (avoiding the `(B, 1, P)` rank ambiguity between `[B, T=1, H·P]` and `[B, H=1, P]` when `H = 1`): internally it views the trailing dimension as `(H, P)`, computes RMS in `fp32` over `dim=-1` (`P`), flattens back to `[..., H · P]`, multiplies by a 1-D trainable gain `weight ∈ ℝ^{H · P}` (`1`-init), and casts back to the input dtype (`fp32` on scan outputs before `F.silu(W_g(x))` and `W_out`).
+
+Both `CfCV3` and `CfCDelta` expose `decay(x) -> λ [B, T, H]` in `fp32`, satisfying `Block.recurrent` (`hasattr(self.mixer, "decay")`) for `EvalAccumulator` and M1 §7.3's stability monitors.
 
 ### 5.2 Arm 1: Vector v0.3 CfC (`cfc_v3`) and `head_oscillator_scan`
 
@@ -186,7 +188,7 @@ Per-C-layer parameter formulas in `deluge/config.py`:
 
 ### 5.5 Configs, state, and `A0`/`G` path unchanged
 
-- **`deluge/config.py`:** Add `CfCV3Mixer` and `CfCDeltaMixer` to `MIXER_TYPES` (`"cfc_v3"`, `"cfc_delta"`). Both check `d_inner % n_decay_heads == 0`, `_check_decay_range(a_min, a_max)`, `conv_kernel >= 1`, and `period_max >= 2.0`. `CfCV3Mixer` checks `(d_inner // n_decay_heads) % 2 == 0`; `CfCDeltaMixer` checks `d_state >= 2` and `d_state % 2 == 0`. `ModelConfig.__post_init__` rejects non-empty `summary_sources` when `mixer` is `CfCV3Mixer` or `CfCDeltaMixer`.
+- **`deluge/config.py`:** Add `CfCV3Mixer` and `CfCDeltaMixer` to `MIXER_TYPES` (`"cfc_v3"`, `"cfc_delta"`), exposing `channels_per_decay_head`, `state_width` (`d_inner` for `CfCV3Mixer`, `d_inner * d_state` for `CfCDeltaMixer`), and `uses_delta` (`delta_aware`). Both validate `n_decay_heads >= 1`, `d_inner % n_decay_heads == 0`, `_check_decay_range(a_min, a_max)`, `conv_kernel >= 1`, and `2.0 <= period_max < math.inf`. `CfCV3Mixer` validates `d_inner >= 2 * n_decay_heads` and `(d_inner // n_decay_heads) % 2 == 0`; `CfCDeltaMixer` validates `d_inner >= n_decay_heads`, `d_state >= 2`, and `d_state % 2 == 0`. `ModelConfig.__post_init__` rejects non-empty `summary_sources` when `mixer` is `CfCV3Mixer` or `CfCDeltaMixer`.
 - **`MixerState` (`deluge/model/state.py`):** Fields `(h, conv_buf, gap)` are unchanged. For `CfCDelta`, `h` has shape `[B, H, P, d_state]` and `conv_buf` has shape `[B, k − 1, d_inner + 2·H·d_state]`.
 - **`Block` & `Model` (`deluge/model/block.py`, `deluge/model/model.py`):**
   - `Block._finish` computes `state.h.float().flatten(1).pow(2).mean(dim=-1).sqrt()` so 2-D vector states are bit-identical and 4-D matrix states reduce over `(H, P, d_state)`.
@@ -236,7 +238,7 @@ Fixed in `deluge/eval/m2_s2.py` and committed before any Stage 2 run starts. The
 2. Gains from 3-seed means (positive = beats the comparator, comparisons carry `EPS = 1e-12` so boundary values satisfy `≥`):
    - `d_V = mean(G) − mean(V)`
    - `d_M = mean(G) − mean(M)`
-   - `d_MV = mean(V) − mean(M) = d_M − d_V`
+   - `d_MV = mean(V) − mean(M)` (computed directly from `mean(V)` and `mean(M)` rather than `d_M − d_V` so `mean(G)` rounding cannot perturb `d_MV` by `±1 ulp` at `bar` boundaries)
 3. Qualification and step-up tests:
    - `V` helps iff `d_V ≥ bar − EPS`.
    - `M` helps iff `d_M ≥ bar − EPS`.
@@ -261,14 +263,14 @@ What the outcomes mean:
 - **Context curve (`K ∈ {0, 256, 512, 1024, 2048, 3584}`):** Loss on `[3584, 4096)` both on the full trained models (block 8 global) and with block 8 temporarily restricted to `window = 512` at eval time, isolating how much far-context signal the recurrent state carries when global attention's far lookup is masked off.
 - **Passkey and two-write key-overwrite probe:**
   1. Stage 1's single-passkey probe (`d ∈ {256, 1024, 2048, 3584}`).
-  2. A two-write overwrite probe placing an initial 5-digit assignment at distance `d_1` and an updated assignment to the same key at distance `d_2 < d_1` (`(d_1, d_2) ∈ {(384, 128), (1536, 256), (3072, 1024)}`, evaluated both full and with block 8 clamped to `W = 512`), reporting nats/digit gained for the *updated* value minus preference for the stale value—testing `Δ`-DeltaRule's targeted erasure directly.
+  2. A two-write overwrite probe placing an initial 5-digit assignment at distance `d_1` and an updated assignment to the same key at distance `d_2 < d_1` (`(d_1, d_2) ∈ {(384, 128), (1536, 256), (3072, 1024), (3584, 2048)}`, evaluated both full and with block 8 clamped to `W = 512`; `(3584, 2048)` puts both writes strictly beyond the 3-hop `3 × 512 = 1,536`-token stacked SWA cone), reporting `(gain_updated, gain_stale, gain_updated − gain_stale)` in nats/digit separately so amnesia (`0, 0`), linear superposition (`+c, +c`), and targeted `Δ`-DeltaRule erasure (`+c, 0`) are distinguishable.
 - **Gate and oscillator telemetry:** Per-layer decay memory `1 / (1 − a)` (median and longest head), write gate `β_t` mean / p95 / Pearson correlation with `a_t` across held-out tokens (measuring actual decay-write decoupling), and oscillator velocity `|γ_t|` mean / p95 plus learned bias drift `|tanh(b_ω)|`.
 
 ## 9. Verdict script and writeup
 
 - `deluge/eval/m2.py` stays untouched (`git diff 9323b7f -- deluge/eval/m2.py` empty).
 - `deluge/eval/m2_s2.py` defines `S2_GLOB = ("m2-a2-glob-s1", "m2-a2-glob-s2", "m2-a2-glob-s3")`, `S2_VEC = ("m2-s2-vec-s1", "m2-s2-vec-s2", "m2-s2-vec-s3")`, `S2_MAT = ("m2-s2-mat-s1", "m2-s2-mat-s2", "m2-s2-mat-s3")`, `ROLES` checking `(mixer, total_tokens, seed, summary_sources, global_layers)`, `s2_verdict(glob, vec, mat)`, and `render_s2(runs, verdict)` printing all values to 6 decimal places plus the boolean tests (`V helps (d_V >= bar)`, `M helps (d_M >= bar)`, `M beats V by bar (d_MV >= bar)`) and `**S2: <OUTCOME>.**`.
-- `scripts/m2_verdict.py` accepts `choices=("a2", "s2")`. `python scripts/m2_verdict.py s2` runs the same role, dataset, duplicate-run, and `platform_check` (against `m2-a2-glob-s1` session 1) checks as `a2`, and writes between `<!-- m2_verdict:s2 -->` and `<!-- /m2_verdict:s2 -->` in `docs/results/m2.md`.
+- `scripts/m2_verdict.py` accepts `choices=("a2", "s2")`. `platform_check` parameterises its baseline label (`"A0"` for `a2`, preserving character-identical `a2` output; `"G"` for `s2`, printing ``ran on G's (`m2-a2-glob-s1` session 1)``) and design reference string. `python scripts/m2_verdict.py s2` runs the same role, dataset, duplicate-run, and `platform_check` checks as `a2`, and writes between `<!-- m2_verdict:s2 -->` and `<!-- /m2_verdict:s2 -->` in `docs/results/m2.md`.
 - `docs/results/m2.md` appends a `## Stage 2: v0.3 recurrent core` section containing the `<!-- m2_verdict:s2 -->` block, followed after the batch by hand-written reading, reported measures, rehearsals, and caveats (including the `+0.151%` / `−0.213%` parameter offsets, unpaired init random streams across `G`/`V`/`M` due to added gate/key projections, 4k sequence length, and pure-PyTorch scan throughput vs. M3 Triton).
 
 ## 10. Spec and doc updates
@@ -285,7 +287,7 @@ What the outcomes mean:
   - Split-sequence continuation (`split ∈ {1, 37, 64, 99}`) for `cfc_v3` and `cfc_delta`, proving chunk-local phase resets and `MixerState` (`h`/`S` + fused `conv_buf`) continue a sequence seamlessly across arbitrary mid-chunk and chunk-edge boundaries.
   - Per-token equation match against standalone `by_hand` loops reading module weights directly.
   - Step-0 initialisation checks (`W_f = W_β = W_ω = W_g = 0`, `b_β` gives `β_0 = sqrt(1 − a_0²)`, `γ_0 = 0`, `h0 = 0` / `S0 = 0`, `DWConv` identity, non-zero step-0 gradients into `W_f, W_β, W_ω, b_ω`).
-  - **ADR-0001 check:** Autograd test asserting `∂(λ_t, β_t, γ_t) / ∂x_s == 0` for `s < t` (gates depend on current `x_t` only, never recurrent state `h_{t−1}` / `S_{t−1}`).
+  - **ADR-0001 check:** Autograd test on `perturbed(...)` weights (non-zero `W_f, W_β, W_ω`) asserting `∂(λ_t, β_t, γ_t) / ∂x_s == 0` for `s ≠ t` and `∂(λ_t, β_t, γ_t) / ∂state.h == 0` (gates depend on current `x_t` only, never recurrent state `h_{t−1}` / `S_{t−1}`).
   - `delta_aware=False` pins `Δ_t = 1` even when non-unit `delta` is passed.
 - **Assembled model & config (`tests/test_model.py`, `tests/test_config_invariants.py`, `tests/test_a0_identity.py`):**
   - Meta-device exact parameter count match (`sum(p.numel()) == cfg.params().total`) for `S2_cfc_v3` (`110,183,748`) and `S2_cfc_delta` (`109,783,716`), uniform-loss starting range, and residual output-projection depth scaling (`STD / sqrt(2 · n_blocks)`).
