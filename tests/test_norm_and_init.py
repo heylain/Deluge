@@ -68,6 +68,7 @@ def test_oscillator_frequencies_span_nyquist_to_period_max():
     assert theta[-1].item() == pytest.approx(2.0 * math.pi / 4096.0, rel=1e-6)
     # Strictly decreasing geometric ratios.
     ratios = theta[1:].double() / theta[:-1].double()
+    assert (ratios < 1).all()
     torch.testing.assert_close(ratios, ratios[0].expand_as(ratios), rtol=1e-5, atol=1e-6)
     single = oscillator_frequencies(4096.0, 1)
     assert single.shape == (1,) and single[0].item() == pytest.approx(math.pi, rel=1e-6)

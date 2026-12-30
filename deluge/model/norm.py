@@ -4,6 +4,9 @@ Spec 3 puts an RMSNorm on the recurrent state h before the gated readout, and
 spec 7 trains in bf16 (fp16 on Turing) with fp32 master weights. A norm whose
 reduction runs in the autocast dtype loses the thing it exists to measure, so
 the mean-square is accumulated in fp32 and the result cast back.
+
+HeadRMSNorm is the v0.3 readout norm (M2 stage 2 R8): one RMS per decay head,
+so a slow head carrying large writes cannot drown a fast head at readout.
 """
 
 import torch

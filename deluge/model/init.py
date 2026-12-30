@@ -11,6 +11,12 @@ its own is initialised exactly as it is inside the model.
           gradient through x.
   W_g     zero, with b_g = GATE_BIAS: the gate is SiLU(1.278) = 0.9995 at step
           0, with gradient 1.000 (design D7).
+  b_beta  v0.3 write gate (M2 stage 2 R8): logit(sqrt(1 - a_0^2)) per head,
+          with W_beta zero, so each head starts at Griffin's input scale for
+          its own decay, 0.045 ... 0.436 on dev's grid.
+  theta   v0.3 oscillator base frequencies (R7): a fixed geometric grid from
+          pi (Nyquist) down to 2 pi / period_max. With W_omega and b_omega
+          zero every oscillator starts at rotation 0, pure decay.
   convs   identity on the current-token tap, the spec's "centre tap" read
           causally. CfC's k4 and the gated conv's k3 alike, so A1 does not also
           compare init schemes.
