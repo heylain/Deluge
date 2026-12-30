@@ -1,0 +1,415 @@
+# Review package: 501e4ed..87b4a42
+
+## Commits
+87b4a42 train: in-run evals and final_eval.json as the completion marker
+
+## Files changed
+ deluge/train/loop.py |  49 +++++++++++++++++--
+ tests/test_resume.py | 134 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 179 insertions(+), 4 deletions(-)
+
+## Diff
+diff --git a/deluge/train/loop.py b/deluge/train/loop.py
+index d2360cb..0cd2b09 100644
+--- a/deluge/train/loop.py
++++ b/deluge/train/loop.py
+@@ -1,85 +1,105 @@
+ """The training driver: stepping, checkpoint cadence, deadlines, resume.
+ 
+ Deliberately knows nothing about torch. Everything specific to the model lives
+ behind `step_fn`, which is handed the micro-batches for one optimizer step and
+ returns a loss. What is left is the part that has to be exactly right for a run
+ to survive being killed -- step accounting, data position, when to save, when to
+-stop -- and it is testable, in full, on a machine with no GPU.
++evaluate, when to stop -- and it is testable, in full, on a machine with no GPU.
++
++Evaluation is injected the same way. eval_fn runs every eval_every_steps and is
++logged as an "eval" record; final_eval_fn runs once the budget is spent and is
++written to final_eval.json, the run's completion marker: with a final eval the
++run is complete only once that file exists, so a session killed during the
++final eval leaves a resumable run, and the next one runs only the eval.
+ """
+ 
+ import json
++import os
+ import signal
+ import time
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+ 
+ import numpy as np
+ 
+ from .checkpoint import Checkpointer, seed_everything
+ from .config import TrainConfig
+ 
+ Batch = Tuple[np.ndarray, np.ndarray]
+ # A step returns its loss, or a dict carrying "loss" plus any extra terms worth
+ # logging separately -- spec 7's objective is L_ce + 0.3 L_mtp + 0.01 L_mod_pred,
+ # and a run that only records the sum cannot tell which term moved.
+ StepFn = Callable[[List[Batch], float], Union[float, Dict[str, float]]]
++# An eval returns the fields of its record: losses, position buckets, monitors.
++EvalFn = Callable[[], Dict[str, Any]]
++
++FINAL_EVAL = "final_eval.json"
+ 
+ 
+ class ResumeMismatch(RuntimeError):
+     """A checkpoint was written under a config this run cannot continue."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Outcome:
+     step: int
+     tokens_seen: int
+     complete: bool
+     reason: str                      # "complete" | "deadline" | "signal"
+     checkpoint: Optional[Path]
+ 
+     @property
+     def exit_code(self) -> int:
+-        """0 when the budget is spent, 2 when the run is merely interrupted.
++        """0 when the run is complete -- the budget spent and, with a held-out
++        set, final_eval.json written -- and 2 when it is merely interrupted.
+ 
+         A notebook reads this to decide whether to queue another session, so the
+         two cases must not share an exit code.
+         """
+         return 0 if self.complete else 2
+ 
+ 
+ class TrainLoop:
+     def __init__(
+         self,
+         cfg: TrainConfig,
+         stream,
+         checkpointer: Checkpointer,
+         stateful: Dict[str, Any],
+         step_fn: StepFn,
+         meta: Optional[Dict[str, Any]] = None,
+         clock: Callable[[], float] = time.monotonic,
+         log_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
++        eval_fn: Optional[EvalFn] = None,
++        final_eval_fn: Optional[EvalFn] = None,
+     ):
+         self.cfg = cfg
+         self.stream = stream
+         self.checkpointer = checkpointer
+         self.stateful = stateful
+         self.step_fn = step_fn
+         self.meta = dict(meta or {})
+         self.clock = clock
+         self.log_fn = log_fn or (lambda record: None)
++        self.eval_fn = eval_fn
++        self.final_eval_fn = final_eval_fn
+         self.step = 0
+         self._stop_reason: Optional[str] = None
+ 
+     # ---- accounting ------------------------------------------------------ #
+ 
++    @property
++    def final_eval_path(self) -> Path:
++        return self.checkpointer.out_dir / FINAL_EVAL
++
+     @property
+     def tokens_seen(self) -> int:
+         """Derived from step, never stored: two counters would drift apart."""
+         return self.step * self.cfg.global_batch_tokens
+ 
+     def batches_for_step(self, step: int) -> List[Batch]:
+         """Split one optimizer step's sequences into micro-batches, in order."""
+         indices = self.stream.indices_for_step(step, self.cfg.sequences_per_step)
+         size = self.cfg.micro_batch
+         return [self.stream.batch(indices[i * size : (i + 1) * size])
+@@ -173,50 +193,73 @@ class TrainLoop:
+                 self.log_fn({
+                     "event": "step", "step": self.step, "loss": loss, "lr": lr,
+                     **metrics,
+                     "tokens_seen": self.tokens_seen,
+                     "seconds": round(last_step_seconds, 3),
+                     "tokens_per_second": round(
+                         cfg.global_batch_tokens / last_step_seconds, 1)
+                     if last_step_seconds > 0 else None,
+                 })
+ 
++                if (self.eval_fn is not None and cfg.eval_every_steps is not None
++                        and self.step % cfg.eval_every_steps == 0):
++                    # Before the save, not after: a kill during the eval then
++                    # resumes from the previous checkpoint and runs it again,
++                    # instead of resuming past this step and never logging it.
++                    self.log_fn({"event": "eval", "step": self.step,
++                                 "tokens_seen": self.tokens_seen, **self.eval_fn()})
+                 if self.step % cfg.checkpoint_every_steps == 0:
+                     self._save()
+                     last_saved = self.step
+         finally:
+             self._restore_signal_handlers(previous_handlers)
+ 
+         # Always leave a checkpoint at the stopping point, or the session's
+         # remaining work since the last cadence save is lost.
+         path = self._save() if self.step != last_saved else self._latest_path()
+-        complete = self.step >= cfg.total_steps
++        spent = self.step >= cfg.total_steps
++        if spent and self.final_eval_fn is not None and not self.final_eval_path.exists():
++            # After the save, so a kill here costs only the eval: the next
++            # session resumes at total_steps and comes straight back to it.
++            record = {"step": self.step, "tokens_seen": self.tokens_seen,
++                      **self.final_eval_fn()}
++            write_json_atomic(self.final_eval_path, record)
++            self.log_fn({"event": "final_eval", **record})
++        complete = spent and (self.final_eval_fn is None or self.final_eval_path.exists())
+         outcome = Outcome(step=self.step, tokens_seen=self.tokens_seen,
+                           complete=complete,
+                           reason="complete" if complete else reason,
+                           checkpoint=path)
+         self.log_fn({"event": "stop", "step": outcome.step,
+                      "reason": outcome.reason, "complete": outcome.complete,
+                      "checkpoint": str(path) if path else None,
+                      "elapsed_seconds": round(self.clock() - started, 1)})
+         return outcome
+ 
+     def _save(self) -> Path:
+         return self.checkpointer.save(
+             self.step, self.stateful,
+             {**self.meta, "tokens_seen": self.tokens_seen})
+ 
+     def _latest_path(self) -> Optional[Path]:
+         found = self.checkpointer.candidates()
+         return found[0][1] if found else None
+ 
+ 
++def write_json_atomic(path: Path, record: Dict[str, Any]) -> None:
++    """Temp file, then os.replace: final_eval.json marks the run complete, so a
++    kill mid-write must leave no file rather than half of one."""
++    tmp = path.with_name(f".{path.name}.tmp")
++    tmp.write_text(json.dumps(record, indent=2) + "\n")
++    os.replace(tmp, path)
++
++
+ def jsonl_logger(path: Path, echo: bool = True) -> Callable[[Dict[str, Any]], None]:
+     """Append-mode run log. Appends, so a resumed session extends one file."""
+     path.parent.mkdir(parents=True, exist_ok=True)
+ 
+     def log(record: Dict[str, Any]) -> None:
+         record = {"t": round(time.time(), 3), **record}
+         with open(path, "a") as handle:
+             handle.write(json.dumps(record) + "\n")
+         if echo and record.get("event") != "step":
+             print(f"[train] {record}")
+diff --git a/tests/test_resume.py b/tests/test_resume.py
+index 06a744e..4f2869b 100644
+--- a/tests/test_resume.py
++++ b/tests/test_resume.py
+@@ -6,20 +6,21 @@ reason the harness exists -- a run split over three Kaggle sessions has to be
+ the same run, not three runs stitched together.
+ 
+ The model here is a numpy stub, on purpose. Everything the property depends on
+ (data position, RNG, optimizer state, LR schedule, step accounting) lives in
+ the harness, so the property is provable without torch, without a GPU, and in
+ under a second. tests/test_torch_backend.py checks the much smaller claim that
+ torch objects plug into the same sockets.
+ """
+ 
+ import dataclasses
++import json
+ from pathlib import Path
+ 
+ import numpy as np
+ import pytest
+ 
+ from deluge.data import TokenStream
+ from deluge.train.checkpoint import Checkpointer
+ from deluge.train.config import TrainConfig
+ from deluge.train.loop import ResumeMismatch, TrainLoop
+ 
+@@ -100,34 +101,36 @@ def make_step_fn(model, optimizer, clock, losses, seconds_per_step=1.0):
+         grad += 0.01 * np.random.randn(WIDTH)
+         optimizer.m[:] = 0.9 * optimizer.m + grad
+         model.w -= lr * optimizer.m
+         loss = float(np.abs(model.w).sum())
+         losses.append((lr, loss))
+         return loss
+ 
+     return step_fn
+ 
+ 
+-def build(tmp_path: Path, cfg: TrainConfig, clock=None, corpus_seed=0):
++def build(tmp_path: Path, cfg: TrainConfig, clock=None, corpus_seed=0, **evals):
++    """evals: eval_fn and final_eval_fn, passed through to the loop."""
+     clock = clock or FakeClock()
+     model, optimizer, losses = StubModel(), StubOptimizer(), []
+     tokens = np.random.default_rng(corpus_seed).integers(
+         0, 32000, size=20_000, dtype=np.uint16)
+     stream = TokenStream(tokens, cfg.seq_len, cfg.seed)
+     loop = TrainLoop(
+         cfg=cfg,
+         stream=stream,
+         checkpointer=Checkpointer(tmp_path, keep_last=cfg.keep_last),
+         stateful={"model": model, "optimizer": optimizer},
+         step_fn=make_step_fn(model, optimizer, clock, losses),
+         meta={"train_fingerprint": cfg.fingerprint, "model_fingerprint": "stub"},
+         clock=clock,
++        **evals,
+     )
+     return loop, model, optimizer, losses, clock
+ 
+ 
+ # --------------------------------------------------------------------------- #
+ # The central property
+ # --------------------------------------------------------------------------- #
+ 
+ def test_resuming_a_killed_run_is_bit_identical_to_never_stopping(tmp_path):
+     cfg = TrainConfig(**BUDGET)
+@@ -287,10 +290,139 @@ def test_extra_loss_terms_are_logged_alongside_the_total(tmp_path):
+     assert steps[0]["loss"] == 1.0
+     assert steps[0]["ce"] == 0.9 and steps[0]["mtp"] == 0.1
+ 
+ 
+ def test_a_step_that_reports_no_loss_fails_loudly(tmp_path):
+     cfg = TrainConfig(**BUDGET)
+     loop, *_ = build(tmp_path / "noloss", cfg)
+     loop.step_fn = lambda batches, lr: {"ce": 0.5}
+     with pytest.raises(KeyError, match="without a 'loss' key"):
+         loop.run()
++
++
++# --------------------------------------------------------------------------- #
++# Held-out evals (M1 design 7.1)
++# --------------------------------------------------------------------------- #
++
++class Counter:
++    """Checkpointed state that counts steps, like the trainer's SkipCounter."""
++
++    def __init__(self):
++        self.count = 0
++
++    def state_dict(self):
++        return {"count": self.count}
++
++    def load_state_dict(self, state):
++        self.count = state["count"]
++
++
++def test_evals_move_neither_the_step_count_nor_the_data_position(tmp_path):
++    cfg = TrainConfig(**BUDGET)
++    every_step = dataclasses.replace(cfg, eval_every_tokens=cfg.global_batch_tokens)
++    plain, model_a, _, losses_a, _ = build(tmp_path / "plain", cfg)
++    plain.run()
++
++    calls = []
++    evaluated, model_b, _, losses_b, _ = build(
++        tmp_path / "evals", every_step,
++        eval_fn=lambda: calls.append(1) or {"subset_loss": 1.0})
++    records = []
++    evaluated.log_fn = records.append
++    evaluated.run()
++
++    assert losses_a == losses_b and np.array_equal(model_a.w, model_b.w)
++    assert len(calls) == cfg.total_steps
++    evals = [r for r in records if r["event"] == "eval"]
++    assert [r["step"] for r in evals] == list(range(1, cfg.total_steps + 1))
++    assert evals[0]["subset_loss"] == 1.0 and evals[0]["tokens_seen"] == cfg.global_batch_tokens
++
++
++def test_an_eval_due_with_a_checkpoint_runs_before_the_save(tmp_path):
++    # A kill during the eval then resumes from the previous checkpoint and
++    # reruns the eval, rather than resuming past it.
++    cfg = dataclasses.replace(TrainConfig(**BUDGET),
++                              eval_every_tokens=BUDGET["checkpoint_every_tokens"])
++    events = []
++    loop, *_ = build(tmp_path / "order", cfg,
++                     eval_fn=lambda: events.append(("eval", loop.step)) or {})
++    save = loop.checkpointer.save
++    loop.checkpointer.save = lambda step, *a: events.append(("save", step)) or save(step, *a)
++    loop.run()
++    assert events.index(("eval", 4)) < events.index(("save", 4))
++
++
++def test_the_final_eval_is_the_completion_marker(tmp_path):
++    cfg = TrainConfig(**BUDGET)
++    loop, *_ = build(tmp_path / "final", cfg, final_eval_fn=lambda: {"full_loss": 2.5})
++    outcome = loop.run()
++    assert outcome.complete and outcome.exit_code == 0
++    record = json.loads(loop.final_eval_path.read_text())
++    assert record == {"step": 20, "tokens_seen": 20 * cfg.global_batch_tokens,
++                      "full_loss": 2.5}
++    assert not list(loop.final_eval_path.parent.glob(".*.tmp"))
++
++
++def test_a_resume_with_the_budget_spent_runs_only_the_final_eval(tmp_path):
++    # Review focus: a session killed during the final eval. The checkpoint at
++    # total_steps exists; final_eval.json does not.
++    cfg = TrainConfig(**BUDGET)
++
++    def killed():
++        raise KeyboardInterrupt("Kaggle stopped the session")
++
++    first, *_ = build(tmp_path / "k", cfg, final_eval_fn=killed)
++    with pytest.raises(KeyboardInterrupt):
++        first.run()
++    assert not first.final_eval_path.exists()
++
++    calls = []
++    second, _, _, losses, _ = build(tmp_path / "k", cfg,
++                                    final_eval_fn=lambda: calls.append(1) or {})
++    outcome = second.run()
++    assert losses == [] and calls == [1]
++    assert outcome.complete and outcome.exit_code == 0
++
++
++def test_an_interrupted_run_runs_no_final_eval(tmp_path):
++    cfg = dataclasses.replace(TrainConfig(**BUDGET), deadline_minutes=10 / 60)
++    calls = []
++    loop, *_ = build(tmp_path / "i", cfg, final_eval_fn=lambda: calls.append(1) or {})
++    assert loop.run().exit_code == 2
++    assert calls == [] and not loop.final_eval_path.exists()
++
++
++def test_without_a_final_eval_the_spent_budget_completes_the_run(tmp_path):
++    # Synthetic data and the chain's smoke runs have no heldout.bin: they must
++    # still finish, or the chain would resume them forever.
++    loop, *_ = build(tmp_path / "s", TrainConfig(**BUDGET))
++    assert loop.run().exit_code == 0
++    assert not loop.final_eval_path.exists()
++
++
++def test_checkpointed_counts_are_not_recounted_after_a_kill(tmp_path):
++    # The fp16 skip count is checkpointed (deluge/train/monitors.py): steps
++    # replayed after a kill must not be counted twice.
++    cfg = TrainConfig(**BUDGET)
++
++    def make(directory, die_at=None):
++        counter, calls = Counter(), []
++        loop, *_ = build(directory, cfg)
++        loop.stateful["counter"] = counter
++        inner = loop.step_fn
++
++        def step_fn(batches, lr):
++            calls.append(1)
++            if len(calls) == die_at:
++                raise KeyboardInterrupt("killed mid-step")
++            counter.count += 1
++            return inner(batches, lr)
++
++        loop.step_fn = step_fn
++        return loop, counter
++
++    killed, _ = make(tmp_path / "c", die_at=10)      # checkpoints at 4 and 8
++    with pytest.raises(KeyboardInterrupt):
++        killed.run()
++    resumed, counter = make(tmp_path / "c")
++    resumed.run()
++    assert counter.count == cfg.total_steps
+
+## Full commit messages
+87b4a42
+train: in-run evals and final_eval.json as the completion marker
+
+eval_fn runs every eval_every_steps, before a checkpoint due at the same
+step. With a final_eval_fn the run completes only once final_eval.json
+is written, atomically, so a session killed during the final eval
+leaves a run whose next session runs only the eval.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

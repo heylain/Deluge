@@ -1,0 +1,251 @@
+# Review package: 4b26118..3eb5727
+
+## Commits
+3eb5727 vast: HF scratch store on a Storage Bucket
+
+## Files changed
+ deluge/vast/scratch.py     |  88 ++++++++++++++++++++++++++++
+ tests/test_vast_scratch.py | 140 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 228 insertions(+)
+
+## Diff
+diff --git a/deluge/vast/scratch.py b/deluge/vast/scratch.py
+new file mode 100644
+index 0000000..ee781e2
+--- /dev/null
++++ b/deluge/vast/scratch.py
+@@ -0,0 +1,88 @@
++"""The scratch store: one folder per run in a private HF Storage Bucket.
++
++Instances write checkpoints, log.jsonl and session.json here; the watcher reads
++session.json, and export fetches from it and deletes the folder. A bucket is
++not versioned, so an overwrite or a delete frees storage at once. Each call
++below is a single request; there are no commits.
++"""
++
++import json
++import re
++import tempfile
++from pathlib import Path
++from typing import List, Optional
++
++CHECKPOINT = re.compile(r"step-(\d{9})\.pt")
++SESSION = "session.json"
++
++
++class Scratch:
++    def __init__(self, bucket: str, api):
++        self.bucket = bucket
++        self.api = api
++
++    def _files(self, name: str) -> List[str]:
++        """Paths of the files under `<name>/`, relative to it."""
++        prefix = f"{name}/"
++        entries = self.api.list_bucket_tree(self.bucket, prefix=prefix, recursive=True)
++        return [e.path[len(prefix):] for e in entries
++                if e.type == "file" and e.path.startswith(prefix)]
++
++    def upload(self, name: str, files: List[Path]) -> None:
++        """Add the files flat under `<name>/`, then drop superseded checkpoints.
++
++        The delete runs only once the add has returned, so a failure in between
++        leaves two checkpoints, never none.
++        """
++        files = [Path(f) for f in files]
++        self.api.batch_bucket_files(
++            self.bucket, add=[(f, f"{name}/{f.name}") for f in files])
++        kept = {f.name for f in files if CHECKPOINT.fullmatch(f.name)}
++        if not kept:
++            return
++        stale = [f"{name}/{rel}" for rel in self._files(name)
++                 if CHECKPOINT.fullmatch(rel) and rel not in kept]
++        if stale:
++            self.api.batch_bucket_files(self.bucket, delete=stale)
++
++    def session(self, name: str) -> Optional[dict]:
++        """`<name>/session.json`, or None if absent or not a JSON object."""
++        if SESSION not in self._files(name):
++            return None
++        with tempfile.TemporaryDirectory() as tmp:
++            local = Path(tmp) / SESSION
++            self.api.download_bucket_files(
++                self.bucket, files=[(f"{name}/{SESSION}", local)],
++                raise_on_missing_files=True)
++            try:
++                data = json.loads(local.read_text())
++            except ValueError:
++                return None
++        return data if isinstance(data, dict) else None
++
++    def fetch(self, name: str, dest: Path, pattern: str) -> List[Path]:
++        """Download files whose path under `<name>/` re.search()es the pattern.
++
++        Written to dest at that relative path. Nothing matching is not an
++        error, as with KaggleCLI.fetch_output.
++        """
++        dest = Path(dest)
++        wanted = [rel for rel in self._files(name) if re.search(pattern, rel)]
++        pairs = [(f"{name}/{rel}", dest / rel) for rel in wanted]
++        for _, local in pairs:
++            local.parent.mkdir(parents=True, exist_ok=True)
++        if pairs:
++            self.api.download_bucket_files(
++                self.bucket, files=pairs, raise_on_missing_files=True)
++        return [local for _, local in pairs]
++
++    def newest_checkpoint(self, name: str) -> Optional[str]:
++        """File name of the highest-step checkpoint, e.g. step-000000040.pt."""
++        steps = {int(m.group(1)): rel for rel in self._files(name)
++                 if (m := CHECKPOINT.fullmatch(rel))}
++        return steps[max(steps)] if steps else None
++
++    def delete_run(self, name: str) -> None:
++        paths = [f"{name}/{rel}" for rel in self._files(name)]
++        if paths:
++            self.api.batch_bucket_files(self.bucket, delete=paths)
+diff --git a/tests/test_vast_scratch.py b/tests/test_vast_scratch.py
+new file mode 100644
+index 0000000..6d890ad
+--- /dev/null
++++ b/tests/test_vast_scratch.py
+@@ -0,0 +1,140 @@
++"""The HF scratch store, against a fake HfApi holding a bucket in a dict: no network."""
++
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from deluge.vast.scratch import Scratch
++
++BUCKET = "HeyLain/deluge-scratch"
++
++
++class FakeApi:
++    """The three bucket methods of huggingface_hub 1.33.0, over a dict."""
++
++    def __init__(self):
++        self.files = {}     # remote path -> bytes
++        self.calls = []     # (method, detail), in order
++        self.fail_add = None
++
++    def batch_bucket_files(self, bucket_id, *, add=None, copy=None, delete=None, token=None):
++        assert bucket_id == BUCKET
++        if add is not None:
++            self.calls.append(("add", [remote for _, remote in add]))
++            if self.fail_add:
++                raise self.fail_add
++            for src, remote in add:
++                self.files[remote] = src if isinstance(src, bytes) else Path(src).read_bytes()
++        if delete is not None:
++            self.calls.append(("delete", list(delete)))
++            for remote in delete:
++                del self.files[remote]
++
++    def list_bucket_tree(self, bucket_id, prefix=None, *, recursive=None, token=None):
++        assert bucket_id == BUCKET and recursive
++        for path in sorted(self.files):
++            if path.startswith(prefix or ""):
++                yield SimpleNamespace(type="file", path=path)
++
++    def download_bucket_files(self, bucket_id, files, *, raise_on_missing_files=False, token=None):
++        assert bucket_id == BUCKET and raise_on_missing_files
++        for remote, local in files:
++            Path(local).write_bytes(self.files[remote])
++
++
++@pytest.fixture
++def api():
++    return FakeApi()
++
++
++@pytest.fixture
++def scratch(api):
++    return Scratch(BUCKET, api)
++
++
++def local(tmp_path, name, content=b"x"):
++    path = tmp_path / name
++    path.write_bytes(content)
++    return path
++
++
++def test_upload_then_deletes_superseded_checkpoint(tmp_path, api, scratch):
++    scratch.upload("run-a", [local(tmp_path, "step-000000020.pt"), local(tmp_path, "log.jsonl")])
++    scratch.upload("run-a", [local(tmp_path, "step-000000040.pt")])
++    assert sorted(api.files) == ["run-a/log.jsonl", "run-a/step-000000040.pt"]
++    methods = [m for m, _ in api.calls]
++    assert methods == ["add", "add", "delete"]
++    assert api.calls[-1] == ("delete", ["run-a/step-000000020.pt"])
++
++
++def test_failed_add_deletes_nothing(tmp_path, api, scratch):
++    scratch.upload("run-a", [local(tmp_path, "step-000000020.pt")])
++    api.fail_add = RuntimeError("503")
++    with pytest.raises(RuntimeError, match="503"):
++        scratch.upload("run-a", [local(tmp_path, "step-000000040.pt")])
++    assert [m for m, _ in api.calls] == ["add", "add"]
++    assert "run-a/step-000000020.pt" in api.files
++
++
++def test_upload_without_checkpoint_makes_no_delete(tmp_path, api, scratch):
++    scratch.upload("run-a", [local(tmp_path, "session.json")])
++    assert api.calls == [("add", ["run-a/session.json"])]
++
++
++def test_upload_never_touches_other_runs(tmp_path, api, scratch):
++    scratch.upload("ab", [local(tmp_path, "step-000000020.pt")])
++    scratch.upload("a", [local(tmp_path, "step-000000020.pt")])
++    scratch.upload("a", [local(tmp_path, "step-000000040.pt")])
++    assert sorted(api.files) == ["a/step-000000040.pt", "ab/step-000000020.pt"]
++
++
++def test_session_none_when_missing_or_corrupt(api, scratch):
++    assert scratch.session("run-a") is None
++    api.files["run-a/session.json"] = b"{not json"
++    assert scratch.session("run-a") is None
++    api.files["run-a/session.json"] = b"[1, 2]"
++    assert scratch.session("run-a") is None
++    api.files["run-a/session.json"] = b'{"instance_id": 7}'
++    assert scratch.session("run-a") == {"instance_id": 7}
++
++
++def test_session_propagates_other_errors(api, scratch):
++    def boom(*a, **k):
++        raise ConnectionError("down")
++    api.download_bucket_files = boom
++    api.files["run-a/session.json"] = b"{}"
++    with pytest.raises(ConnectionError):
++        scratch.session("run-a")
++
++
++def test_fetch_matches_like_kaggle_output(tmp_path, api, scratch):
++    api.files.update({
++        "run-a/step-000000040.pt": b"ckpt",
++        "run-a/log.jsonl": b"log",
++        "run-a/final_eval.json": b"{}",
++        "run-a/sub/log.jsonl": b"nested",
++        "ab/log.jsonl": b"other run",
++    })
++    dest = tmp_path / "out"
++    got = scratch.fetch("run-a", dest, r"(^|/)(final_eval\.json|log\.jsonl)$")
++    assert sorted(got) == [dest / "final_eval.json", dest / "log.jsonl", dest / "sub" / "log.jsonl"]
++    assert (dest / "sub" / "log.jsonl").read_bytes() == b"nested"
++    assert not (dest / "step-000000040.pt").exists()
++    assert scratch.fetch("run-a", dest, r"nomatch") == []
++
++
++def test_newest_checkpoint_orders_by_step(api, scratch):
++    assert scratch.newest_checkpoint("run-a") is None
++    for step in ("000000040", "000000200", "000000100"):
++        api.files[f"run-a/step-{step}.pt"] = b""
++    api.files["run-a/log.jsonl"] = b""
++    api.files["ab/step-000000900.pt"] = b""
++    assert scratch.newest_checkpoint("run-a") == "step-000000200.pt"
++
++
++def test_delete_run_removes_only_that_folder(api, scratch):
++    api.files.update({"a/log.jsonl": b"", "a/step-000000020.pt": b"", "ab/log.jsonl": b""})
++    scratch.delete_run("a")
++    assert sorted(api.files) == ["ab/log.jsonl"]
++    scratch.delete_run("a")     # already empty: no error

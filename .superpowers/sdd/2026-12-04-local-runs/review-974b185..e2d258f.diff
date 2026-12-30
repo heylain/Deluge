@@ -1,0 +1,473 @@
+# Review package: 974b185..HEAD
+
+## Commits
+e2d258f local: one SIGTERM per trainer; a stale git lock is cleared
+
+## Files changed
+ deluge/local/process.py              | 26 ++++++++++++++++------
+ deluge/local/repo.py                 | 13 +++++++++++
+ tests/fixtures/local_fake_trainer.py |  6 ++++-
+ tests/test_local_process.py          | 11 +++++++++
+ tests/test_local_repo.py             | 33 ++++++++++++++++++++++++++-
+ tests/test_local_runner.py           | 43 ++++++++++++++++++++++++++++++------
+ 6 files changed, 116 insertions(+), 16 deletions(-)
+
+## Diff
+diff --git a/deluge/local/process.py b/deluge/local/process.py
+index 6f379df..fe8af70 100644
+--- a/deluge/local/process.py
++++ b/deluge/local/process.py
+@@ -1,19 +1,20 @@
+ """One local training session: the trainer, and a sleep block held apart from it.
+ 
+ The trainer is never wrapped in systemd-inhibit: on SIGTERM systemd-inhibit
+ exits at once while its child is still saving. The block is a separate holder
+ process (`systemd-inhibit ... sleep infinity`) ended after the trainer exits.
+ """
+ import os
+ import signal
+ import subprocess
++import threading
+ from pathlib import Path
+ from typing import Dict, List, Optional
+ 
+ from deluge.chain.session import train_command as _chain_train_command
+ 
+ 
+ def train_command(entry: Dict, worktree: Path, data: Path, out_dir: Path) -> List[str]:
+     cmd = _chain_train_command({**entry, "accelerator": "gpu"}, data, out_dir, 1, worktree)
+     return cmd + ["--micro-batch", str(entry["micro_batch"]), "--deadline-minutes", "0"]
+ 
+@@ -23,20 +24,21 @@ class TrainProcess:
+                  inhibit: bool = True):
+         self.cmd = cmd
+         self.cwd = cwd
+         self.log_path = log_path
+         self.why = why
+         self.inhibit = inhibit
+         self.inhibited = False
+         self.trainer: Optional[subprocess.Popen] = None
+         self.holder: Optional[subprocess.Popen] = None
+         self._log = None
++        self._signalled = threading.Lock()  # taken by the one SIGTERM, never released
+ 
+     def start(self) -> None:
+         # the log first: if it cannot be opened, no holder exists to leak
+         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+         self._log = open(self.log_path, "ab")
+         try:
+             if self.inhibit:
+                 self._start_holder()
+             self.trainer = subprocess.Popen(
+                 self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
+@@ -61,27 +63,37 @@ class TrainProcess:
+             self.holder.wait(timeout=0.3)       # exiting at once means it failed
+         except subprocess.TimeoutExpired:
+             self.inhibited = True
+         else:
+             self.holder = None
+ 
+     def poll(self) -> Optional[int]:
+         return None if self.trainer is None else self.trainer.poll()
+ 
+     def stop(self) -> None:
+-        """SIGTERM to the trainer's pid only: its own handler saves, and a group
+-        signal could kill helpers (ptxas during Triton JIT) mid-save."""
+-        if self.trainer is not None and self.trainer.poll() is None:
+-            try:
+-                self.trainer.send_signal(signal.SIGTERM)
+-            except ProcessLookupError:
+-                pass
++        """SIGTERM to the trainer's pid only, and at most once.
++
++        Its pid only: its own handler saves, and a group signal could kill
++        helpers (ptxas during Triton JIT) mid-save. Once only: deluge.train puts
++        back the default SIGTERM action before its stop-point save, so a second
++        one would kill it mid-save. The once-check is a non-blocking acquire, a
++        single call, so a signal handler calling stop() while the loop is inside
++        stop() still sends one SIGTERM.
++        """
++        if self.trainer is None or self.trainer.poll() is not None:
++            return
++        if not self._signalled.acquire(blocking=False):
++            return
++        try:
++            self.trainer.send_signal(signal.SIGTERM)
++        except ProcessLookupError:
++            pass
+ 
+     def wait(self) -> int:
+         code = self.trainer.wait()
+         try:
+             os.killpg(self.trainer.pid, signal.SIGTERM)     # what is left of its group
+         except (ProcessLookupError, PermissionError):
+             pass
+         self._end_holder()
+         if self._log is not None:
+             self._log.close()
+diff --git a/deluge/local/repo.py b/deluge/local/repo.py
+index 13652a4..0e48fa1 100644
+--- a/deluge/local/repo.py
++++ b/deluge/local/repo.py
+@@ -47,21 +47,33 @@ class Clone:
+         r = self._git("pull", "--rebase", "--quiet", "origin", "master")
+         # `rebase --abort` succeeds only when a rebase stopped, i.e. a conflict.
+         stopped = r.returncode != 0 and self._git("rebase", "--abort").returncode == 0
+         if self._unmerged():
+             self._git("reset", "--hard", "HEAD")
+             return "conflict"
+         if stopped:
+             return "conflict"
+         return "ok" if r.returncode == 0 else "fail"
+ 
++    def _clear_stale_lock(self) -> None:
++        """A git call killed at TIMEOUT can leave .git/index.lock, and every later
++        index-touching call (stash, add, commit, reset, rebase) would fail. Clone
++        runs git one call at a time, so a lock older than TIMEOUT is stale."""
++        lock = self.path / ".git" / "index.lock"
++        try:
++            if time.time() - lock.stat().st_mtime > TIMEOUT:
++                lock.unlink()
++        except OSError:                 # none there, or gone already
++            pass
++
+     def pull(self) -> bool:
++        self._clear_stale_lock()
+         return self._pull() == "ok"
+ 
+     def head(self) -> str:
+         return self._git("rev-parse", "HEAD").stdout.strip()
+ 
+     def read_state(self) -> State:
+         f = self.path / STATE
+         try:
+             data = json.loads(f.read_text())
+         except (OSError, ValueError):
+@@ -94,20 +106,21 @@ class Clone:
+             return False
+         # -f: the file is ours even if a .gitignore rule would match it.
+         if self._git("add", "-f", "--", path).returncode == 0:
+             changed = self._git("diff", "--cached", "--quiet", "HEAD", "--", path)
+             if changed.returncode == 1:
+                 self._git("commit", "--quiet", "-m", f"local: {message}", "--", path)
+         return True
+ 
+     def push_state(self, state: State, message: str) -> bool:
+         text = json.dumps(state, indent=2) + "\n"
++        self._clear_stale_lock()
+         if not self._commit_state(text, message):
+             return False
+         for attempt in range(1, ROUNDS + 1):
+             pulled = self._pull()
+             if pulled == "ok" and self._git("push", "--quiet", "origin",
+                                             "HEAD:master").returncode == 0:
+                 return True
+             if pulled == "conflict":
+                 # The runner's state wins; earlier unpushed state commits are
+                 # superseded snapshots, so drop them and commit the current one.
+diff --git a/tests/fixtures/local_fake_trainer.py b/tests/fixtures/local_fake_trainer.py
+index c578876..7a01e79 100644
+--- a/tests/fixtures/local_fake_trainer.py
++++ b/tests/fixtures/local_fake_trainer.py
+@@ -1,22 +1,26 @@
+ """Stands in for deluge.train: sleeps until SIGTERM, "saves", exits 2.
+ 
+ Usage: local_fake_trainer.py DIR [crash]. Touches DIR/ready once its handler
+-is installed and DIR/saved after the "save"; "crash" exits 1 at once.
++is installed, DIR/saving once it has put back the default SIGTERM action (as
++deluge.train does before its stop-point save, so a second SIGTERM kills it
++mid-save), and DIR/saved after the "save"; "crash" exits 1 at once.
+ """
+ import signal
+ import sys
+ import time
+ from pathlib import Path
+ 
+ out = Path(sys.argv[1])
+ if len(sys.argv) > 2 and sys.argv[2] == "crash":
+     sys.exit(1)
+ 
+ stopping = []
+ signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
+ (out / "ready").touch()
+ while not stopping:
+     time.sleep(0.05)
++signal.signal(signal.SIGTERM, signal.SIG_DFL)
++(out / "saving").touch()
+ time.sleep(1)
+ (out / "saved").touch()
+ sys.exit(2)
+diff --git a/tests/test_local_process.py b/tests/test_local_process.py
+index 5b5478f..c70a9d9 100644
+--- a/tests/test_local_process.py
++++ b/tests/test_local_process.py
+@@ -55,20 +55,31 @@ def test_stop_waits_for_the_trainer_to_save(procs, tmp_path):
+     p.start()
+     wait_for(tmp_path / "ready")
+     assert p.poll() is None
+     p.stop()
+     p.stop()
+     assert p.wait() == 2
+     assert (tmp_path / "saved").exists()
+     p.stop()                      # safe after exit
+ 
+ 
++def test_a_second_stop_sends_no_second_sigterm(procs, tmp_path):
++    p = make(procs, tmp_path, inhibit=False)
++    p.start()
++    wait_for(tmp_path / "ready")
++    p.stop()
++    wait_for(tmp_path / "saving")     # default SIGTERM back: a second one would kill it
++    p.stop()
++    assert p.wait() == 2
++    assert (tmp_path / "saved").exists()
++
++
+ @pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
+ def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
+     p = make(procs, tmp_path)
+     p.start()
+     wait_for(tmp_path / "ready")
+     assert p.inhibited
+     assert held(p)
+     pgid = p.holder.pid
+     p.stop()
+     assert p.wait() == 2
+diff --git a/tests/test_local_repo.py b/tests/test_local_repo.py
+index 7343632..a770567 100644
+--- a/tests/test_local_repo.py
++++ b/tests/test_local_repo.py
+@@ -1,17 +1,19 @@
+ import json
++import os
+ import subprocess
++import time
+ 
+ import pytest
+ 
+ from deluge.local import STATE
+-from deluge.local.repo import Clone
++from deluge.local.repo import TIMEOUT, Clone
+ from deluge.local.step import initial_state
+ 
+ 
+ def git(cwd, *args):
+     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                           text=True).stdout.strip()
+ 
+ 
+ def _identify(path):
+     git(path, "config", "user.name", "t")
+@@ -188,10 +190,39 @@ def test_a_hung_git_is_a_failure_never_a_raise(repos):
+         timeouts.append(kw.get("timeout"))
+         if cmd[1] in ("pull", "push"):              # the network calls hang
+             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+         return subprocess.run(cmd, **kw)
+ 
+     clone = Clone(repos["runner"], run_cmd=hung, sleep=lambda s: None)
+     assert clone.pull() is False
+     assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is False
+     assert set(timeouts) == {120}
+     assert git(repos["runner"], "log", "-1", "--format=%s") == "local: heartbeat"
++
++
++def _index_lock(clone_path, age_seconds):
++    lock = clone_path / ".git" / "index.lock"
++    lock.write_text("")
++    then = time.time() - age_seconds
++    os.utime(lock, (then, then))
++    return lock
++
++
++def test_a_stale_index_lock_is_cleared(repos):
++    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
++    (human / "queue.txt").write_text("r1\n")                # a run queued from a phone
++    git(human, "add", "queue.txt")
++    git(human, "commit", "-m", "queue r1")
++    git(human, "push", "origin", "master")
++    lock = _index_lock(runner, TIMEOUT + 60)                # left by a git killed at TIMEOUT
++    assert clone.pull() is True
++    assert not lock.exists() and (runner / "queue.txt").exists()
++    lock = _index_lock(runner, TIMEOUT + 60)
++    assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is True
++    assert not lock.exists()
++    assert git(repos["origin"], "log", "-1", "--format=%s", "master") == "local: heartbeat"
++
++
++def test_a_fresh_index_lock_is_left_alone(repos):
++    lock = _index_lock(repos["runner"], 0)
++    repos["clone"].pull()
++    assert lock.exists()
+diff --git a/tests/test_local_runner.py b/tests/test_local_runner.py
+index b49622f..a8b9932 100644
+--- a/tests/test_local_runner.py
++++ b/tests/test_local_runner.py
+@@ -17,20 +17,21 @@ import yaml
+ 
+ from deluge.local import QUEUE, step
+ from deluge.local.runner import Runner
+ from deluge.local.step import initial_state
+ from deluge.vast import host
+ 
+ T0 = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
+ C1 = "c1" + "0" * 38
+ C2 = "c2" + "0" * 38
+ TOKENS = 262_144                    # per step
++SAVE = timedelta(seconds=45)        # a stopped trainer's stop-point save
+ TREE = ("configs/m.yaml", "configs/t.yaml", "deluge/__init__.py")
+ HANDOFF = {"final_eval.json", "log.jsonl", "provenance.json", "step-000000080.pt"}
+ 
+ 
+ def iso(hours=0.0):
+     return (T0 + timedelta(hours=hours)).isoformat(timespec="seconds")
+ 
+ 
+ def entry(name, **kw):
+     e = {"name": name, "model": "configs/m.yaml", "train": "configs/t.yaml",
+@@ -146,48 +147,58 @@ class Script:
+ 
+ class FakeProcess:
+     def __init__(self, world, cmd, cwd, log_path):
+         self.world, self.cmd, self.cwd, self.log_path = world, cmd, Path(cwd), Path(log_path)
+         self.out = Path(cmd[cmd.index("--out") + 1])
+         self.name = self.out.name
+         scripts = world.scripts.get(self.name, [])
+         self.script = scripts.pop(0) if scripts else Script()
+         self.inhibited = False
+         self.began = False
+-        self.stops = 0
++        self.calls = 0                  # stop() calls
++        self.signals = 0                # SIGTERMs delivered: at most one (TrainProcess.stop)
++        self.saved_at = None            # when a stopped trainer exits
+         self.commit = None
+ 
+     def start(self):
+         s = self.script
+         if s.start_error is not None:
+             raise s.start_error
+         self.began = True
++        if self.world.on_start:
++            self.world.on_start()
+         self.commit = (self.cwd / "COMMIT").read_text()
+         self.ends = self.world.clock.now() + timedelta(hours=s.hours)
+         self.inhibited = s.inhibited
+         self.out.mkdir(parents=True, exist_ok=True)
+         records = s.log if s.log is not None else [step_record(n) for n in range(1, s.steps + 1)]
+         with open(self.out / "log.jsonl", "a") as f:
+             for record in records:
+                 f.write(json.dumps(record) + "\n")
+         if s.steps and s.checkpoint:
+             (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
+ 
+     def poll(self):
+-        if self.stops:
+-            return 2
+-        return None if self.world.clock.now() < self.ends else self.script.code
++        now = self.world.clock.now()
++        if self.saved_at is not None:
++            return 2 if now >= self.saved_at else None
++        return None if now < self.ends else self.script.code
+ 
+     def stop(self):
+-        self.stops += 1
++        self.calls += 1
++        if self.poll() is None and not self.signals:
++            self.signals += 1
++            self.saved_at = self.world.clock.now() + SAVE
+ 
+     def wait(self):
++        if self.saved_at is not None:               # blocks while it saves
++            self.world.clock.t = max(self.world.clock.t, self.saved_at)
+         code = self.poll()
+         assert code is not None, "wait() on a trainer still running and never stopped"
+         if code == 0 and self.script.final:
+             (self.out / "final_eval.json").write_text('{"full_loss": 6.4}\n')
+         return code
+ 
+ 
+ class World:
+     def __init__(self, tmp_path):
+         self.tmp = tmp_path
+@@ -195,20 +206,21 @@ class World:
+         self.clock = Clock()
+         self.clone = FakeClone(self, tmp_path / "clone")
+         self.scratch = FakeScratch()
+         self.scripts = {}               # run name -> [Script], one per session
+         self.procs = []                 # every FakeProcess made
+         self.free = 300.0
+         self.device = "NVIDIA GeForce RTX 5070 Ti"
+         self.fetches = []
+         self.fetch_errors = []
+         self.on_fetch = None
++        self.on_start = None            # called inside the trainer's start()
+         self.deluge_at = None           # import_check's answer; None: in the worktree
+         self.hooks = {"idle": self.stop}    # push message -> called after it
+         self.runner = None
+         self.queue(entry("r1"))
+ 
+     def queue(self, *entries):
+         f = self.clone.path / QUEUE
+         f.parent.mkdir(parents=True, exist_ok=True)
+         runs = [{k: v for k, v in e.items() if k != "model_impl"} for e in entries]
+         f.write_text(yaml.safe_dump({"runs": runs}))
+@@ -300,21 +312,21 @@ def test_one_run_end_to_end(world):
+     assert str(world.tmp) not in json.dumps([s for _, s in world.clone.pushes])
+ 
+ 
+ def test_a_stop_during_training_is_resumed_on_the_pinned_commit(world):
+     world.scripts["r1"] = [Script(steps=40, hours=10), Script(steps=80)]
+     world.hooks = {}
+     world.clock.at(1, world.stop)
+     state = world.run()
+     assert state["status"] == "stopped"
+     assert messages(world)[-1] == "stopped r1"
+-    assert world.procs[0].stops == 1
++    assert world.procs[0].signals == 1
+     assert state["run"]["crash_streak"] == 0
+     assert state["run"]["checkpoint"] == "step-000000040.pt"
+     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+ 
+     world.clone.head_commit = C2
+     world.hooks = {"idle": world.stop}
+     state = world.run()
+     assert [p.commit for p in world.procs] == [C1, C1]
+     assert set(world.clone.worktrees) == {C1}
+     assert pushed(world, "session 2 of r1")[0]["run"]["crash_streak"] == 0
+@@ -626,19 +638,36 @@ def test_a_data_fetch_failing_for_over_an_hour_alerts_once(world):
+ 
+ 
+ def test_a_stop_during_a_heartbeat_upload_reaches_the_trainer_at_once(world):
+     world.queue(entry("r1"), entry("r2"))
+     world.scripts["r2"] = [Script(hours=10)]        # 1 h to 11 h: a heartbeat at 7 h
+     world.scratch.fail_uploads = True               # r1 stays pending
+     seen = []
+ 
+     def stop_mid_upload():
+         world.stop()                                # SIGTERM to the runner
+-        seen.append(world.procs[-1].stops)
++        seen.append(world.procs[-1].signals)
+ 
+     world.clock.at(2, lambda: setattr(world.scratch, "on_upload", stop_mid_upload))
+     world.hooks = {}
+     state = world.run()
+     assert seen[0] == 1                             # before the upload returned
+     assert state["status"] == "stopped" and state["run"]["name"] == "r2"
+     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+     assert messages(world)[-1] == "stopped r2"
++
++
++@pytest.mark.parametrize("arrives", ["during training", "while the trainer starts"])
++def test_a_stop_reaches_the_trainer_once_however_it_arrives(world, arrives):
++    world.scripts["r1"] = [Script(hours=10)]
++    world.hooks = {}
++    if arrives == "during training":
++        world.clock.at(1, world.stop)       # request_stop forwards it at once
++    else:
++        world.on_start = world.stop         # before request_stop can forward it
++    state = world.run()
++    [proc] = world.procs
++    assert proc.signals == 1
++    # forwarded, then the loop polled it again while it saved: a second call, no signal
++    assert proc.calls == (2 if arrives == "during training" else 1)
++    assert [h["exit_code"] for h in state["run"]["history"]] == [2]
++    assert state["status"] == "stopped" and state["run"]["crash_streak"] == 0

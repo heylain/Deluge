@@ -1,0 +1,70 @@
+# Review package: 3eb5727..3776635
+
+## Commits
+3776635 vast: scratch lists the whole bucket and filters client-side
+
+## Files changed
+ deluge/vast/scratch.py     | 4 +++-
+ tests/test_vast_scratch.py | 4 ++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+## Diff
+diff --git a/deluge/vast/scratch.py b/deluge/vast/scratch.py
+index ee781e2..6e9b72a 100644
+--- a/deluge/vast/scratch.py
++++ b/deluge/vast/scratch.py
+@@ -17,21 +17,23 @@ SESSION = "session.json"
+ 
+ 
+ class Scratch:
+     def __init__(self, bucket: str, api):
+         self.bucket = bucket
+         self.api = api
+ 
+     def _files(self, name: str) -> List[str]:
+         """Paths of the files under `<name>/`, relative to it."""
+         prefix = f"{name}/"
+-        entries = self.api.list_bucket_tree(self.bucket, prefix=prefix, recursive=True)
++        # No server-side prefix: only the unprefixed recursive listing was
++        # exercised on the real Hub (Task 0), so filter client-side.
++        entries = self.api.list_bucket_tree(self.bucket, recursive=True)
+         return [e.path[len(prefix):] for e in entries
+                 if e.type == "file" and e.path.startswith(prefix)]
+ 
+     def upload(self, name: str, files: List[Path]) -> None:
+         """Add the files flat under `<name>/`, then drop superseded checkpoints.
+ 
+         The delete runs only once the add has returned, so a failure in between
+         leaves two checkpoints, never none.
+         """
+         files = [Path(f) for f in files]
+diff --git a/tests/test_vast_scratch.py b/tests/test_vast_scratch.py
+index 6d890ad..92cc706 100644
+--- a/tests/test_vast_scratch.py
++++ b/tests/test_vast_scratch.py
+@@ -26,23 +26,23 @@ class FakeApi:
+                 raise self.fail_add
+             for src, remote in add:
+                 self.files[remote] = src if isinstance(src, bytes) else Path(src).read_bytes()
+         if delete is not None:
+             self.calls.append(("delete", list(delete)))
+             for remote in delete:
+                 del self.files[remote]
+ 
+     def list_bucket_tree(self, bucket_id, prefix=None, *, recursive=None, token=None):
+         assert bucket_id == BUCKET and recursive
++        assert prefix is None, "server prefix semantics are unproven; filter client-side"
+         for path in sorted(self.files):
+-            if path.startswith(prefix or ""):
+-                yield SimpleNamespace(type="file", path=path)
++            yield SimpleNamespace(type="file", path=path)
+ 
+     def download_bucket_files(self, bucket_id, files, *, raise_on_missing_files=False, token=None):
+         assert bucket_id == BUCKET and raise_on_missing_files
+         for remote, local in files:
+             Path(local).write_bytes(self.files[remote])
+ 
+ 
+ @pytest.fixture
+ def api():
+     return FakeApi()

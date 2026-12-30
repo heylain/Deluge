@@ -1,0 +1,652 @@
+# Review package: e2d258f..HEAD
+
+## Commits
+dca0f24 export: local runs come from the scratch bucket; a local state push triggers it
+
+## Files changed
+ .github/workflows/export.yml |  7 +++-
+ deluge/chain/export.py       | 66 ++++++++++++++++++++-----------
+ deluge/vast/host.py          | 16 ++++----
+ tests/test_chain_export.py   | 94 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/test_chain_workflow.py |  7 +++-
+ tests/test_vast_host.py      | 25 ++++++++++--
+ 6 files changed, 180 insertions(+), 35 deletions(-)
+
+## Diff
+diff --git a/.github/workflows/export.yml b/.github/workflows/export.yml
+index 36f1b90..75010d3 100644
+--- a/.github/workflows/export.yml
++++ b/.github/workflows/export.yml
+@@ -4,20 +4,25 @@
+ #
+ # Apart from chain.yml so a tick never waits on a multi-GB transfer. As there:
+ # no pull_request trigger, so the Kaggle and HF tokens are never reachable
+ # from a fork's code.
+ name: export
+ 
+ on:
+   schedule:
+     - cron: "17 * * * *"
+   workflow_dispatch:
++  # The runner on the owner's machine pushes a finished run's record here; the
++  # run exports at once, not at the next hour. (Still no pull_request.)
++  push:
++    branches: [master]
++    paths: [".github/local/state.json"]
+ 
+ concurrency:
+   group: export
+   cancel-in-progress: false
+ 
+ permissions:
+   contents: write
+ 
+ jobs:
+   export:
+@@ -34,21 +39,21 @@ jobs:
+         with:
+           python-version: "3.12"
+       # kaggle (and six) pinned as in chain.yml; huggingface_hub to the 1.x
+       # API that export.py calls (create_repo, upload_folder).
+       - run: pip install -e . "kaggle==2.2.4" "six==1.17.0" "huggingface_hub==1.33.0"
+       - id: results
+         name: Results
+         env:
+           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+-          HF_TOKEN: ${{ secrets.HF_TOKEN }}     # a Vast run's results come from the scratch bucket
++          HF_TOKEN: ${{ secrets.HF_TOKEN }}     # a Vast or local run's results come from the scratch bucket
+         run: |
+           set +e
+           python -m deluge.chain.export --step results
+           echo "code=$?" >> "$GITHUB_OUTPUT"
+       # Committed before the checkpoint step starts: a verdict never waits on HF.
+       - name: Commit results
+         if: always()
+         run: bash .github/export-commit.sh results
+       - id: checkpoint
+         name: Checkpoints
+diff --git a/deluge/chain/export.py b/deluge/chain/export.py
+index cbeeae2..205365d 100644
+--- a/deluge/chain/export.py
++++ b/deluge/chain/export.py
+@@ -1,25 +1,27 @@
+ """Export finished runs: results into the repo, checkpoints to Hugging Face.
+ 
+ Run hourly by .github/workflows/export.yml, apart from the chain's tick so a
+ tick never waits on a multi-GB transfer (M1 design 9). Idempotent, with no
+ ledger of its own: the work is read off the done records in
+-.github/chain/state.json and .github/vast/state.json, and each of a run's two
++.github/chain/state.json, .github/vast/state.json and .github/local/state.json,
++and each of a run's two
+ steps is skipped once its marker is in the repo. A Kaggle record's files come
+-from its kernel's output; a Vast record's (platform == "vast") from its folder
+-in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
++from its kernel's output; a Vast or local record's (platform == "vast" or
++"local") from its folder in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
+ folder is deleted only once its run's export.json is in the checkout, that is
+ committed, so a failed marker commit leaves the source for the retry.
+ 
+   results     docs/results/runs/<name>/: final_eval.json (the marker),
+               evals.csv, a downsampled train.csv and platform.json (the env of
+-              every session; a Vast run's GPU, image and history too), from the
++              every session; a Vast run's GPU, image and history too, a local run's GPU and
++              history), from the
+               output of the kernel that ran the last session. The workflow commits them at
+               once, so a verdict never waits on Hugging Face.
+   checkpoint  the newest step-*.pt, the full log.jsonl and a run.json to
+               <name>/ in the private HF repo configs/chain/export.yaml names;
+               then docs/results/runs/<name>/export.json (the marker).
+ 
+ A failed step writes nothing and the next hourly run tries again. The exit
+ code is 1 -- the failed workflow emails you -- only for a run done more than
+ GRACE ago whose step still fails, so a transient Kaggle or HF error retries
+ quietly.
+@@ -41,20 +43,22 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ import yaml
+ 
+ from .kaggle import KaggleCLI, git_show
+ from .step import kernel_slug
+ 
+ STATE = Path(".github/chain/state.json")
+ VAST_STATE = Path(".github/vast/state.json")
+ QUEUE = Path("configs/chain/runs.yaml")
+ VAST_QUEUE = Path("configs/vast/runs.yaml")
++LOCAL_STATE = Path(".github/local/state.json")
++LOCAL_QUEUE = Path("configs/local/runs.yaml")
+ VAST_CONFIG = Path("configs/vast/vast.yaml")
+ CONFIG = Path("configs/chain/export.yaml")
+ RESULTS = Path("docs/results/runs")
+ GRACE = timedelta(hours=3)
+ STEPS = ("results", "checkpoint")
+ MARKERS = {"results": "final_eval.json", "checkpoint": "export.json"}
+ TRAIN_ROWS = 500
+ TRAIN_COLUMNS = ("step", "tokens_seen", "loss", "lr", "loss_scale", "skipped_steps",
+                  "grad_norm", "tokens_per_second", "peak_alloc_gib", "peak_reserved_gib")
+ RESULTS_FILES = r"(^|/)(final_eval\.json|log\.jsonl)$"
+@@ -64,44 +68,49 @@ CHECKPOINT_FILES = r"(^|/)(step-\d{9}\.pt|log\.jsonl|provenance\.json)$"
+ class ExportError(RuntimeError):
+     """A step could not finish. It wrote nothing; the next run retries it."""
+ 
+ 
+ # ---- what to do ------------------------------------------------------------ #
+ 
+ def is_vast(record: Dict[str, Any]) -> bool:
+     return record.get("platform") == "vast"
+ 
+ 
++def from_scratch(record: Dict[str, Any]) -> bool:
++    """Its files are in the scratch bucket: a Vast run's, or a local run's."""
++    return record.get("platform") in ("vast", "local")
++
++
+ def read_done(*paths: Path) -> Dict[str, Any]:
+     """The done records of every state file there is, as one state."""
+     done: List[Dict[str, Any]] = []
+     for path in paths:
+         if Path(path).exists():
+             done += json.loads(Path(path).read_text())["done"]
+     return {"done": done}
+ 
+ 
+ def due(state: Dict[str, Any], step: str, root: Path) -> List[Dict[str, Any]]:
+     """Done records that asked for export and still lack this step's marker.
+ 
+-    A Kaggle record needs its side. A Vast record's checkpoint step waits for
++    A Kaggle record needs its side. A scratch record's checkpoint step waits for
+     its results marker: the sweep deletes the scratch folder once the
+     checkpoint is exported, and it is the results step's only source.
+     """
+     def wanted(record: Dict[str, Any]) -> bool:
+         if not record.get("export") or record.get("skipped"):
+             return False
+-        if not is_vast(record) and not record.get("side"):
++        if not from_scratch(record) and not record.get("side"):
+             return False
+         if (root / record["name"] / MARKERS[step]).exists():
+             return False
+-        return not (is_vast(record) and step == "checkpoint"
++        return not (from_scratch(record) and step == "checkpoint"
+                     and not (root / record["name"] / MARKERS["results"]).exists())
+ 
+     return [record for record in state["done"] if wanted(record)]
+ 
+ 
+ def overdue(record: Dict[str, Any], now: datetime) -> bool:
+     return now - datetime.fromisoformat(record["finished"]) > GRACE
+ 
+ 
+ # ---- log.jsonl to csv -------------------------------------------------------- #
+@@ -174,34 +183,36 @@ def write_csv(path: Path, rows: List[Dict[str, Any]], columns=None) -> None:
+ 
+ def _find(directory: Path, name: str) -> Path:
+     found = sorted(directory.rglob(name))
+     if not found:
+         raise ExportError(f"the kernel output has no {name}")
+     return found[0]
+ 
+ 
+ def source_for(record: Dict[str, Any], kaggle, scratch) -> Callable[[Path, str], None]:
+     """fetch(dest, pattern) for the place the record's files are: its scratch
+-    folder if it ran on Vast, else its Kaggle kernel's output."""
+-    if is_vast(record):
++    folder if it ran on Vast or locally, else its Kaggle kernel's output."""
++    if from_scratch(record):
+         if scratch is None:
+-            raise ExportError("no scratch bucket to fetch a Vast run from")
++            raise ExportError("no scratch bucket to fetch a Vast or local run from")
+         return lambda dest, pattern: scratch.fetch(record["name"], dest, pattern)
+     slug = kernel_slug(record["name"], record["side"])
+     return lambda dest, pattern: kaggle.fetch_output(slug, dest, pattern)
+ 
+ 
+ def platform_info(record: Dict[str, Any], log: Path) -> Dict[str, Any]:
+     info: Dict[str, Any] = {"env": start_envs(log)}
+     if is_vast(record):
+         info.update(gpu=record.get("gpu"), image=record.get("image"),
+                     history=record.get("history"))
++    elif record.get("platform") == "local":
++        info.update(gpu=record.get("gpu"), history=record.get("history"))
+     return info
+ 
+ 
+ def export_results(record: Dict[str, Any], kaggle, root: Path, scratch=None) -> Path:
+     """Every row is built and every file written outside the repo first, then
+     moved in with the marker last: export.yml commits whatever is under
+     docs/results/runs, so a step that fails part-way must leave nothing there."""
+     fetch = source_for(record, kaggle, scratch)
+     with tempfile.TemporaryDirectory() as fetched, tempfile.TemporaryDirectory() as stage:
+         fetch(Path(fetched), RESULTS_FILES)
+@@ -242,59 +253,63 @@ def hf_upload(folder: Path, repo: str, name: str) -> None:
+     api.upload_folder(folder_path=str(folder), path_in_repo=name, repo_id=repo,
+                       repo_type="model", commit_message=f"{name}: checkpoint, log, run.json")
+ 
+ 
+ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Path,
+                       hf_repo: Optional[str], entry: Optional[Dict[str, Any]],
+                       owner: str, scratch=None) -> Path:
+     if not hf_repo:
+         raise ExportError(f"set hf_repo in {CONFIG}: the checkpoint has nowhere to go")
+     name = record["name"]
+-    where = f"scratch:{name}" if is_vast(record) else kernel_slug(name, record["side"])
++    where = f"scratch:{name}" if from_scratch(record) else kernel_slug(name, record["side"])
+     fetch = source_for(record, kaggle, scratch)
+     with tempfile.TemporaryDirectory() as tmp:
+         fetched = Path(tmp) / "fetched"
+         fetch(fetched, CHECKPOINT_FILES)
+         checkpoints = sorted(fetched.rglob("step-*.pt"), key=lambda p: p.name)
+         if not checkpoints:
+             raise ExportError(f"the output of {where} has no step-*.pt")
+         newest = checkpoints[-1]
+         stage = Path(tmp) / "stage"
+         stage.mkdir()
+         shutil.move(str(newest), stage / newest.name)
+         shutil.move(str(_find(fetched, "log.jsonl")), stage / "log.jsonl")
+         provenance = sorted(fetched.rglob("provenance.json"))
+         (stage / "run.json").write_text(json.dumps({
+             "run": entry, "done": record,
+             "provenance": json.loads(provenance[0].read_text()) if provenance else None,
+         }, indent=2) + "\n")
+         size, digest = (stage / newest.name).stat().st_size, sha256(stage / newest.name)
+         upload(stage, hf_repo, name)
+-    source = ({"source": f"vast:{record['instance_id']}"} if is_vast(record)
+-              else {"source_kernel": f"{owner}/{where}"})
++    if is_vast(record):
++        source = {"source": f"vast:{record['instance_id']}"}
++    elif from_scratch(record):
++        source = {"source": "local"}
++    else:
++        source = {"source_kernel": f"{owner}/{where}"}
+     out = root / name
+     out.mkdir(parents=True, exist_ok=True)
+     marker = out / MARKERS["checkpoint"]
+     marker.write_text(json.dumps({
+         "hf_repo": hf_repo, "path": f"{name}/{newest.name}", "sha256": digest,
+         "size": size, **source}, indent=2) + "\n")
+     return out
+ 
+ 
+ def sweep_scratch(state: Dict[str, Any], root: Path, scratch, now: datetime) -> int:
+-    """Delete the scratch folder of every Vast run whose export.json is already
++    """Delete the scratch folder of every Vast or local run whose export.json is already
+     in the checkout (so committed: the workflow commits after this step, and the
+     next hour's run sees it), and which the bucket still holds. Not in the run
+     that exports: if that run's commit failed, the folder is the retry's source.
+     A failure is reported and retried next hour; the exit code is 1 only for a
+     run past GRACE, as for an export."""
+-    exported = [r for r in state["done"] if is_vast(r)
++    exported = [r for r in state["done"] if from_scratch(r)
+                 and (root / r["name"] / MARKERS["checkpoint"]).exists()]
+     if not exported:
+         return 0
+     code = 0
+     try:
+         if scratch is None:
+             raise ExportError("no scratch bucket (is HF_TOKEN set?)")
+         held = scratch.run_names()
+     except Exception as error:  # noqa: BLE001
+         late = any(overdue(r, now) for r in exported)
+@@ -324,39 +339,44 @@ def queue_entry(text: str, name: str) -> Optional[Dict[str, Any]]:
+     runs = (yaml.safe_load(text) or {}).get("runs") or []
+     return next((run for run in runs if isinstance(run, dict) and run.get("name") == name), None)
+ 
+ 
+ def pinned_entry(record: Dict[str, Any], queue: Path,
+                  show: Callable[[str, str], str] = git_show,
+                  path: Path = QUEUE) -> Optional[Dict[str, Any]]:
+     """The run's queue entry as it read at the commit the run pinned, which is
+     what ran: runs.yaml may have been edited since, which only matters for runs
+     not yet started. Today's queue only for a record with no commit. `path` is
+-    the queue's place in the repo: the chain's or the Vast one."""
++    the queue's place in the repo: the chain's, the Vast one or the local one."""
+     commit = record.get("commit")
+     text = show(commit, path.as_posix()) if commit else queue.read_text()
+     return queue_entry(text, record["name"])
+ 
+ 
+ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime,
+              upload: Callable = hf_upload, hf_repo: Optional[str] = None,
+              queue: Path = QUEUE, owner: str = "", show: Callable = git_show,
+-             scratch=None, vast_queue: Path = VAST_QUEUE) -> int:
++             scratch=None, vast_queue: Path = VAST_QUEUE,
++             local_queue: Path = LOCAL_QUEUE) -> int:
+     code = sweep_scratch(state, root, scratch, now) if step == "checkpoint" else 0
+     for record in due(state, step, root):
+         name = record["name"]
+         try:
+             if step == "results":
+                 export_results(record, kaggle, root, scratch)
+             else:
+-                entry = (pinned_entry(record, vast_queue, show, VAST_QUEUE) if is_vast(record)
+-                         else pinned_entry(record, queue, show))
++                if is_vast(record):
++                    entry = pinned_entry(record, vast_queue, show, VAST_QUEUE)
++                elif from_scratch(record):
++                    entry = pinned_entry(record, local_queue, show, LOCAL_QUEUE)
++                else:
++                    entry = pinned_entry(record, queue, show)
+                 export_checkpoint(record, kaggle, upload, root, hf_repo, entry, owner,
+                                   scratch)
+         except Exception as error:  # noqa: BLE001 - any failure: retry next hour
+             late = overdue(record, now)
+             print(f"[export] {name}: {step} failed{' (overdue)' if late else ''}: "
+                   f"{error!r}", file=sys.stderr)
+             if not isinstance(error, ExportError):
+                 # Not a step that could not finish but code that broke: in an
+                 # unattended job the traceback is the only report there is.
+                 traceback.print_exc()
+@@ -380,34 +400,36 @@ def make_scratch(config_path: Path):
+     return Scratch(bucket, HfApi(token=token))
+ 
+ 
+ def main(argv=None) -> int:
+     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+     parser.add_argument("--step", choices=STEPS, required=True)
+     parser.add_argument("--state", type=Path, default=STATE)
+     parser.add_argument("--vast-state", type=Path, default=VAST_STATE)
+     parser.add_argument("--queue", type=Path, default=QUEUE)
+     parser.add_argument("--vast-queue", type=Path, default=VAST_QUEUE)
++    parser.add_argument("--local-state", type=Path, default=LOCAL_STATE)
++    parser.add_argument("--local-queue", type=Path, default=LOCAL_QUEUE)
+     parser.add_argument("--vast-config", type=Path, default=VAST_CONFIG)
+     parser.add_argument("--config", type=Path, default=CONFIG)
+     parser.add_argument("--root", type=Path, default=RESULTS)
+     args = parser.parse_args(argv)
+ 
+     owner = os.environ.get("KAGGLE_USERNAME")
+     if not owner:
+         parser.error("KAGGLE_USERNAME is not set (a repo secret, in the workflow)")
+     config = yaml.safe_load(args.config.read_text()) or {}
+-    state = read_done(args.state, args.vast_state)
++    state = read_done(args.state, args.vast_state, args.local_state)
+     scratch = None
+-    if any(is_vast(record) for record in state["done"]):
++    if any(from_scratch(record) for record in state["done"]):
+         try:
+             scratch = make_scratch(args.vast_config)
+         except Exception as error:  # noqa: BLE001 - Kaggle records still export
+             print(f"[export] no scratch bucket: {error!r}", file=sys.stderr)
+     return run_step(args.step, state, KaggleCLI(owner), args.root,
+                     datetime.now(timezone.utc), hf_repo=config.get("hf_repo"),
+                     queue=args.queue, owner=owner, scratch=scratch,
+-                    vast_queue=args.vast_queue)
++                    vast_queue=args.vast_queue, local_queue=args.local_queue)
+ 
+ 
+ if __name__ == "__main__":
+     sys.exit(main())
+diff --git a/deluge/vast/host.py b/deluge/vast/host.py
+index 8602aee..1426e5a 100644
+--- a/deluge/vast/host.py
++++ b/deluge/vast/host.py
+@@ -82,40 +82,42 @@ def cuda_device_names() -> List[str]:
+     if not torch.cuda.is_available():
+         return []
+     return [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+ 
+ 
+ def gpu_matches(name: str, gpu: str) -> bool:
+     """torch's `NVIDIA GeForce RTX 5070 Ti` is Vast's `RTX 5070 Ti`, not `RTX 5070`."""
+     return name == gpu or name.endswith(" " + gpu)
+ 
+ 
+-def hf_download(repo: str, filename: str, dest: Path) -> None:
++def hf_download(repo: str, filename: str, dest: Path, token: Optional[str] = None) -> None:
+     from huggingface_hub import hf_hub_download
+-    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write).
+-    # A KeyError, before any download, if it is missing.
++    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write):
++    # the one given, else HF_DATA_TOKEN -- a KeyError, before any download, if
++    # neither is there.
+     hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest,
+-                    token=os.environ["HF_DATA_TOKEN"])
++                    token=token if token is not None else os.environ["HF_DATA_TOKEN"])
+ 
+ 
+ def sha256(path: Path) -> str:
+     digest = hashlib.sha256()
+     with open(path, "rb") as handle:
+         for block in iter(lambda: handle.read(1 << 20), b""):
+             digest.update(block)
+     return digest.hexdigest()
+ 
+ 
+-def fetch_data(repo: str, dest: Path) -> Path:
+-    """The dataset's files in dest, checked; returns train.bin."""
++def fetch_data(repo: str, dest: Path, token: Optional[str] = None) -> Path:
++    """The dataset's files in dest, checked; returns train.bin. `token` as in
++    hf_download."""
+     for filename in DATA_FILES:
+-        hf_download(repo, filename, dest)
++        hf_download(repo, filename, dest, token)
+     checksums = json.loads((dest / "checksums.json").read_text())
+     for filename in DATA_FILES[:-1]:
+         expected = checksums.get(filename)
+         if expected is None:
+             raise ValueError(f"checksums.json does not list {filename}")
+         size = (dest / filename).stat().st_size
+         if size != expected["size"] or sha256(dest / filename) != expected["sha256"]:
+             raise ValueError(f"{filename} does not match checksums.json")
+     provenance = json.loads((dest / "provenance.json").read_text())
+     train = dest / "train.bin"
+diff --git a/tests/test_chain_export.py b/tests/test_chain_export.py
+index 3bd38c7..f5bc1b5 100644
+--- a/tests/test_chain_export.py
++++ b/tests/test_chain_export.py
+@@ -622,10 +622,104 @@ def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
+     monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
+     monkeypatch.setattr(export, "make_scratch", lambda config: built.append(config))
+     (tmp_path / "chain.json").write_text(json.dumps(state()))
+     (tmp_path / "vast.json").write_text(json.dumps(state(VAST)))
+     (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
+     mark(tmp_path / "r", "v1-run", "final_eval.json", "export.json")
+     export.main(["--step", "checkpoint", "--state", str(tmp_path / "chain.json"),
+                  "--vast-state", str(tmp_path / "vast.json"),
+                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")])
+     assert len(built) == 1
++
++
++# ---- a third source: the owner's own GPU ---------------------------------------- #
++
++LOCAL = {"name": "l1-run", "run_id": "l1-run@t", "commit": "fed789", "sessions": 2,
++         "finished": (NOW - timedelta(hours=1)).isoformat(timespec="seconds"),
++         "export": True, "platform": "local", "gpu": "RTX 5070 Ti",
++         "history": [{"session": 1, "start": "2026-12-05T01:00:00Z",
++                      "end": "2026-12-05T05:00:00Z", "exit_code": 0}]}
++
++
++def test_local_record_results_come_from_scratch(tmp_path):
++    scratch, kaggle = FakeScratch(vast_files(), held={"l1-run"}), FakeKaggle({})
++    out = export_results(LOCAL, kaggle, tmp_path, scratch)
++    assert scratch.calls == [("l1-run", RESULTS_FILES)] and kaggle.calls == []
++    assert json.loads((out / "final_eval.json").read_text()) == FINAL
++    assert due(state(LOCAL), "results", tmp_path / "none") == [LOCAL]   # no side needed
++
++
++def test_local_record_checkpoint_waits_for_its_results_marker(tmp_path):
++    assert due(state(LOCAL), "checkpoint", tmp_path) == []
++    mark(tmp_path, "l1-run", "final_eval.json")
++    assert due(state(LOCAL), "checkpoint", tmp_path) == [LOCAL]
++
++
++def test_local_export_json_names_the_local_source(tmp_path):
++    out = export_checkpoint(LOCAL, None, lambda *a: None, tmp_path, "heylain/deluge-runs",
++                            None, "o", scratch=FakeScratch(vast_files()))
++    marker = json.loads((out / "export.json").read_text())
++    assert marker["source"] == "local" and "source_kernel" not in marker
++    assert marker["path"] == "l1-run/step-000001907.pt"
++
++
++def test_local_platform_json_has_gpu_and_history(tmp_path):
++    out = export_results(LOCAL, None, tmp_path, FakeScratch(vast_files()))
++    platform = json.loads((out / "platform.json").read_text())
++    assert platform["gpu"] == "RTX 5070 Ti" and platform["history"] == LOCAL["history"]
++    assert "image" not in platform and platform["env"] == [{"torch": "2.9"}]
++
++
++def test_local_run_json_takes_the_local_queue_at_the_pinned_commit(tmp_path):
++    shown, uploads = [], []
++    local_queue = tmp_path / "local-runs.yaml"
++    local_queue.write_text("runs:\n  - name: l1-run\n    model: edited.yaml\n")
++
++    def show(commit, path):
++        shown.append((commit, path))
++        return "runs:\n  - name: l1-run\n    model: as-it-ran.yaml\n"
++
++    mark(tmp_path / "r", "l1-run", "final_eval.json")
++    assert run_step("checkpoint", state(LOCAL), FakeKaggle({}), tmp_path / "r", NOW,
++                    upload=lambda folder, repo, name: uploads.append(
++                        json.loads((folder / "run.json").read_text())),
++                    hf_repo="r/r", owner="o", show=show,
++                    scratch=FakeScratch(vast_files()), local_queue=local_queue) == 0
++    assert shown == [("fed789", "configs/local/runs.yaml")]
++    assert uploads[0]["run"] == {"name": "l1-run", "model": "as-it-ran.yaml"}
++
++
++def test_the_sweep_deletes_a_local_folder_once_exported(tmp_path):
++    scratch = FakeScratch(vast_files(), held={"l1-run"})
++    mark(tmp_path, "l1-run", "final_eval.json", "export.json")
++    assert checkpoint_step(tmp_path, [LOCAL], scratch) == 0
++    assert scratch.deleted == ["l1-run"]
++
++
++def test_a_failed_local_record_is_not_exported(tmp_path):
++    failed = {**LOCAL, "failed": True, "export": False}
++    assert due(state(failed), "results", tmp_path) == []
++    mark(tmp_path, "l1-run", "final_eval.json")
++    assert due(state(failed), "checkpoint", tmp_path) == []
++
++
++def test_main_reads_all_three_state_files(tmp_path, monkeypatch):
++    from deluge.chain import export
++
++    built = []
++    monkeypatch.setenv("KAGGLE_USERNAME", "o")
++    monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
++    monkeypatch.setattr(export, "make_scratch",
++                        lambda config: built.append(config) or FakeScratch(vast_files(),
++                                                                         held={"l1-run"}))
++    (tmp_path / "chain.json").write_text(json.dumps(state()))
++    (tmp_path / "vast.json").write_text(json.dumps(state()))
++    local = tmp_path / "local.json"
++    local.write_text(json.dumps({"pending": [{"name": "p1"}], "done": [LOCAL]}))
++    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
++    args = ["--step", "results", "--state", str(tmp_path / "chain.json"),
++            "--vast-state", str(tmp_path / "vast.json"), "--local-state", str(local),
++            "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")]
++    assert export.main(args) == 0 and len(built) == 1        # the local record needs scratch
++    assert (tmp_path / "r" / "l1-run" / "final_eval.json").exists()
++    done = export.read_done(tmp_path / "chain.json", tmp_path / "vast.json", local)
++    assert done == state(LOCAL)                              # pending is ignored
+diff --git a/tests/test_chain_workflow.py b/tests/test_chain_workflow.py
+index cd509a7..53e70a5 100644
+--- a/tests/test_chain_workflow.py
++++ b/tests/test_chain_workflow.py
+@@ -67,23 +67,26 @@ def test_a_state_push_that_races_a_human_push_is_retried():
+ # ---- export.yml (M1 design 9) ------------------------------------------------- #
+ 
+ EXPORT = WORKFLOW.with_name("export.yml")
+ 
+ 
+ def load_export():
+     workflow = yaml.safe_load(EXPORT.read_text())
+     return workflow, workflow.get("on", workflow.get(True))
+ 
+ 
+-def test_export_runs_hourly_and_by_hand_only():
++def test_export_runs_hourly_by_hand_and_on_a_local_state_push():
+     workflow, triggers = load_export()
+-    assert set(triggers) == {"schedule", "workflow_dispatch"}
++    assert set(triggers) == {"schedule", "workflow_dispatch", "push"}
++    assert "pull_request" not in triggers
++    assert triggers["push"] == {"branches": ["master"],
++                                "paths": [".github/local/state.json"]}
+     assert triggers["schedule"] == [{"cron": "17 * * * *"}]
+     assert workflow["concurrency"] == {"group": "export", "cancel-in-progress": False}
+     assert workflow["permissions"] == {"contents": "write"}
+ 
+ 
+ def test_export_runs_on_master_with_a_timeout():
+     workflow, _ = load_export()
+     job = workflow["jobs"]["export"]
+     assert job["if"] == "github.ref == 'refs/heads/master'"
+     assert job["timeout-minutes"] == 60
+diff --git a/tests/test_vast_host.py b/tests/test_vast_host.py
+index 557d141..36ab9c5 100644
+--- a/tests/test_vast_host.py
++++ b/tests/test_vast_host.py
+@@ -107,30 +107,31 @@ def write_checksums(repo: Path):
+ 
+ @pytest.fixture
+ def hub(tmp_path, monkeypatch):
+     """The data repo, as a local folder that host.hf_download copies from."""
+     repo = tmp_path / "hub"
+     repo.mkdir()
+     (repo / "train.bin").write_bytes(bytes(range(100)))     # 50 uint16 tokens
+     (repo / "heldout.bin").write_bytes(bytes(20))
+     (repo / "provenance.json").write_text(json.dumps({"tokens": {"train": 50, "heldout": 10}}))
+     write_checksums(repo)
+-    downloads = []
++    downloads, tokens = [], []
+ 
+-    def download(repo_id, filename, dest):
++    def download(repo_id, filename, dest, token=None):
+         assert repo_id == "HeyLain/deluge-long4k"
+         downloads.append(filename)
++        tokens.append(token)
+         Path(dest).mkdir(parents=True, exist_ok=True)
+         shutil.copyfile(repo / filename, Path(dest) / filename)
+ 
+     monkeypatch.setattr(host, "hf_download", download)
+-    return types.SimpleNamespace(dir=repo, downloads=downloads)
++    return types.SimpleNamespace(dir=repo, downloads=downloads, tokens=tokens)
+ 
+ 
+ @pytest.fixture
+ def no_backoff(monkeypatch):
+     monkeypatch.setattr(host, "BACKOFF_SECONDS", 0)
+ 
+ 
+ def run_host(tmp_path, spec, scratch, commands, gpus=(GPU,), clock=lambda: 0.0):
+     return host.main(spec, tmp_path / "work", scratch, run_cmd=commands,
+                      gpus=lambda: list(gpus), clock=clock, src=tmp_path / "src")
+@@ -450,20 +451,38 @@ def test_data_comes_from_the_dataset_repo(tmp_path, monkeypatch):
+     calls = []
+     fake = types.ModuleType("huggingface_hub")
+     fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
+     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+     host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
+     assert calls == [{"repo_id": "HeyLain/deluge-long4k", "repo_type": "dataset",
+                       "filename": "train.bin", "local_dir": tmp_path,
+                       "token": "hf_dataToken"}]
+ 
+ 
++def test_fetch_data_takes_an_explicit_token(tmp_path, hub, monkeypatch):
++    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
++    host.fetch_data("HeyLain/deluge-long4k", tmp_path / "d", token="hf_given")
++    assert hub.tokens == ["hf_given"] * len(DATA)
++    host.fetch_data("HeyLain/deluge-long4k", tmp_path / "e")
++    assert hub.tokens[len(DATA):] == [None] * len(DATA)
++
++
++def test_hf_download_uses_an_explicit_token_without_the_env(tmp_path, monkeypatch):
++    calls = []
++    fake = types.ModuleType("huggingface_hub")
++    fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
++    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
++    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
++    host.hf_download("r/r", "train.bin", tmp_path, token="hf_given")
++    assert calls[0]["token"] == "hf_given"
++
++
+ def test_data_never_falls_back_to_the_bucket_token(tmp_path, monkeypatch):
+     calls = []
+     fake = types.ModuleType("huggingface_hub")
+     fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
+     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+     monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
+     monkeypatch.setenv("HF_TOKEN", "hf_bucketToken")
+     with pytest.raises(KeyError):
+         host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
+     assert calls == []

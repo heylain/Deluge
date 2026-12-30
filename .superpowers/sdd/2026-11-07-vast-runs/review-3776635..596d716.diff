@@ -1,0 +1,1067 @@
+# Review package: 3776635..596d716
+
+## Commits
+596d716 vast: host session runner and self-destroying bootstrap
+
+## Files changed
+ deluge/vast/bootstrap.py     | 139 +++++++++++++++
+ deluge/vast/host.py          | 287 ++++++++++++++++++++++++++++++
+ tests/test_vast_bootstrap.py | 192 ++++++++++++++++++++
+ tests/test_vast_host.py      | 412 +++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 1030 insertions(+)
+
+## Diff
+diff --git a/deluge/vast/bootstrap.py b/deluge/vast/bootstrap.py
+new file mode 100644
+index 0000000..db8bb8e
+--- /dev/null
++++ b/deluge/vast/bootstrap.py
+@@ -0,0 +1,139 @@
++"""What a Vast instance runs: a fixed entrypoint, the bootstrap script, and the run spec.
++
++The tick creates each instance in args mode with `bash -c ENTRYPOINT` and the
++env `{DELUGE_BOOT_B64, DELUGE_RUN_B64, HF_TOKEN}`. ENTRYPOINT decodes
++DELUGE_BOOT_B64 (render_bootstrap's script) and execs it as PID 1. The script
++installs the repo at the pinned commit and runs `python3 -m deluge.vast.host`,
++which decodes DELUGE_RUN_B64 (encode_spec's). Every Vast behaviour the script
++relies on was observed in Task 0 (docs/vast-spike.md):
++
++- The image has bash, timeout, tar, base64 and python3, and no git, curl or
++  wget (V1). The repo comes as a GitHub tarball, installed past PEP 668 (V6).
++- Every exit destroys the instance from an EXIT trap set before anything else
++  (V5). Never a stop, which keeps billing disk.
++- Vast restarts an exited container (V11). A start that finds the marker is a
++  restart: it does no work and goes straight to the destroy.
++- A stop's SIGTERM reaches PID 1 (V13), and bash runs a trap only once its
++  foreground child returns (V5), so the work runs in the background.
++
++Nothing here prints a secret: no `set -x`, and no listing of the environment.
++HF_TOKEN is its own env var and is never in the spec.
++"""
++
++import base64
++import json
++import re
++import shlex
++
++ENTRYPOINT = ('printf %s "$DELUGE_BOOT_B64" | base64 -d > /tmp/deluge-boot.sh '
++              '&& exec bash /tmp/deluge-boot.sh')
++
++SRC = "/tmp/deluge-src"
++TARBALL = "/tmp/deluge-src.tar.gz"
++# torch, triton and numpy come from the image; pip leaves them alone (V6).
++PINS = "huggingface_hub==1.33.0 hf-xet==1.8.0"
++REPO_RE = re.compile(r"[\w.-]+/[\w.-]+")
++COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
++
++_BOOTSTRAP = r"""# Deluge on Vast: one session of one run, as PID 1 (deluge/vast/bootstrap.py).
++
++destroy() {
++    echo "[boot] exit $?: destroying instance ${CONTAINER_ID:-unset}"
++    if python3 - <<'PY'
++import json, os, sys, time, urllib.error, urllib.request
++
++url = f"https://console.vast.ai/api/v0/instances/{os.environ.get('CONTAINER_ID', '')}/"
++headers = {"Authorization": "Bearer " + os.environ.get("CONTAINER_API_KEY", ""),
++           "Content-Type": "application/json"}
++for attempt in range(5):
++    if attempt:
++        time.sleep(10 * attempt)
++    request = urllib.request.Request(url, data=b"{}", headers=headers, method="DELETE")
++    try:
++        with urllib.request.urlopen(request, timeout=30) as response:
++            body = response.read(300)
++        print(f"[boot] destroy {attempt + 1}: HTTP {response.status} {body!r}", flush=True)
++        try:
++            reply = json.loads(body)
++        except ValueError:
++            reply = None
++        if isinstance(reply, dict) and reply.get("success") is True:
++            sys.exit(0)
++    except urllib.error.HTTPError as error:
++        print(f"[boot] destroy {attempt + 1}: HTTP {error.code} {error.read(300)!r}", flush=True)
++    except Exception as error:
++        print(f"[boot] destroy {attempt + 1}: {error!r}", flush=True)
++sys.exit(1)
++PY
++    then
++        # Exiting now would only start the restart loop (V11): wait for the teardown.
++        sleep 600 & wait $!
++    fi
++}
++
++on_signal() {
++    trap '' TERM INT HUP
++    echo "[boot] got SIG$1: stopping the work, then destroying"
++    if [ -n "${work_pid:-}" ]; then
++        kill -TERM "$work_pid" 2>/dev/null
++        local deadline=$((SECONDS + 60))
++        while kill -0 "$work_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
++            /bin/sleep 0.2
++        done
++    fi
++    exit "$2"
++}
++
++trap destroy EXIT
++trap 'on_signal TERM 143' TERM
++trap 'on_signal INT 130' INT
++trap 'on_signal HUP 129' HUP
++
++marker=${DELUGE_MARKER:-/tmp/deluge-started}
++if [ -e "$marker" ]; then
++    echo "[boot] $marker exists: this start is a restart, so no work, only the destroy"
++    exit 0
++fi
++: > "$marker" || exit 1
++
++echo "[boot] working for at most @LIMIT@ min"
++timeout --kill-after=5m @LIMIT@m bash -c @WORK@ &
++work_pid=$!
++wait "$work_pid"
++echo "[boot] the work exited $?"
++"""
++
++
++def work_script(spec: dict) -> str:
++    """Fetch the repo at the run's commit, install it, run the host."""
++    repo, commit = spec["repo"], spec["run"]["commit"]
++    # Both go into a shell script unquoted, so only these shapes are allowed.
++    if not REPO_RE.fullmatch(repo) or not COMMIT_RE.fullmatch(commit):
++        raise ValueError(f"repo {repo!r} or commit {commit!r} is not an owner/name and a sha")
++    url = f"https://github.com/{repo}/archive/{commit}.tar.gz"
++    fetch = ("import socket, sys, urllib.request; socket.setdefaulttimeout(120); "
++             "urllib.request.urlretrieve(sys.argv[1], sys.argv[2])")
++    return "\n".join([
++        "set -e",
++        "export PYTHONUNBUFFERED=1",
++        f'echo "[work] fetching {url}"',
++        f'python3 -c "{fetch}" {url} {TARBALL}',
++        f"mkdir -p {SRC}",
++        f"tar -xzf {TARBALL} -C {SRC} --strip-components=1",
++        f"python3 -m pip install --quiet --break-system-packages -e {SRC} {PINS}",
++        "exec python3 -m deluge.vast.host",
++        ""])
++
++
++def render_bootstrap(spec: dict, limit_minutes: int) -> str:
++    """The script ENTRYPOINT runs as PID 1; `timeout` hard-stops its work at the limit."""
++    return (_BOOTSTRAP.replace("@LIMIT@", str(limit_minutes))
++            .replace("@WORK@", shlex.quote(work_script(spec))))
++
++
++def encode_spec(spec: dict) -> str:
++    return base64.b64encode(json.dumps(spec, separators=(",", ":")).encode()).decode("ascii")
++
++
++def decode_spec(text: str) -> dict:
++    return json.loads(base64.b64decode(text, validate=True))
+diff --git a/deluge/vast/host.py b/deluge/vast/host.py
+new file mode 100644
+index 0000000..02ba305
+--- /dev/null
++++ b/deluge/vast/host.py
+@@ -0,0 +1,287 @@
++"""One Vast session of a run: what `python3 -m deluge.vast.host` does on the instance.
++
++The bootstrap (deluge/vast/bootstrap.py) has installed the repo at the run's
++commit and passes the spec in DELUGE_RUN_B64. This is deluge/chain/session.py's
++shape, with an HF scratch bucket in place of Kaggle outputs:
++
++  1. fewer CUDA devices of the run's GPU model than num_gpus -> report NO_GPU
++  2. download the data from the HF dataset repo and check it against its
++     checksums and provenance
++  3. fetch the run's newest checkpoint and log from scratch; a session that is
++     not the run's first and finds none refuses to train from step 0
++  4. upload the newest checkpoint every upload_minutes while
++  5. python -m deluge.train runs
++  6. always: upload the newest checkpoint, the log, the final eval and the
++     provenance, then session.json last, on its own; the watcher reads that
++
++Uploads retry and then give up quietly: the instance is about to be destroyed
++whatever happens, so a raise would only lose the session.json behind it.
++
++Only the standard library is imported at module level, as in session.py: torch
++and huggingface_hub are imported where they are used.
++"""
++
++import hashlib
++import json
++import os
++import re
++import signal
++import subprocess
++import sys
++import threading
++import time
++import traceback
++from pathlib import Path
++from typing import Callable, List, Optional
++
++WORK = Path("/tmp/deluge-work")     # /tmp is on the instance's own disk (Task 0)
++SRC = Path(__file__).resolve().parents[2]
++DATA_FILES = ("train.bin", "heldout.bin", "provenance.json", "checksums.json")
++CHECKPOINT = re.compile(r"step-\d{9}\.pt")
++LOG, FINAL_EVAL, SESSION = "log.jsonl", "final_eval.json", "session.json"
++UPLOAD_TRIES = 3
++BACKOFF_SECONDS = 10
++POLL_SECONDS = 60
++
++
++def log(message: str) -> None:
++    print(f"[host] {message}", flush=True)
++
++
++class Terminated(Exception):
++    """SIGTERM arrived before training: stop, and let the finally upload."""
++
++
++class SigtermHandler:
++    """SIGTERM raises Terminated before training, and is only noted from then on.
++
++    It comes from `timeout` at the limit, which signals the whole process group,
++    or from the bootstrap passing on a Vast stop to `timeout`. Either way
++    deluge.train gets it too, and stops at a step boundary, saves and exits 2.
++    Raising inside subprocess.run would SIGKILL it mid-save, so while it runs
++    the host waits for it; and once the final uploads start nothing may cut
++    them short.
++    """
++
++    def __init__(self):
++        self.received = False
++        self.raising = True
++
++    def __call__(self, signum, frame):
++        self.received = True
++        if self.raising:
++            self.raising = False
++            raise Terminated("SIGTERM")
++
++
++def cuda_device_names() -> List[str]:
++    try:
++        import torch
++    except ImportError:
++        return []
++    if not torch.cuda.is_available():
++        return []
++    return [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
++
++
++def gpu_matches(name: str, gpu: str) -> bool:
++    """torch's `NVIDIA GeForce RTX 5070 Ti` is Vast's `RTX 5070 Ti`, not `RTX 5070`."""
++    return name == gpu or name.endswith(" " + gpu)
++
++
++def hf_download(repo: str, filename: str, dest: Path) -> None:
++    from huggingface_hub import hf_hub_download   # reads HF_TOKEN from the environment
++    hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest)
++
++
++def sha256(path: Path) -> str:
++    digest = hashlib.sha256()
++    with open(path, "rb") as handle:
++        for block in iter(lambda: handle.read(1 << 20), b""):
++            digest.update(block)
++    return digest.hexdigest()
++
++
++def fetch_data(repo: str, dest: Path) -> Path:
++    """The dataset's files in dest, checked; returns train.bin."""
++    for filename in DATA_FILES:
++        hf_download(repo, filename, dest)
++    checksums = json.loads((dest / "checksums.json").read_text())
++    for filename in DATA_FILES[:-1]:
++        expected = checksums.get(filename)
++        if expected is None:
++            raise ValueError(f"checksums.json does not list {filename}")
++        size = (dest / filename).stat().st_size
++        if size != expected["size"] or sha256(dest / filename) != expected["sha256"]:
++            raise ValueError(f"{filename} does not match checksums.json")
++    provenance = json.loads((dest / "provenance.json").read_text())
++    train = dest / "train.bin"
++    if train.stat().st_size != 2 * provenance["tokens"]["train"]:    # uint16 tokens
++        raise ValueError(f"train.bin is {train.stat().st_size} bytes, not 2 x "
++                         f"{provenance['tokens']['train']} tokens")
++    return train
++
++
++def newest_checkpoint(out_dir: Path) -> Optional[Path]:
++    found = sorted(p for p in out_dir.glob("step-*.pt") if CHECKPOINT.fullmatch(p.name))
++    return found[-1] if found else None
++
++
++def upload(scratch, name: str, files: List[Path]) -> bool:
++    """Scratch.upload, tried UPLOAD_TRIES times; a failure is printed, never raised."""
++    names = [f.name for f in files]
++    for attempt in range(1, UPLOAD_TRIES + 1):
++        try:
++            scratch.upload(name, files)
++            log(f"uploaded {names}")
++            return True
++        except Exception as error:  # noqa: BLE001 - nothing may stop session.json
++            log(f"upload of {names} failed ({attempt}/{UPLOAD_TRIES}): {error!r}")
++            if attempt < UPLOAD_TRIES:
++                time.sleep(BACKOFF_SECONDS * attempt)
++    return False
++
++
++class Uploader:
++    """Sends the run's newest checkpoint, with its log, to scratch.
++
++    `uploaded` names the newest checkpoint known to be in scratch: fetched at
++    resume, or sent since. A background thread polls every POLL_SECONDS and
++    uploads once every_seconds have passed on `clock` and the checkpoint has
++    changed. stop() joins it, so the final upload never runs beside a periodic
++    one: Scratch.upload deletes every checkpoint but its own, and an older
++    upload finishing last would delete the newer checkpoint.
++    """
++
++    def __init__(self, scratch, name: str, out_dir: Path, every_seconds: float,
++                 clock: Callable[[], float], uploaded: Optional[str] = None):
++        self.scratch, self.name, self.out_dir = scratch, name, out_dir
++        self.every, self.clock = every_seconds, clock
++        self.uploaded = uploaded
++        self.due = clock() + every_seconds
++        self._stop = threading.Event()
++        self._thread: Optional[threading.Thread] = None
++
++    def send(self, files: List[Path]) -> None:
++        files = [f for f in files if f.exists()]
++        if files and upload(self.scratch, self.name, files):
++            sent = [f.name for f in files if CHECKPOINT.fullmatch(f.name)]
++            if sent:
++                self.uploaded = sent[-1]
++
++    def poll(self) -> None:
++        now = self.clock()
++        if now < self.due:
++            return
++        self.due = now + self.every
++        checkpoint = newest_checkpoint(self.out_dir)
++        if checkpoint is not None and checkpoint.name != self.uploaded:
++            self.send([checkpoint, self.out_dir / LOG])
++
++    def _loop(self) -> None:
++        while not self._stop.wait(POLL_SECONDS):
++            try:
++                self.poll()
++            except Exception:  # noqa: BLE001 - a bad poll must not end the uploads
++                traceback.print_exc()
++
++    def start(self) -> None:
++        self._thread = threading.Thread(target=self._loop, name="uploader", daemon=True)
++        self._thread.start()
++
++    def stop(self) -> None:
++        self._stop.set()
++        if self._thread is not None:
++            self._thread.join()
++
++
++def instance_id() -> Optional[int]:
++    try:
++        return int(os.environ.get("CONTAINER_ID", ""))
++    except ValueError:
++        return None
++
++
++def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
++         gpus: Callable[[], List[str]] = cuda_device_names,
++         clock: Callable[[], float] = time.monotonic, *, src: Path = SRC) -> int:
++    """Run one session; return its exit code, which session.json also records."""
++    from deluge.chain.session import resolve_data, tokens_seen, train_command
++    from deluge.chain.step import NO_GPU, NO_HANDOFF
++
++    run = spec["run"]
++    name = run["name"]
++    out_dir = work / "runs" / name
++    data_dir = work / "data"
++    record = {"run_id": run["run_id"], "session": spec["session"], "exit_code": 1,
++              "tokens_seen": 0, "checkpoint": False,
++              "vast": {"instance_id": instance_id(), "machine_id": spec["machine_id"]}}
++    uploader = Uploader(scratch, name, out_dir, spec["upload_minutes"] * 60, clock)
++    sigterm = SigtermHandler()
++    previous = signal.signal(signal.SIGTERM, sigterm)
++    try:
++        found = gpus()
++        matching = [n for n in found if gpu_matches(n, run["gpu"])]
++        log(f"GPUs {found}; {len(matching)} of the {run['num_gpus']} needed are {run['gpu']}")
++        if len(matching) < run["num_gpus"]:
++            record["exit_code"] = NO_GPU
++            return NO_GPU
++
++        work.mkdir(parents=True, exist_ok=True)
++        if run["data"] == "synthetic":
++            data = resolve_data("synthetic", work, work)
++        else:
++            data = fetch_data(spec["data_repo"], data_dir)
++
++        out_dir.mkdir(parents=True, exist_ok=True)
++        newest = scratch.newest_checkpoint(name)
++        if newest is None and not spec["first"]:
++            # The run has made progress, and its checkpoint is missing: training
++            # from step 0 would quietly throw that progress away.
++            log(f"session {spec['session']} found no checkpoint in scratch; "
++                f"refusing to start {name} from scratch")
++            record["exit_code"] = NO_HANDOFF
++            return NO_HANDOFF
++        if newest is not None:
++            scratch.fetch(name, out_dir, rf"^({re.escape(newest)}|{re.escape(LOG)})$")
++            uploader.uploaded = newest
++        log(f"{run['run_id']} session {spec['session']}, resuming from {newest}")
++
++        uploader.start()
++        # Vast runs are GPU runs; session.train_command adds --data-parallel at 2+.
++        cmd = train_command({**run, "accelerator": "gpu"}, data, out_dir,
++                            run["num_gpus"], src)
++        cmd += ["--micro-batch", str(run["micro_batch"]),
++                "--deadline-minutes", str(spec["deadline_minutes"])]
++        sigterm.raising = False
++        if sigterm.received:
++            raise Terminated("SIGTERM before training")
++        record["exit_code"] = run_cmd(cmd, cwd=str(src)).returncode
++    except Exception:  # noqa: BLE001 - anything at all must still reach session.json
++        traceback.print_exc()
++    finally:
++        sigterm.raising = False
++        uploader.stop()
++        uploader.send([p for p in (newest_checkpoint(out_dir), out_dir / LOG,
++                                   out_dir / FINAL_EVAL, data_dir / "provenance.json")
++                       if p is not None])
++        record["tokens_seen"] = tokens_seen(out_dir / LOG)
++        # Whether scratch holds a checkpoint of this run: fetched, or sent this session.
++        record["checkpoint"] = uploader.uploaded is not None
++        work.mkdir(parents=True, exist_ok=True)
++        (work / SESSION).write_text(json.dumps(record, indent=2) + "\n")
++        log(f"session: {record}")
++        upload(scratch, name, [work / SESSION])
++        signal.signal(signal.SIGTERM, previous)
++    return record["exit_code"]
++
++
++if __name__ == "__main__":
++    from huggingface_hub import HfApi       # reads HF_TOKEN from the environment
++
++    from deluge.vast.bootstrap import decode_spec
++    from deluge.vast.scratch import Scratch
++
++    spec = decode_spec(os.environ["DELUGE_RUN_B64"])
++    main(spec, WORK, Scratch(spec["scratch_bucket"], HfApi()))
++    sys.exit(0)     # the bootstrap destroys the instance whatever happened here
+diff --git a/tests/test_vast_bootstrap.py b/tests/test_vast_bootstrap.py
+new file mode 100644
+index 0000000..2ff1ba8
+--- /dev/null
++++ b/tests/test_vast_bootstrap.py
+@@ -0,0 +1,192 @@
++"""The bootstrap each Vast instance runs as PID 1, run here under bash with stub commands."""
++
++import base64
++import os
++import re
++import signal
++import subprocess
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from deluge.vast import bootstrap
++from deluge.vast.api import MAX_ENV_CHARS
++
++COMMIT = "5a53a68" + "0" * 33
++TOKEN = "hf_FakeTokenThatMustNeverBeRendered0123"
++
++
++def make_spec(**extra):
++    run = {"name": "m1-a0-cfc-s1", "model": "configs/model/m1-a0-cfc.yaml",
++           "train": "configs/train/m1.yaml", "data": "HeyLain/deluge-long4k:train.bin",
++           "gpu": "RTX 5070 Ti", "num_gpus": 1, "micro_batch": 2, "hours": 3.9,
++           "export": True, "model_impl": "deluge.model:build", "commit": COMMIT,
++           "run_id": "m1-a0-cfc-s1@2026-12-01T00:07:00Z"}
++    return {"run": run, "session": 1, "first": True, "repo": "heylain/Deluge",
++            "scratch_bucket": "HeyLain/deluge-scratch", "data_repo": "HeyLain/deluge-long4k",
++            "machine_id": 28078, "upload_minutes": 30, "deadline_minutes": 448, **extra}
++
++
++def top_level(text):
++    """The script's top-level command lines: no blanks, comments or function bodies."""
++    lines, in_function = [], False
++    for line in text.splitlines():
++        if in_function:
++            in_function = line != "}"
++        elif re.fullmatch(r"\w+\(\) \{", line):
++            in_function = True
++        elif line.strip() and not line.lstrip().startswith("#"):
++            lines.append(line)
++    return lines
++
++
++def function_body(text, name):
++    match = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}$", text, re.M | re.S)
++    assert match, f"no function {name}"
++    return match.group(1)
++
++
++# Records its name and arguments, one call per line: %q keeps the work's newlines escaped.
++STUB = '#!/bin/bash\n{ printf %s "${0##*/}"; printf " %q" "$@"; echo; } >> "$CALLS"\n'
++
++
++@pytest.fixture
++def box(tmp_path):
++    """A rendered bootstrap, stubs for timeout, python3 and sleep, a calls file, a marker."""
++    stubs = tmp_path / "stubs"
++    stubs.mkdir()
++    for name in ("timeout", "python3", "sleep"):
++        (stubs / name).write_text(STUB + "exit 0\n")
++        (stubs / name).chmod(0o755)
++    script = tmp_path / "boot.sh"
++    script.write_text(bootstrap.render_bootstrap(make_spec(), 600))
++    calls = tmp_path / "calls"
++    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "CALLS": str(calls),
++           "DELUGE_MARKER": str(tmp_path / "marker")}
++    return SimpleNamespace(stubs=stubs, script=script, calls=calls, env=env,
++                           marker=tmp_path / "marker")
++
++
++def called(box):
++    """The stubbed commands run so far, by name."""
++    if not box.calls.exists():
++        return []
++    return [line.split()[0] for line in box.calls.read_text().splitlines()]
++
++
++def test_bootstrap_destroys_on_every_exit():
++    text = bootstrap.render_bootstrap(make_spec(), 600)
++    first = top_level(text)[0]
++    match = re.fullmatch(r"trap (\w+) EXIT", first)
++    assert match, f"the first command is {first!r}, not the EXIT trap"
++    handler = function_body(text, match.group(1))
++    assert "https://console.vast.ai/api/v0/instances/" in handler
++    assert 'method="DELETE"' in handler and 'data=b"{}"' in handler
++    assert "CONTAINER_ID" in handler
++    assert '"Authorization": "Bearer " + os.environ' in handler
++    assert "CONTAINER_API_KEY" in handler
++    assert "range(5)" in handler and '.get("success") is True' in handler
++    assert "sleep 600 & wait $!" in handler
++
++
++def test_restarted_container_never_trains_twice(box):
++    first = subprocess.run(["bash", str(box.script)], env=box.env, capture_output=True,
++                           text=True, timeout=20)
++    assert called(box) == ["timeout", "python3", "sleep"], first.stdout + first.stderr
++    assert box.marker.exists()
++
++    box.calls.unlink()
++    second = subprocess.run(["bash", str(box.script)], env=box.env, capture_output=True,
++                            text=True, timeout=20)
++    assert called(box) == ["python3", "sleep"], second.stdout + second.stderr
++    assert "restart" in second.stdout
++
++
++def test_sigterm_during_work_destroys_promptly(box):
++    (box.stubs / "timeout").write_text(STUB + "exec /bin/sleep 30\n")
++    proc = subprocess.Popen(["bash", str(box.script)], env=box.env, start_new_session=True,
++                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++    try:
++        began = time.monotonic()
++        while "timeout" not in called(box):
++            assert proc.poll() is None and time.monotonic() - began < 5, "the work never started"
++            time.sleep(0.02)
++        proc.send_signal(signal.SIGTERM)
++        sent = time.monotonic()
++        proc.wait(timeout=5)
++        assert time.monotonic() - sent < 5
++        assert called(box) == ["timeout", "python3", "sleep"]
++    finally:
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++        proc.communicate()
++
++
++def test_bootstrap_wraps_work_in_timeout_with_limit():
++    for limit in (600, 468):
++        text = bootstrap.render_bootstrap(make_spec(), limit)
++        start = text.index(f"timeout --kill-after=5m {limit}m bash -c '")
++        rest = text[start:]
++        # In the background, then waited on: a foreground child would hold back the TERM trap.
++        assert re.match(r"timeout [^\n]*'.*?' &\nwork_pid=\$!\nwait \"\$work_pid\"\n", rest,
++                        re.S)
++    work = bootstrap.work_script(make_spec())
++    assert f"https://github.com/heylain/Deluge/archive/{COMMIT}.tar.gz" in work
++    assert "tar " in work and "python3 -m deluge.vast.host" in work
++
++
++def test_bootstrap_uses_only_tools_the_image_has():
++    text = bootstrap.render_bootstrap(make_spec(), 600)
++    assert not re.search(r"\b(git|curl|wget)\b", text)
++    (install,) = [line for line in text.splitlines() if "pip install" in line]
++    assert "--break-system-packages" in install
++    assert "huggingface_hub==1.33.0" in install and "hf-xet==1.8.0" in install
++    assert "[train]" not in install
++
++
++def test_bootstrap_has_no_secret_values():
++    spec = make_spec(hf_token=TOKEN)
++    spec["run"]["note"] = TOKEN
++    text = bootstrap.render_bootstrap(spec, 600)
++    assert TOKEN not in text
++    assert not re.search(r"set -x|\bprintenv\b|\benv\b", text)
++    for line in text.splitlines():
++        if re.search(r"\b(echo|printf)\b", line):
++            assert not re.search(r"CONTAINER_API_KEY|JUPYTER_TOKEN|OPEN_BUTTON_TOKEN|HF_TOKEN",
++                                 line), line
++
++
++def test_bootstrap_fits_the_env_limit():
++    spec = make_spec()
++    boot = base64.b64encode(bootstrap.render_bootstrap(spec, 468).encode()).decode()
++    assert len(boot) + len(bootstrap.encode_spec(spec)) + 100 < MAX_ENV_CHARS
++
++
++def test_entrypoint_runs_the_bootstrap(tmp_path):
++    # The one change: the script lands in tmp_path, not the shared /tmp.
++    assert bootstrap.ENTRYPOINT.count("/tmp/deluge-boot.sh") == 2
++    entrypoint = bootstrap.ENTRYPOINT.replace("/tmp/deluge-boot.sh", str(tmp_path / "boot.sh"))
++    wrote = tmp_path / "wrote"
++    script = f'printf ok > "{wrote}"\n'
++    env = {**os.environ, "DELUGE_BOOT_B64": base64.b64encode(script.encode()).decode()}
++    subprocess.run(["bash", "-c", entrypoint], env=env, check=True, timeout=10)
++    assert wrote.read_text() == "ok"
++
++
++def test_spec_roundtrips_through_base64():
++    spec = make_spec()
++    encoded = bootstrap.encode_spec(spec)
++    assert re.fullmatch(r"[A-Za-z0-9+/=]+", encoded)    # no space or quote for the CLI's --env
++    assert bootstrap.decode_spec(encoded) == spec
++
++
++def test_bash_syntax_is_valid(tmp_path):
++    for name, text in [("boot.sh", bootstrap.render_bootstrap(make_spec(), 600)),
++                       ("work.sh", bootstrap.work_script(make_spec()))]:
++        path = tmp_path / name
++        path.write_text(text)
++        result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
++        assert result.returncode == 0, result.stderr
+diff --git a/tests/test_vast_host.py b/tests/test_vast_host.py
+new file mode 100644
+index 0000000..c4feccb
+--- /dev/null
++++ b/tests/test_vast_host.py
+@@ -0,0 +1,412 @@
++"""host.py: one Vast session of a run, with fake commands, scratch and data: no network."""
++
++import hashlib
++import itertools
++import json
++import os
++import re
++import shutil
++import signal
++import subprocess
++import sys
++import threading
++import time
++import types
++from pathlib import Path
++
++import pytest
++
++from deluge.chain import step
++from deluge.vast import host
++
++NAME = "m1-a0-cfc-s1"
++GPU = "NVIDIA GeForce RTX 5070 Ti"      # what torch calls Vast's "RTX 5070 Ti"
++DATA = ["train.bin", "heldout.bin", "provenance.json", "checksums.json"]
++
++
++def make_spec(first=True, data="HeyLain/deluge-long4k:train.bin", gpu="RTX 5070 Ti",
++              num_gpus=1):
++    return {"run": {"name": NAME, "model": "configs/model/screen.yaml",
++                    "train": "configs/train/smoke.yaml", "data": data, "gpu": gpu,
++                    "num_gpus": num_gpus, "micro_batch": 2, "hours": 3.9, "export": True,
++                    "model_impl": "deluge.model:build", "commit": "abc123",
++                    "run_id": f"{NAME}@t0"},
++            "session": 2, "first": first, "repo": "heylain/Deluge",
++            "scratch_bucket": "HeyLain/deluge-scratch", "data_repo": "HeyLain/deluge-long4k",
++            "machine_id": 28078, "upload_minutes": 30, "deadline_minutes": 448}
++
++
++class FakeScratch:
++    """Scratch's interface over a dict of file name -> bytes, recording each upload."""
++
++    def __init__(self, files=None, failures=0):
++        self.files = dict(files or {})
++        self.uploads = []           # the file names of each upload call, in order
++        self.fetched = []
++        self.failures = failures    # upload calls still to fail
++
++    def newest_checkpoint(self, name):
++        assert name == NAME
++        found = sorted(f for f in self.files if f.startswith("step-"))
++        return found[-1] if found else None
++
++    def fetch(self, name, dest, pattern):
++        assert name == NAME
++        got = []
++        for rel, content in self.files.items():
++            if re.search(pattern, rel):
++                (Path(dest) / rel).write_bytes(content)
++                got.append(Path(dest) / rel)
++        self.fetched += [p.name for p in got]
++        return got
++
++    def upload(self, name, files):
++        assert name == NAME
++        self.uploads.append([Path(f).name for f in files])
++        if self.failures:
++            self.failures -= 1
++            raise RuntimeError("HTTP 503 from the bucket")
++        for f in files:
++            self.files[Path(f).name] = Path(f).read_bytes()
++
++    def session(self):
++        return json.loads(self.files["session.json"])
++
++
++class FakeCommands:
++    """Stands in for subprocess.run; deluge.train does `train`."""
++
++    def __init__(self, train=None):
++        self.calls, self.train = [], train
++
++    def __call__(self, cmd, **kwargs):
++        self.calls.append(cmd)
++        return subprocess.CompletedProcess(cmd, self.train(cmd) if self.train else 0)
++
++
++def trains(step_no=10, tokens=1000, code=0, final=False):
++    """A fake trainer: saves a checkpoint, logs its tokens, and exits `code`."""
++    def train(cmd):
++        out = Path(cmd[cmd.index("--out") + 1])
++        (out / f"step-{step_no:09d}.pt").write_bytes(b"checkpoint %d" % step_no)
++        with open(out / "log.jsonl", "a") as log:
++            log.write(json.dumps({"event": "step", "tokens_seen": tokens}) + "\n")
++        if final:
++            (out / "final_eval.json").write_text("{}\n")
++        return code
++    return train
++
++
++def write_checksums(repo: Path):
++    sums = {}
++    for name in DATA[:3]:
++        content = (repo / name).read_bytes()
++        sums[name] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
++    (repo / "checksums.json").write_text(json.dumps(sums))
++
++
++@pytest.fixture
++def hub(tmp_path, monkeypatch):
++    """The data repo, as a local folder that host.hf_download copies from."""
++    repo = tmp_path / "hub"
++    repo.mkdir()
++    (repo / "train.bin").write_bytes(bytes(range(100)))     # 50 uint16 tokens
++    (repo / "heldout.bin").write_bytes(bytes(20))
++    (repo / "provenance.json").write_text(json.dumps({"tokens": {"train": 50, "heldout": 10}}))
++    write_checksums(repo)
++    downloads = []
++
++    def download(repo_id, filename, dest):
++        assert repo_id == "HeyLain/deluge-long4k"
++        downloads.append(filename)
++        Path(dest).mkdir(parents=True, exist_ok=True)
++        shutil.copyfile(repo / filename, Path(dest) / filename)
++
++    monkeypatch.setattr(host, "hf_download", download)
++    return types.SimpleNamespace(dir=repo, downloads=downloads)
++
++
++@pytest.fixture
++def no_backoff(monkeypatch):
++    monkeypatch.setattr(host, "BACKOFF_SECONDS", 0)
++
++
++def run_host(tmp_path, spec, scratch, commands, gpus=(GPU,), clock=lambda: 0.0):
++    return host.main(spec, tmp_path / "work", scratch, run_cmd=commands,
++                     gpus=lambda: list(gpus), clock=clock, src=tmp_path / "src")
++
++
++def train_cmd(commands):
++    (cmd,) = [c for c in commands.calls if "deluge.train" in c]
++    return cmd
++
++
++@pytest.mark.parametrize("gpus, num_gpus", [
++    (("NVIDIA GeForce RTX 4090",), 1),
++    ((), 1),
++    ((GPU,), 2),
++])
++def test_wrong_gpu_reports_no_gpu_and_trains_nothing(tmp_path, hub, gpus, num_gpus):
++    scratch, commands = FakeScratch(), FakeCommands(trains())
++    code = run_host(tmp_path, make_spec(num_gpus=num_gpus), scratch, commands, gpus=gpus)
++    assert code == step.NO_GPU
++    assert scratch.session()["exit_code"] == step.NO_GPU
++    assert commands.calls == [] and hub.downloads == []
++    assert scratch.uploads == [["session.json"]]
++
++
++def test_gpu_name_match_is_exact_suffix(tmp_path, hub):
++    assert host.gpu_matches("NVIDIA GeForce RTX 5070 Ti", "RTX 5070 Ti")
++    assert host.gpu_matches("RTX 5070 Ti", "RTX 5070 Ti")
++    assert not host.gpu_matches("NVIDIA GeForce RTX 5070 Ti", "RTX 5070")
++    assert not host.gpu_matches("NVIDIA GeForce RTX 5070 Ti", "5070 Ti Super")
++    code = run_host(tmp_path, make_spec(gpu="RTX 5070"), FakeScratch(), FakeCommands())
++    assert code == step.NO_GPU
++
++
++def test_first_session_trains_from_scratch(tmp_path, hub):
++    scratch, commands = FakeScratch(), FakeCommands(trains(final=True))
++    assert run_host(tmp_path, make_spec(first=True), scratch, commands) == step.DONE
++    assert hub.downloads == DATA
++    assert scratch.fetched == []
++    assert len(commands.calls) == 1
++    assert scratch.uploads == [
++        ["step-000000010.pt", "log.jsonl", "final_eval.json", "provenance.json"],
++        ["session.json"]]
++    record = scratch.session()
++    assert record["run_id"] == f"{NAME}@t0" and record["session"] == 2
++    assert record["exit_code"] == step.DONE
++    assert record["tokens_seen"] == 1000 and record["checkpoint"] is True
++
++
++def test_resume_fetches_newest_checkpoint_from_scratch(tmp_path, hub):
++    log = json.dumps({"event": "step", "tokens_seen": 500}) + "\n"
++    scratch = FakeScratch({"step-000000020.pt": b"old", "step-000000040.pt": b"new",
++                           "log.jsonl": log.encode(), "session.json": b"{}"})
++
++    def train(cmd):
++        out = Path(cmd[cmd.index("--out") + 1])
++        assert (out / "step-000000040.pt").read_bytes() == b"new"
++        assert not (out / "step-000000020.pt").exists()
++        assert (out / "log.jsonl").read_text() == log
++        return trains(step_no=50, tokens=800, code=step.RESUMABLE)(cmd)
++
++    commands = FakeCommands(train)
++    assert run_host(tmp_path, make_spec(first=False), scratch, commands) == step.RESUMABLE
++    assert sorted(scratch.fetched) == ["log.jsonl", "step-000000040.pt"]
++    assert scratch.uploads[-2][0] == "step-000000050.pt"
++    record = scratch.session()
++    assert record["exit_code"] == step.RESUMABLE and record["tokens_seen"] == 800
++
++
++def test_resumed_session_without_checkpoint_refuses(tmp_path, hub):
++    scratch, commands = FakeScratch(), FakeCommands(trains())
++    assert run_host(tmp_path, make_spec(first=False), scratch, commands) == step.NO_HANDOFF
++    assert scratch.session()["exit_code"] == step.NO_HANDOFF
++    assert scratch.session()["checkpoint"] is False
++    assert commands.calls == []
++    assert scratch.uploads[-1] == ["session.json"]
++
++
++@pytest.mark.parametrize("damage", ["sha256", "size", "tokens", "unlisted"])
++def test_checksum_mismatch_fails_before_training(tmp_path, hub, damage):
++    sums = json.loads((hub.dir / "checksums.json").read_text())
++    if damage == "sha256":
++        sums["heldout.bin"]["sha256"] = "0" * 64
++    elif damage == "size":
++        sums["train.bin"]["size"] += 2
++    elif damage == "unlisted":
++        del sums["provenance.json"]
++    (hub.dir / "checksums.json").write_text(json.dumps(sums))
++    if damage == "tokens":
++        # Checksums that match the files, but a train.bin short of what provenance says.
++        (hub.dir / "provenance.json").write_text(json.dumps({"tokens": {"train": 51}}))
++        write_checksums(hub.dir)
++    scratch, commands = FakeScratch(), FakeCommands(trains())
++    assert run_host(tmp_path, make_spec(), scratch, commands) == 1
++    assert commands.calls == []
++    assert scratch.session()["exit_code"] == 1
++    assert scratch.uploads[-1] == ["session.json"]
++
++
++def test_train_command_has_micro_batch_and_deadline_and_no_dp_on_one_gpu(tmp_path, hub):
++    commands = FakeCommands(trains())
++    run_host(tmp_path, make_spec(), FakeScratch(), commands)
++    cmd = train_cmd(commands)
++    assert cmd[cmd.index("--micro-batch") + 1] == "2"
++    assert cmd[cmd.index("--deadline-minutes") + 1] == "448"
++    assert "--data-parallel" not in cmd
++    work = tmp_path / "work"
++    assert cmd[cmd.index("--data") + 1] == str(work / "data" / "train.bin")
++    assert cmd[cmd.index("--out") + 1] == str(work / "runs" / NAME)
++    assert cmd[cmd.index("--model") + 1] == str(tmp_path / "src" / "configs/model/screen.yaml")
++    assert cmd[cmd.index("--model-impl") + 1] == "deluge.model:build"
++
++    commands = FakeCommands(trains())
++    run_host(tmp_path, make_spec(num_gpus=2), FakeScratch(), commands, gpus=(GPU, GPU))
++    assert "--data-parallel" in train_cmd(commands)
++
++
++def test_session_json_uploaded_last_even_after_crash(tmp_path, hub):
++    def crash(cmd):
++        trains()(cmd)
++        raise OSError("the trainer could not start")
++
++    scratch = FakeScratch()
++    assert run_host(tmp_path, make_spec(), scratch, FakeCommands(crash)) == 1
++    assert scratch.uploads == [["step-000000010.pt", "log.jsonl", "provenance.json"],
++                               ["session.json"]]
++    assert scratch.session()["exit_code"] == 1
++
++
++@pytest.fixture
++def sigterm_guard():
++    """A no-op SIGTERM handler, so a stray signal never kills pytest."""
++    guard = lambda signum, frame: None  # noqa: E731
++    previous = signal.signal(signal.SIGTERM, guard)
++    yield guard
++    signal.signal(signal.SIGTERM, previous)
++
++
++def test_sigterm_still_uploads_session_json_last(tmp_path, hub, monkeypatch, sigterm_guard):
++    # During training the TERM reaches deluge.train too (timeout signals the whole
++    # process group), which saves and exits 2; the host only waits for that.
++    def stopped(cmd):
++        os.kill(os.getpid(), signal.SIGTERM)
++        return trains(code=step.RESUMABLE)(cmd)
++
++    scratch = FakeScratch()
++    assert run_host(tmp_path, make_spec(), scratch, FakeCommands(stopped)) == step.RESUMABLE
++    assert scratch.uploads == [["step-000000010.pt", "log.jsonl", "provenance.json"],
++                               ["session.json"]]
++    assert scratch.session()["exit_code"] == step.RESUMABLE
++
++    # Before training, the TERM raises, and the same final upload follows.
++    copy = host.hf_download
++
++    def download(repo_id, filename, dest):
++        os.kill(os.getpid(), signal.SIGTERM)
++        copy(repo_id, filename, dest)       # reached only if the TERM did not raise
++
++    monkeypatch.setattr(host, "hf_download", download)
++    scratch, commands = FakeScratch(), FakeCommands(trains())
++    assert run_host(tmp_path / "again", make_spec(), scratch, commands) == 1
++    assert commands.calls == []
++    assert scratch.uploads == [["session.json"]]
++    assert signal.getsignal(signal.SIGTERM) is sigterm_guard
++
++
++def test_session_json_records_instance_and_machine(tmp_path, hub, monkeypatch):
++    monkeypatch.setenv("CONTAINER_ID", "63428615")
++    scratch = FakeScratch()
++    run_host(tmp_path, make_spec(), scratch, FakeCommands(trains()))
++    record = scratch.session()
++    assert record["vast"] == {"instance_id": 63428615, "machine_id": 28078}
++    assert set(record) == {"run_id", "session", "exit_code", "tokens_seen", "checkpoint",
++                           "vast"}
++
++
++def test_upload_failure_is_retried_then_swallowed(tmp_path, hub, no_backoff, capsys):
++    # Two failures: the third try lands.
++    scratch = FakeScratch(failures=2)
++    assert run_host(tmp_path, make_spec(), scratch, FakeCommands(trains())) == step.DONE
++    files = ["step-000000010.pt", "log.jsonl", "provenance.json"]
++    assert scratch.uploads == [files, files, files, ["session.json"]]
++    assert scratch.session()["checkpoint"] is True
++
++    # Every try fails: three of each, nothing raised, and it says so.
++    scratch = FakeScratch(failures=100)
++    assert run_host(tmp_path / "again", make_spec(), scratch,
++                    FakeCommands(trains())) == step.DONE
++    assert scratch.uploads == [files] * 3 + [["session.json"]] * 3
++    assert "HTTP 503" in capsys.readouterr().out
++    record = json.loads((tmp_path / "again" / "work" / "session.json").read_text())
++    assert record["exit_code"] == step.DONE and record["checkpoint"] is False
++
++
++def test_periodic_upload_only_when_checkpoint_changes(tmp_path):
++    now = [0.0]
++    out = tmp_path / "out"
++    out.mkdir()
++    scratch = FakeScratch()
++    uploader = host.Uploader(scratch, NAME, out, every_seconds=1800, clock=lambda: now[0])
++
++    def save(step_no):
++        (out / f"step-{step_no:09d}.pt").write_bytes(b"x")
++        (out / "log.jsonl").write_text("{}\n")
++
++    uploader.poll()
++    save(10)
++    now[0] = 1799
++    uploader.poll()
++    assert scratch.uploads == []                        # not due yet
++    now[0] = 1800
++    uploader.poll()
++    assert scratch.uploads == [["step-000000010.pt", "log.jsonl"]]
++    now[0] = 3600
++    uploader.poll()
++    assert len(scratch.uploads) == 1                    # due, but unchanged
++    save(20)
++    now[0] = 3700
++    uploader.poll()
++    assert len(scratch.uploads) == 1                    # changed, but not due
++    now[0] = 5400
++    uploader.poll()
++    assert scratch.uploads[-1] == ["step-000000020.pt", "log.jsonl"]
++
++    # A checkpoint fetched from scratch at resume is already there.
++    resumed = host.Uploader(scratch, NAME, out, every_seconds=1800, clock=lambda: now[0],
++                            uploaded="step-000000020.pt")
++    now[0] = 9000
++    resumed.poll()
++    assert len(scratch.uploads) == 2
++
++
++def test_final_upload_waits_for_a_periodic_one(tmp_path, hub, monkeypatch):
++    # Scratch.upload deletes every other checkpoint, so two at once could lose the newest.
++    monkeypatch.setattr(host, "POLL_SECONDS", 0.01)
++    periodic = threading.Event()
++
++    class SlowScratch(FakeScratch):
++        busy = overlapped = False
++
++        def upload(self, name, files):
++            self.overlapped |= self.busy
++            self.busy = True
++            if not periodic.is_set():
++                periodic.set()
++                time.sleep(0.2)
++            super().upload(name, files)
++            self.busy = False
++
++    def train(cmd):
++        trains()(cmd)
++        assert periodic.wait(5), "no periodic upload"
++        return 0
++
++    scratch = SlowScratch()
++    always_due = itertools.count(0, 3600).__next__
++    run_host(tmp_path, make_spec(), scratch, FakeCommands(train), clock=always_due)
++    assert not scratch.overlapped
++    assert scratch.uploads == [["step-000000010.pt", "log.jsonl"],
++                               ["step-000000010.pt", "log.jsonl", "provenance.json"],
++                               ["session.json"]]
++
++
++def test_synthetic_data_skips_the_download(tmp_path, hub):
++    scratch, commands = FakeScratch(), FakeCommands(trains())
++    run_host(tmp_path, make_spec(data="synthetic"), scratch, commands)
++    assert hub.downloads == []
++    data = Path(train_cmd(commands)[train_cmd(commands).index("--data") + 1])
++    assert data.parent == tmp_path / "work" and data.stat().st_size > 0
++    assert scratch.uploads == [["step-000000010.pt", "log.jsonl"], ["session.json"]]
++
++
++def test_data_comes_from_the_dataset_repo(tmp_path, monkeypatch):
++    calls = []
++    fake = types.ModuleType("huggingface_hub")
++    fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
++    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
++    host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
++    assert calls == [{"repo_id": "HeyLain/deluge-long4k", "repo_type": "dataset",
++                      "filename": "train.bin", "local_dir": tmp_path}]

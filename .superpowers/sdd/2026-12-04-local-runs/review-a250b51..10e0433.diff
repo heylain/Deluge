@@ -1,0 +1,278 @@
+# Review package: a250b51..HEAD
+
+## Commits
+10e0433 local: alert emails (local-watch.yml)
+
+## Files changed
+ .github/workflows/local-watch.yml |  34 ++++++++++
+ deluge/local/watch.py             |  83 ++++++++++++++++++++++++
+ tests/test_local_watch.py         | 131 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 248 insertions(+)
+
+## Diff
+diff --git a/.github/workflows/local-watch.yml b/.github/workflows/local-watch.yml
+new file mode 100644
+index 0000000..5208ce3
+--- /dev/null
++++ b/.github/workflows/local-watch.yml
+@@ -0,0 +1,34 @@
++name: local-watch
++
++# Emails the owner (GitHub's own failed-run mail) when a push to the local
++# runner's state file brings a new alert, and once a day when the PC has gone
++# silent while `running`. `stopped` and `idle` never fail the daily check.
++on:
++  push:
++    branches: [master]
++    paths: [".github/local/state.json"]
++  schedule:
++    - cron: "41 21 * * *"   # daily; 08:11 Adelaide in summer
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  watch:
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    steps:
++      # Full history: a push can carry a backlog of commits, and the check
++      # compares with the commit before the push (github.event.before).
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.12"
++      - run: pip install -e .
++      - run: >-
++          python -m deluge.local.watch
++          --event ${{ github.event_name == 'push' && 'push' || 'schedule' }}
++          --before "${{ github.event.before }}"
+diff --git a/deluge/local/watch.py b/deluge/local/watch.py
+new file mode 100644
+index 0000000..9536055
+--- /dev/null
++++ b/deluge/local/watch.py
+@@ -0,0 +1,83 @@
++"""Alert check for the local runner's public state file.
++
++Run by .github/workflows/local-watch.yml: a failed run is what emails the owner.
++On a push it fails when the state carries an alert the commit before the push did
++not; on the daily schedule it fails when a `running` state has gone quiet.
++"""
++
++import argparse
++import json
++import subprocess
++import sys
++from datetime import datetime, timedelta, timezone
++from typing import Any, Dict, Optional
++
++from . import STATE
++
++State = Dict[str, Any]
++
++
++def new_alert(previous: Optional[State], current: State) -> Optional[str]:
++    """The current alert's message when it is set and differs from the previous one.
++
++    The whole {"message", "time"} object is compared, so the same message raised
++    again later (a new time) fires again.
++    """
++    alert = current.get("alert")
++    if not alert or alert == (previous or {}).get("alert"):
++        return None
++    return alert["message"]
++
++
++def silent(state: State, now: datetime, limit: timedelta = timedelta(hours=24)) -> bool:
++    """A `running` state not updated for longer than `limit` (or never)."""
++    if state.get("status") != "running":
++        return False
++    try:
++        updated = datetime.fromisoformat(state["updated"])
++    except (KeyError, TypeError, ValueError):
++        return True
++    if updated.tzinfo is None:
++        updated = updated.replace(tzinfo=timezone.utc)
++    return now - updated > limit
++
++
++def state_at(sha: Optional[str]) -> Optional[State]:
++    """The state file as committed at `sha`; None for no/zero sha or no file."""
++    if not sha or set(sha) == {"0"}:
++        return None
++    shown = subprocess.run(["git", "show", f"{sha}:{STATE.as_posix()}"],
++                           capture_output=True, text=True)
++    if shown.returncode != 0:
++        return None
++    try:
++        return json.loads(shown.stdout)
++    except ValueError:
++        return None
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(prog="deluge.local.watch")
++    parser.add_argument("--event", choices=["push", "schedule"], required=True)
++    parser.add_argument("--before", default="")
++    args = parser.parse_args(argv)
++    if not STATE.exists():
++        print("no local state file yet; nothing to watch")
++        return 0
++    current = json.loads(STATE.read_text())
++    if args.event == "push":
++        message = new_alert(state_at(args.before), current)
++        if message:
++            print(f"::error::{message}")
++            return 1
++        print("checked the pushed state: no new alert")
++        return 0
++    if silent(current, datetime.now(timezone.utc)):
++        print(f"::error::local runner silent: running, last update {current.get('updated')}")
++        return 1
++    print(f"checked for silence: status {current.get('status')}, updated {current.get('updated')}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/test_local_watch.py b/tests/test_local_watch.py
+new file mode 100644
+index 0000000..5ba01c6
+--- /dev/null
++++ b/tests/test_local_watch.py
+@@ -0,0 +1,131 @@
++"""local-watch: alert emails and the silence check."""
++
++import json
++import subprocess
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++import yaml
++
++from deluge.local.watch import main, new_alert, silent
++
++WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/local-watch.yml"
++NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
++
++
++def alert(message, time="2026-12-04T01:00:00+00:00"):
++    return {"message": message, "time": time}
++
++
++def test_a_new_alert_fires_once():
++    a, b = {"alert": alert("x")}, {"alert": alert("y")}
++    assert new_alert(a, dict(a)) is None
++    assert new_alert(a, b) == "y"
++    assert new_alert(a, {"alert": None}) is None
++    assert new_alert(None, a) == "x"
++    assert new_alert({}, a) == "x"
++    # the same message raised again later carries a new time and emails again
++    assert new_alert(a, {"alert": alert("x", "2026-12-04T05:00:00+00:00")}) == "x"
++
++
++def test_silence_only_while_running():
++    def state(status, hours):
++        return {"status": status, "updated": (NOW - timedelta(hours=hours)).isoformat()}
++
++    assert not silent(state("stopped", 72), NOW)
++    assert not silent(state("idle", 72), NOW)
++    assert silent(state("running", 25), NOW)
++    assert not silent(state("running", 23), NOW)
++    assert silent({"status": "running"}, NOW)
++
++
++def test_workflow_triggers_and_permissions():
++    text = WORKFLOW.read_text()
++    workflow = yaml.safe_load(text)
++    triggers = workflow.get("on", workflow.get(True))
++    assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
++    assert triggers["push"] == {"branches": ["master"], "paths": [".github/local/state.json"]}
++    assert triggers["schedule"] == [{"cron": "41 21 * * *"}]
++    assert workflow["permissions"] == {"contents": "read"}
++    assert "secrets." not in text
++    steps = workflow["jobs"]["watch"]["steps"]
++    assert steps[0]["with"]["fetch-depth"] == 0
++    assert "--before" in "".join(s.get("run", "") for s in steps)
++
++
++def git(repo, *args):
++    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True,
++                          text=True).stdout.strip()
++
++
++def commit(repo, state):
++    path = repo / ".github/local/state.json"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(state))
++    git(repo, "add", "-A")
++    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "s")
++    return git(repo, "rev-parse", "HEAD")
++
++
++def repo_at(tmp_path, monkeypatch):
++    git(tmp_path, "init", "-q")
++    monkeypatch.chdir(tmp_path)
++    return tmp_path
++
++
++def base(**kw):
++    return {"status": "running", "updated": datetime.now(timezone.utc).isoformat(),
++            "alert": None, **kw}
++
++
++def test_the_first_push_has_no_previous_state(tmp_path, monkeypatch, capsys):
++    repo = repo_at(tmp_path, monkeypatch)
++    commit(repo, base(alert=alert("boom")))
++    zeros = "0" * 40
++    assert main(["--event", "push", "--before", zeros]) == 1
++    assert "::error::boom" in capsys.readouterr().out
++    assert main(["--event", "push", "--before", ""]) == 1
++    assert main(["--event", "push"]) == 1
++
++
++def test_push_compares_with_the_commit_before(tmp_path, monkeypatch, capsys):
++    repo = repo_at(tmp_path, monkeypatch)
++    first = commit(repo, base())
++    second = commit(repo, base(alert=alert("boom")))
++    assert main(["--event", "push", "--before", first]) == 1
++    third = commit(repo, base(alert=alert("boom")))
++    assert main(["--event", "push", "--before", second]) == 0
++    # comparing HEAD with itself raises nothing
++    assert main(["--event", "push", "--before", git(repo, "rev-parse", "HEAD")]) == 0
++    assert third
++
++
++def test_a_backlog_push_keeps_the_alert(tmp_path, monkeypatch):
++    repo = repo_at(tmp_path, monkeypatch)
++    before = commit(repo, base())
++    commit(repo, base(alert=alert("boom")))
++    commit(repo, base(alert=alert("boom")))   # heartbeat
++    assert main(["--event", "push", "--before", before]) == 1
++
++
++def test_before_with_no_file_is_no_previous(tmp_path, monkeypatch):
++    repo = repo_at(tmp_path, monkeypatch)
++    (repo / "x").write_text("x")
++    git(repo, "add", "x")
++    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
++    before = git(repo, "rev-parse", "HEAD")
++    commit(repo, base(alert=alert("boom")))
++    assert main(["--event", "push", "--before", before]) == 1
++
++
++def test_schedule_fails_only_on_silence(tmp_path, monkeypatch, capsys):
++    repo_at(tmp_path, monkeypatch)
++    assert main(["--event", "schedule"]) == 0   # no state file yet
++    old = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
++    commit(tmp_path, base(updated=old, alert=alert("old")))
++    assert main(["--event", "schedule"]) == 1
++    assert "::error::" in capsys.readouterr().out
++    commit(tmp_path, base(status="stopped", updated=old))
++    assert main(["--event", "schedule"]) == 0
++    commit(tmp_path, base())
++    assert main(["--event", "schedule"]) == 0

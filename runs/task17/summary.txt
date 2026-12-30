@@ -1,0 +1,9 @@
+STEP1 ok
+STEP3 ok (data/smoke present)
+STEP2 exit 0 : 556 passed, 8 skipped in 10.92s
+STEP4 ok: per-GPU micro-batch 2 (micro_batch 4 in base.yaml)
+STEP5 A0_scan_only: ok exit 0; final full_loss 6.449229422772068; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 11.781; tokens/s median 40768.2; last step loss 6.455101311206818; skipped 0 at steps []; non-finite losses at []
+STEP5 A1_conv_baseline: ok exit 0; final full_loss 5.692156933588219; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 9.309; tokens/s median 51199.3; last step loss 5.74534198641777; skipped 0 at steps []; non-finite losses at []
+STEP5 A1_lru_baseline: ok exit 0; final full_loss 6.456577650297387; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 11.562; tokens/s median 43038.0; last step loss 6.462142005562782; skipped 0 at steps []; non-finite losses at []
+STEP5 A0_transformer_baseline: ok exit 0; final full_loss 6.48042305600229; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 10.086; tokens/s median 31679.8; last step loss 6.486330687999725; skipped 0 at steps []; non-finite losses at []
+DONE 2026-11-05T12:02:14+10:30

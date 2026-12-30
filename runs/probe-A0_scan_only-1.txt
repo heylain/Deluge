@@ -1,0 +1,6 @@
+[train] 110.0M params (110.0M active), 80 steps x 262144 tokens = 0.02B, 64 x micro_batch 1, dtype fp16
+[train] {'t': 1793838662.585, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 8.2036 lr 5.40e-04 42222.4 tok/s
+[train] {'t': 1793838747.218, 'event': 'stop', 'step': 11, 'reason': 'deadline', 'complete': False, 'checkpoint': 'runs/probe-A0_scan_only-1/step-000000011.pt', 'elapsed_seconds': 84.6}
+[train] deadline at step 11 (0.003B tokens), checkpoint runs/probe-A0_scan_only-1/step-000000011.pt

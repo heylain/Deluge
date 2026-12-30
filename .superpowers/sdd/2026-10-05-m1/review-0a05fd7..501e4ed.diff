@@ -1,0 +1,151 @@
+# Review package: 0a05fd7..501e4ed
+
+## Commits
+501e4ed model: restore per-build seeding; rewrite init-loss test comment
+
+## Files changed
+ tests/test_model.py | 37 ++++++++++++++++---------------------
+ 1 file changed, 16 insertions(+), 21 deletions(-)
+
+## Diff
+diff --git a/tests/test_model.py b/tests/test_model.py
+index 174dee7..54abbf3 100644
+--- a/tests/test_model.py
++++ b/tests/test_model.py
+@@ -2,21 +2,21 @@
+ contracts the trainer and the evaluator call."""
+ 
+ import math
+ from pathlib import Path
+ 
+ import pytest
+ import torch
+ 
+ from deluge.config import ModelConfig, load_model_config
+ from deluge.model import build
+-from deluge.model.init import STD, output_std
++from deluge.model.init import STD
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ ARMS = ["A0_scan_only", "A1_conv_baseline", "A1_lru_baseline", "A0_transformer_baseline"]
+ 
+ TINY = dict(d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=16, chunk=8,
+             summary_sources=[], vocab_size=128, tie_embeddings=True, n_units=1,
+             n_sink=2, ffn={"type": "dense", "d_ff": 128}, mod=None, mtp=None)
+ TINY_MIXERS = {
+     "cfc": {"type": "cfc", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
+             "delta_aware": True, "a_min": 0.9, "a_max": 0.999},
+@@ -27,76 +27,71 @@ TINY_MIXERS = {
+ 
+ 
+ def tiny(kind: str) -> ModelConfig:
+     return ModelConfig.from_dict({**TINY, "mixer": TINY_MIXERS[kind]})
+ 
+ 
+ def arm(name: str) -> ModelConfig:
+     return load_model_config(REPO / f"configs/ablations/{name}.yaml")
+ 
+ 
+-@pytest.fixture(scope="module")
+-def arm_models():
+-    """Build all four ARM models once per module. Reused by tests that need them."""
+-    torch.manual_seed(0)
+-    return {name: build(arm(name)) for name in ARMS}
+-
+-
+ @pytest.mark.parametrize("name", ARMS)
+ def test_the_built_model_has_exactly_the_configured_parameters(name):
+     # The M1 param match is made in config.py; it only holds if the modules
+     # are what config.py costs. On the meta device: no memory, no init time.
+     cfg = arm(name)
+     with torch.device("meta"):
+         model = build(cfg)
+     assert sum(p.numel() for p in model.parameters()) == cfg.params().total
+ 
+ 
+ @pytest.mark.parametrize("name", ARMS)
+-def test_a_fresh_model_starts_near_the_uniform_loss(name, arm_models):
++def test_a_fresh_model_starts_near_the_uniform_loss(name):
+     # ln V + sigma^2 / 2, with sigma = STD * sqrt(d_model) ~ 0.55 the logit SD a
+     # tied std-0.02 embedding gives through a unit-RMS final norm: ~10.53 nats.
+-    # This detects stream scale through the final norm, streams swamped by
+-    # something other than the embedding, and non-finite values. It does not
+-    # detect a gate that starts closed (mixer-level gate test pins that) or a
+-    # residual branch that starts too loud (the depth-std check below pins that).
++    # It sees only a stream dominated by the input embedding (output projections
++    # near zero: 15.3 nats), a logit scale off by more than ~2x, and non-finite
++    # values. The final norm hides the residual stream's scale, so it does not see
++    # a gate that starts closed (the mixer-level gate test pins that) or a residual
++    # branch that starts too loud (the depth-std check below pins that).
+     cfg = arm(name)
+-    model = arm_models[name]
++    torch.manual_seed(0)
++    model = build(cfg)
+     tokens = torch.randint(0, cfg.vocab_size, (2, 129), generator=torch.Generator().manual_seed(0))
+     with torch.no_grad():
+         loss, _ = model(tokens[:, :-1], tokens[:, 1:])
+     expected = math.log(cfg.vocab_size) + (STD * math.sqrt(cfg.d_model)) ** 2 / 2
+     assert abs(loss.item() - expected) < 0.3, f"{loss.item():.3f} against {expected:.3f}"
+ 
+     # Spec §4.4: residual-branch output projections have std = STD / sqrt(2 * n_blocks).
+     # Every model has exactly 2 * n_blocks output projections (mixer.W_out/W_o + ffn.W_down).
+     # Without this check, breaking the depth scaling (e.g., using STD instead) passes
+     # the suite: the final RMS norm fixes the logit SD whatever the residual stream is.
+-    target_std = output_std(cfg.n_blocks)
++    target_std = STD / math.sqrt(2 * cfg.n_blocks)
+     tolerance = 0.03  # within 3% relative
+     output_projections = []
+-    for block in model.blocks:
++    for i, block in enumerate(model.blocks):
+         # Mixer: W_out (CfC, LRU, gated conv) or W_o (attention)
+         if hasattr(block.mixer, "W_out"):
+-            output_projections.append(block.mixer.W_out.weight)
++            output_projections.append((i, "mixer", block.mixer.W_out.weight))
+         elif hasattr(block.mixer, "W_o"):
+-            output_projections.append(block.mixer.W_o.weight)
++            output_projections.append((i, "mixer", block.mixer.W_o.weight))
+         # FFN: W_down
+-        output_projections.append(block.ffn.W_down.weight)
++        output_projections.append((i, "ffn", block.ffn.W_down.weight))
+ 
+     assert len(output_projections) == 2 * cfg.n_blocks, \
+         f"Expected {2 * cfg.n_blocks} output projections, got {len(output_projections)}"
+-    for proj in output_projections:
++    for block_idx, component, proj in output_projections:
+         actual_std = proj.float().std().item()
+         error = abs(actual_std - target_std) / target_std
+         assert error < tolerance, \
+-            f"Output projection std {actual_std:.6f} deviates {100*error:.1f}% from target {target_std:.6f}"
++            f"Block {block_idx} {component}: std {actual_std:.6f} deviates {100*error:.1f}% from target {target_std:.6f}"
+ 
+ 
+ @pytest.mark.parametrize("kind", TINY_MIXERS)
+ def test_a_tiny_model_overfits_one_batch(kind):
+     torch.manual_seed(0)
+     model = build(tiny(kind))
+     tokens = torch.randint(0, 128, (2, 33), generator=torch.Generator().manual_seed(1))
+     optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
+     losses = []
+     for _ in range(150):
+
+## Full commit messages
+501e4ed
+model: restore per-build seeding; rewrite init-loss test comment
+
+The fixture shared nothing: the parameter-count test builds on meta and
+cannot reuse device models. Dropping it restores the plan's per-case
+torch.manual_seed(0) builds and avoids holding four 110M models at once.
+
+The loss check comment claimed it detects "streams swamped by something
+other than the embedding", but the measurements showed otherwise: it only
+sees embedding-dominated streams (output projections near zero), gross
+logit-scale errors, and non-finite values. Rewrite the comment per the
+review's findings.
+
+Target std now comes from spec §4.4's formula, not from code under test,
+so a wrong formula in init.py cannot move model and target together. Error
+messages now name the failing block and component (mixer or ffn).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

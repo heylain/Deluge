@@ -1,0 +1,50 @@
+# Review package: 2c531d7..HEAD
+
+## Commits
+68c6b91 data: the provenance test checks the piece length it hands over
+
+## Files changed
+ tests/test_data.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/tests/test_data.py b/tests/test_data.py
+index b49646c..3b8e531 100644
+--- a/tests/test_data.py
++++ b/tests/test_data.py
+@@ -134,21 +134,22 @@ def test_a_partial_final_piece_is_never_read():
+ 
+ def test_rejects_pieces_that_do_not_fit_the_sequence_length():
+     with pytest.raises(ValueError, match="pieces of 65"):
+         TokenStream(pieces(), seq_len=32, seed=3, piece_len=PIECE)
+ 
+ 
+ def test_from_path_reads_the_piece_length_from_provenance(tmp_path):
+     path = tmp_path / "train.bin"
+     pieces().tofile(path)
+     (tmp_path / "provenance.json").write_text('{"piece_len": 65}')
+-    assert TokenStream.from_path(path, seq_len=64, seed=3).n_sequences == 10
++    s = TokenStream.from_path(path, seq_len=64, seed=3)
++    assert s.piece_len == PIECE and s.stride == PIECE and s.n_sequences == 10
+ 
+ 
+ def test_without_provenance_the_stream_is_contiguous_as_before(tmp_path):
+     path = tmp_path / "tokens.bin"
+     pieces().tofile(path)
+     s = TokenStream.from_path(path, seq_len=64, seed=3)
+     assert s.piece_len is None and s.n_sequences == (650 - 1) // 64
+ 
+ 
+ def test_piece_batches_reads_pieces_in_file_order():
+
+## Full commit messages
+68c6b91
+data: the provenance test checks the piece length it hands over
+
+The old assertion (n_sequences == 10) held both in piece mode (10 pieces
+of 65 tokens) and contiguous mode (650 tokens at seq_len=64), so it did not
+verify the provenance hand-off. Now the test asserts piece_len and stride too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

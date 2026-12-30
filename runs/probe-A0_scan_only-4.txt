@@ -1,0 +1,28 @@
+[W1105 11:03:58.242350373 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 1048576000 bytes (free: 775487488, total: 16698310656).
+[W1105 11:03:58.304107283 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 1048576000 bytes (free: 800653312, total: 16698310656).
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/LAIN/dev/Deluge/deluge/train/__main__.py", line 5, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/home/LAIN/dev/Deluge/deluge/train/trainer.py", line 405, in main
+    outcome = run(args)
+  File "/home/LAIN/dev/Deluge/deluge/train/trainer.py", line 376, in run
+    return loop.run(seed_dirs=[Path(d) for d in args.resume_from])
+           ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/LAIN/dev/Deluge/deluge/train/loop.py", line 190, in run
+    result = self.step_fn(self.batches_for_step(self.step), lr)
+  File "/home/LAIN/dev/Deluge/deluge/train/trainer.py", line 177, in step_fn
+    output = forward(x, y)
+  File "/home/LAIN/dev/Deluge/.venv-cuda/lib/python3.14/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/home/LAIN/dev/Deluge/.venv-cuda/lib/python3.14/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/home/LAIN/dev/Deluge/deluge/model/model.py", line 66, in forward
+    logits = F.linear(self.norm(x), self.embed.weight)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1000.00 MiB. GPU 0 has a total capacity of 15.55 GiB of which 763.56 MiB is free. Including non-PyTorch memory, this process has 14.25 GiB memory in use. Of the allocated memory 13.72 GiB is allocated by PyTorch, and 248.94 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+[train] 110.0M params (110.0M active), 80 steps x 262144 tokens = 0.02B, 16 x micro_batch 4, dtype fp16
+[train] {'t': 1793838838.051, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend

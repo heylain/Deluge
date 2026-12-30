@@ -1,0 +1,362 @@
+# Review package: 10e0433..HEAD
+
+## Commits
+a601001 local: runbook records that Remote Control needs no terminal
+6aeae30 local: systemd units, setup and the runbook
+
+## Files changed
+ docs/local.md                   | 156 ++++++++++++++++++++++++++++++++++++++++
+ ops/local/claude-remote.service |  16 +++++
+ ops/local/deluge-local.service  |  18 +++++
+ ops/local/setup.sh              |  55 ++++++++++++++
+ tests/test_local_ops.py         |  72 +++++++++++++++++++
+ 5 files changed, 317 insertions(+)
+
+## Diff
+diff --git a/docs/local.md b/docs/local.md
+new file mode 100644
+index 0000000..4e338a5
+--- /dev/null
++++ b/docs/local.md
+@@ -0,0 +1,156 @@
++# Running on your own PC
++
++Batch 2 trains on this machine's RTX 5070 Ti, one run at a time, unattended.
++A systemd user service, the runner (`python -m deluge.local run`), picks the
++next run from `configs/local/runs.yaml`, trains it with the trainer, hands the
++result off through the scratch bucket, and moves on. It works from its own
++clone, `~/.local/share/deluge-local/clone`, so your own `~/dev/Deluge` is never
++touched. A second service keeps Claude Remote Control running in
++`~/dev/Deluge`, so you can use the Claude phone app while away.
++
++**Cost.** Power is 33.88c/kWh. Batch 2 is about 90 GPU-hours. Only the GPU's
++256 W was measured; the wall draw is an estimate of 0.35-0.45 kW, so about
++31-41 kWh, roughly A$11-14 for the batch.
++
++## Setup
++
++Once:
++
++```
++~/dev/Deluge/ops/local/setup.sh
++```
++
++It clones the repo into `~/.local/share/deluge-local/clone` (with the `store`
++credential helper), makes a venv there with the pinned torch, triton, numpy,
++pyyaml and huggingface_hub, copies the two units into `~/.config/systemd/user/`
++and reloads systemd. It enables and starts nothing, and it is safe to run again
++(an existing clone and venv are reused). After pulling a change to a unit file,
++run it again to copy the new one.
++
++Then:
++
++```
++systemctl --user enable --now claude-remote
++```
++
++and check the BIOS has "Restore on AC power loss" set to power on. Linux
++cannot see that setting; without it a power cut leaves the PC off.
++
++Remote Control runs as a plain user service and needs no terminal (checked
++2026-12-04: it connected, attached a session and stayed active), so no `tmux`
++wrapper is used. Its output is a terminal UI, so `journalctl --user -u
++claude-remote` shows its status lines mixed with escape codes. The phone app is
++the real interface.
++
++## Nights
++
++At bedtime:
++
++```
++systemctl --user start deluge-local
++```
++
++The service is not enabled, so it does not start by itself. Rebooting into
++Windows in the morning stops it cleanly: the trainer saves, the state says
++`stopped`, and nothing alerts.
++
++## Away
++
++Before leaving:
++
++```
++systemctl --user enable --now deluge-local
++```
++
++It then starts at every login, so after any reboot that lands in Linux (SDDM
++autologin) it resumes from the last checkpoint. Back home, if you want nights
++only again:
++
++```
++systemctl --user disable deluge-local
++```
++
++## Status
++
++```
++cd ~/dev/Deluge && .venv/bin/python -m deluge.local status
++```
++
++It prints the live run, its step, tokens seen, tokens/s and time left, the
++queue behind it, pending hand-offs, the alert and the last finished runs. A
++phone session can run it too.
++
++To watch live:
++
++```
++journalctl --user -u deluge-local -f
++tail -f ~/.local/share/deluge-local/runs/<name>/train.out
++```
++
++The runner owns `.github/local/state.json`. Edit it by hand only while the
++runner is stopped: a hand edit made during a run is overwritten. (The file is
++public, so it holds names, commits, times and counts only.)
++
++## Adding a run from the phone
++
++In a Remote Control session (approve each command in the app): edit
++`configs/local/runs.yaml`, commit with a message starting `local:`, and push.
++The runner pulls before it picks, so the run is taken after the current one.
++A fix pushed mid-batch reaches the next run that starts, not one already
++running. Run names must be unused across the Kaggle, Vast and local state
++files.
++
++## What each email means
++
++GitHub emails you when `local-watch` fails. Each new alert emails once. The
++alert text is also in `status`.
++
++- **Gave up on a run:** the trainer crashed 3 times in a row without progress.
++  The run is marked failed and the runner moved on. Read
++  `runs/<name>/train.out` and the journal.
++- **Refused a run:** it will not start, and the message says why: a missing
++  config, the code imports from outside the run's worktree, the state records a
++  checkpoint but none is on disk, or no `final_eval.json` where one is needed.
++- **Name already taken:** the run's name is used in the Kaggle or Vast state
++  or already finished here. Rename it in `runs.yaml`.
++- **Hand-off pending 6 h:** a finished run has not reached the scratch bucket.
++  The runner keeps retrying; check the network and the Hub login.
++- **Data failing its checksums:** the downloaded dataset does not match.
++  Nothing trains until it does.
++- **Data fetch failing for an hour:** the Hub or network is down.
++- **Low disk (under 20 GB):** no new run starts. Clean `runs/` (below).
++- **Wrong GPU:** the device is not the one the run asks for.
++- **No sleep block:** `systemd-inhibit` failed, so the PC may suspend mid-run.
++- **Runner restarted 3 times in 6 h:** systemd keeps bringing it back, but
++  something is crashing it. Read `journalctl --user -u deluge-local`.
++- **Silent for 24 h:** the daily check found `running` with no update for a
++  day: the PC is off, stuck in Windows or crashed. If the BIOS setting is
++  right, check the power.
++
++## Stopping
++
++```
++systemctl --user stop deluge-local
++```
++
++The runner stops the trainer, which saves; allow up to 5 minutes. State goes
++to `stopped` and the daily check ignores it. If it was enabled for being away,
++also `systemctl --user disable deluge-local`.
++
++## Cleaning up
++
++After the batch, once every run is handed off (`status` shows no pending
++hand-offs and the checkpoints are in `HeyLain/deluge-runs`):
++
++```
++rm -rf ~/.local/share/deluge-local/runs/<name> ~/.local/share/deluge-local/worktrees/<name>
++```
++
++Keep `data/` (the dataset) unless the disk needs it. Whole removal: stop and
++disable both services, delete `~/.config/systemd/user/deluge-local.service`
++and `claude-remote.service`, run `systemctl --user daemon-reload`, then delete
++`~/.local/share/deluge-local/`.
++
++## Rehearsal
++
++Not yet run.
+diff --git a/ops/local/claude-remote.service b/ops/local/claude-remote.service
+new file mode 100644
+index 0000000..56445b1
+--- /dev/null
++++ b/ops/local/claude-remote.service
+@@ -0,0 +1,16 @@
++[Unit]
++Description=Claude Code Remote Control for ~/dev/Deluge
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++WorkingDirectory=%h/dev/Deluge
++# The user manager's PATH lacks ~/.local/bin, where claude (and tools it runs) live.
++Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
++# Default permission mode: each command is approved from the app.
++ExecStart=%h/.local/bin/claude remote-control --name deluge --spawn same-dir --permission-mode default
++Restart=always
++RestartSec=30
++
++[Install]
++WantedBy=default.target
+diff --git a/ops/local/deluge-local.service b/ops/local/deluge-local.service
+new file mode 100644
+index 0000000..3f3ed20
+--- /dev/null
++++ b/ops/local/deluge-local.service
+@@ -0,0 +1,18 @@
++[Unit]
++Description=Deluge local runner (batch 2 on this PC's GPU)
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++WorkingDirectory=%h/.local/share/deluge-local/clone
++ExecStart=%h/.local/share/deluge-local/venv/bin/python -m deluge.local run
++Environment=HF_HUB_DISABLE_XET=1
++Restart=on-failure
++RestartSec=60
++# The runner stops its trainer itself (the trainer saves on SIGTERM), so give it
++# time. mixed: SIGTERM goes to the runner only; SIGKILL to the rest at the timeout.
++TimeoutStopSec=300
++KillMode=mixed
++
++[Install]
++WantedBy=default.target
+diff --git a/ops/local/setup.sh b/ops/local/setup.sh
+new file mode 100755
+index 0000000..a772eb7
+--- /dev/null
++++ b/ops/local/setup.sh
+@@ -0,0 +1,55 @@
++#!/usr/bin/env bash
++# One-time (and re-runnable) setup for the local runner. Installs the two
++# systemd units but does not turn either on: see docs/local.md.
++set -euo pipefail
++
++repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++base="$HOME/.local/share/deluge-local"
++clone="$base/clone"
++venv="$base/venv"
++units="$HOME/.config/systemd/user"
++torch_index="https://download.pytorch.org/whl/cu130"
++
++mkdir -p "$base"/{data,runs,worktrees}
++
++# 1. The runner's own clone (never ~/dev/Deluge's working tree).
++if [ -d "$clone/.git" ]; then
++    git -C "$clone" fetch origin
++    echo "clone: kept $clone (fetched)"
++else
++    git clone "$(git -C "$repo" remote get-url origin)" "$clone"
++    echo "clone: created $clone"
++fi
++git -C "$clone" config credential.helper store
++
++# 2. The venv (reused if it exists).
++if [ -x "$venv/bin/python" ]; then
++    echo "venv: reusing $venv"
++else
++    uv venv --python 3.14 "$venv"
++    echo "venv: created $venv"
++fi
++
++# 3. The pinned versions. deluge itself is not installed: it is imported from
++# the working directory (the clone, or a run's worktree).
++uv pip install --python "$venv/bin/python" --extra-index-url "$torch_index" \
++    "torch==2.14.0+cu130" "triton==3.8.0" "numpy==2.5.4" \
++    "pyyaml==6.0.3" "huggingface_hub==1.33.0"
++echo "venv: pinned versions installed"
++
++# 4. Copy (not link) the units, then reload.
++mkdir -p "$units"
++install -m 644 "$repo/ops/local/deluge-local.service" "$units/deluge-local.service"
++install -m 644 "$repo/ops/local/claude-remote.service" "$units/claude-remote.service"
++systemctl --user daemon-reload
++echo "units: installed into $units; systemd reloaded"
++
++cat <<'NEXT'
++
++Nothing is switched on. Next steps, with the commands, are in docs/local.md:
++  1. Log in to Claude Code once, then turn on the claude-remote service.
++  2. Nights: start the deluge-local service at bedtime.
++  3. Away: enable the deluge-local service before leaving.
++  4. Check the BIOS "Restore on AC power loss" setting.
++  5. Status: cd ~/dev/Deluge && .venv/bin/python -m deluge.local status
++NEXT
+diff --git a/tests/test_local_ops.py b/tests/test_local_ops.py
+new file mode 100644
+index 0000000..e24b9a1
+--- /dev/null
++++ b/tests/test_local_ops.py
+@@ -0,0 +1,72 @@
++"""The systemd units and setup.sh under ops/local/ (text checks, nothing is run)."""
++
++import re
++import subprocess
++from pathlib import Path
++
++OPS = Path(__file__).resolve().parent.parent / "ops" / "local"
++RUNBOOK = Path(__file__).resolve().parent.parent / "docs" / "local.md"
++
++
++def _section(text, name):
++    match = re.search(rf"^\[{name}\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
++    assert match, name
++    return match.group(1)
++
++
++def _keys(text, name):
++    return [line.strip() for line in _section(text, name).splitlines() if "=" in line]
++
++
++def test_runner_unit():
++    text = (OPS / "deluge-local.service").read_text()
++    service = _keys(text, "Service")
++    for line in ("TimeoutStopSec=300", "Restart=on-failure", "RestartSec=60",
++                 "KillMode=mixed", "Environment=HF_HUB_DISABLE_XET=1",
++                 "WorkingDirectory=%h/.local/share/deluge-local/clone"):
++        assert line in service
++    assert ("ExecStart=%h/.local/share/deluge-local/venv/bin/python "
++            "-m deluge.local run") in service
++    assert "After=network-online.target" in _keys(text, "Unit")
++    assert "WantedBy=default.target" in _keys(text, "Install")
++
++
++def test_remote_unit():
++    text = (OPS / "claude-remote.service").read_text()
++    service = _keys(text, "Service")
++    exec_start = [k for k in service if k.startswith("ExecStart=")][0]
++    assert "remote-control" in exec_start
++    assert "--permission-mode default" in exec_start
++    assert "bypassPermissions" not in text
++    assert exec_start.startswith("ExecStart=%h/.local/bin/claude ")
++    path = [k for k in service if k.startswith("Environment=PATH=")][0]
++    assert path.startswith("Environment=PATH=%h/.local/bin")
++    for line in ("Restart=always", "RestartSec=30", "WorkingDirectory=%h/dev/Deluge"):
++        assert line in service
++    assert "WantedBy=default.target" in _keys(text, "Install")
++
++
++def test_setup_script():
++    script = OPS / "setup.sh"
++    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
++    text = script.read_text()
++    assert "set -euo pipefail" in text
++    assert "systemctl --user enable" not in text
++    assert not re.search(r"systemctl\s+(--user\s+)?(enable|start|restart)", text)
++    assert not re.search(r"systemctl[^\n]*\b(enable|start)\b", text)
++    assert "ln -s" not in text
++    assert "install -m 644" in text
++    assert "systemctl --user daemon-reload" in text
++    assert "https://download.pytorch.org/whl/cu130" in text
++    for pin in ("torch==2.14.0+cu130", "triton==3.8.0", "numpy==2.5.4",
++                "pyyaml==6.0.3", "huggingface_hub==1.33.0"):
++        assert pin in text
++
++
++def test_runbook_exists():
++    text = RUNBOOK.read_text()
++    for needle in ("33.88", "systemctl --user start deluge-local",
++                   "enable --now deluge-local", "Restore on AC power loss",
++                   "deluge.local status", "state.json", "journalctl --user -u deluge-local -f",
++                   "## Rehearsal", "Not yet run"):
++        assert needle in text

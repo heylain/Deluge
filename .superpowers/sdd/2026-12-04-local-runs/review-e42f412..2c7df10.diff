@@ -1,0 +1,284 @@
+# Review package: e42f412..HEAD
+
+## Commits
+2c7df10 local: the training process, its sleep block held apart from it
+
+## Files changed
+ deluge/local/process.py              | 114 +++++++++++++++++++++++++++++++++
+ tests/fixtures/local_fake_trainer.py |  22 +++++++
+ tests/test_local_process.py          | 118 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 254 insertions(+)
+
+## Diff
+diff --git a/deluge/local/process.py b/deluge/local/process.py
+new file mode 100644
+index 0000000..f63b2f3
+--- /dev/null
++++ b/deluge/local/process.py
+@@ -0,0 +1,114 @@
++"""One local training session: the trainer, and a sleep block held apart from it.
++
++The trainer is never wrapped in systemd-inhibit: on SIGTERM systemd-inhibit
++exits at once while its child is still saving. The block is a separate holder
++process (`systemd-inhibit ... sleep infinity`) ended after the trainer exits.
++"""
++import os
++import signal
++import subprocess
++from pathlib import Path
++from typing import Dict, List, Optional
++
++from deluge.chain.session import train_command as _chain_train_command
++
++
++def train_command(entry: Dict, worktree: Path, data: Path, out_dir: Path) -> List[str]:
++    cmd = _chain_train_command({**entry, "accelerator": "gpu"}, data, out_dir, 1, worktree)
++    return cmd + ["--micro-batch", str(entry["micro_batch"]), "--deadline-minutes", "0"]
++
++
++class TrainProcess:
++    def __init__(self, cmd: List[str], cwd: Path, log_path: Path, why: str,
++                 inhibit: bool = True):
++        self.cmd = cmd
++        self.cwd = cwd
++        self.log_path = log_path
++        self.why = why
++        self.inhibit = inhibit
++        self.inhibited = False
++        self.trainer: Optional[subprocess.Popen] = None
++        self.holder: Optional[subprocess.Popen] = None
++        self._log = None
++
++    def start(self) -> None:
++        if self.inhibit:
++            self._start_holder()
++        self.log_path.parent.mkdir(parents=True, exist_ok=True)
++        self._log = open(self.log_path, "ab")
++        try:
++            self.trainer = subprocess.Popen(
++                self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
++                stdin=subprocess.DEVNULL, start_new_session=True)
++        except BaseException:
++            self._log.close()
++            self._end_holder()
++            raise
++
++    def _start_holder(self) -> None:
++        try:
++            self.holder = subprocess.Popen(
++                ["systemd-inhibit", "--what=sleep:idle", "--who=deluge-local",
++                 f"--why={self.why}", "--mode=block", "sleep", "infinity"],
++                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL, start_new_session=True)
++        except OSError:
++            self.holder = None
++            return
++        try:
++            self.holder.wait(timeout=0.3)       # exiting at once means it failed
++        except subprocess.TimeoutExpired:
++            self.inhibited = True
++        else:
++            self.holder = None
++
++    def poll(self) -> Optional[int]:
++        return None if self.trainer is None else self.trainer.poll()
++
++    def stop(self) -> None:
++        """SIGTERM to the trainer's pid only: its own handler saves, and a group
++        signal could kill helpers (ptxas during Triton JIT) mid-save."""
++        if self.trainer is not None and self.trainer.poll() is None:
++            try:
++                self.trainer.send_signal(signal.SIGTERM)
++            except ProcessLookupError:
++                pass
++
++    def wait(self) -> int:
++        code = self.trainer.wait()
++        try:
++            os.killpg(self.trainer.pid, signal.SIGTERM)     # what is left of its group
++        except (ProcessLookupError, PermissionError):
++            pass
++        self._end_holder()
++        if self._log is not None:
++            self._log.close()
++            self._log = None
++        return code
++
++    def _end_holder(self) -> None:
++        holder, self.holder = self.holder, None
++        self.inhibited = False
++        if holder is None:
++            return
++        try:
++            # the whole group: signalling systemd-inhibit alone would leave
++            # `sleep infinity` alive, and it may hold the lock fd
++            os.killpg(holder.pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++        try:
++            holder.wait(timeout=5)
++        except subprocess.TimeoutExpired:
++            try:
++                os.killpg(holder.pid, signal.SIGKILL)
++            except ProcessLookupError:
++                pass
++            holder.wait()
++
++
++def import_check(python: str, worktree: Path) -> Path:
++    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd)."""
++    out = subprocess.run([python, "-c", "import deluge; print(deluge.__file__)"],
++                         cwd=str(worktree), capture_output=True, text=True, check=True)
++    return Path(out.stdout.strip().splitlines()[-1]).resolve()
+diff --git a/tests/fixtures/local_fake_trainer.py b/tests/fixtures/local_fake_trainer.py
+new file mode 100644
+index 0000000..c578876
+--- /dev/null
++++ b/tests/fixtures/local_fake_trainer.py
+@@ -0,0 +1,22 @@
++"""Stands in for deluge.train: sleeps until SIGTERM, "saves", exits 2.
++
++Usage: local_fake_trainer.py DIR [crash]. Touches DIR/ready once its handler
++is installed and DIR/saved after the "save"; "crash" exits 1 at once.
++"""
++import signal
++import sys
++import time
++from pathlib import Path
++
++out = Path(sys.argv[1])
++if len(sys.argv) > 2 and sys.argv[2] == "crash":
++    sys.exit(1)
++
++stopping = []
++signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
++(out / "ready").touch()
++while not stopping:
++    time.sleep(0.05)
++time.sleep(1)
++(out / "saved").touch()
++sys.exit(2)
+diff --git a/tests/test_local_process.py b/tests/test_local_process.py
+new file mode 100644
+index 0000000..3ff5bce
+--- /dev/null
++++ b/tests/test_local_process.py
+@@ -0,0 +1,118 @@
++import os
++import shutil
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import pytest
++
++from deluge.local.process import TrainProcess, import_check, train_command
++
++FAKE = Path(__file__).parent / "fixtures" / "local_fake_trainer.py"
++
++
++@pytest.fixture
++def procs():
++    made = []
++    yield made
++    for p in made:
++        for proc in (p.trainer, p.holder):
++            if proc is not None and proc.poll() is None:
++                proc.kill()
++                proc.wait()
++
++
++def make(procs, tmp_path, *args, inhibit=True):
++    p = TrainProcess([sys.executable, str(FAKE), str(tmp_path), *args], tmp_path,
++                     tmp_path / "logs" / "train.out", "deluge test", inhibit=inhibit)
++    procs.append(p)
++    return p
++
++
++def wait_for(path, seconds=10):
++    end = time.time() + seconds
++    while not path.exists():
++        assert time.time() < end, f"{path} never appeared"
++        time.sleep(0.02)
++
++
++def held():
++    out = subprocess.run(["systemd-inhibit", "--list"], capture_output=True, text=True).stdout
++    return "deluge-local" in out
++
++
++def test_stop_waits_for_the_trainer_to_save(procs, tmp_path):
++    p = make(procs, tmp_path, inhibit=False)
++    p.start()
++    wait_for(tmp_path / "ready")
++    assert p.poll() is None
++    p.stop()
++    p.stop()
++    assert p.wait() == 2
++    assert (tmp_path / "saved").exists()
++    p.stop()                      # safe after exit
++
++
++@pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
++def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
++    p = make(procs, tmp_path)
++    p.start()
++    wait_for(tmp_path / "ready")
++    assert p.inhibited
++    assert held()
++    pgid = p.holder.pid
++    p.stop()
++    assert p.wait() == 2
++    assert not held()
++    with pytest.raises(ProcessLookupError):     # nothing of the holder's group lives on
++        os.killpg(pgid, 0)
++
++
++def test_a_crash_returns_its_code(procs, tmp_path):
++    p = make(procs, tmp_path, "crash", inhibit=False)
++    p.start()
++    assert p.wait() == 1
++    assert p.poll() == 1
++    assert not p.inhibited
++
++
++def test_a_missing_holder_does_not_stop_training(procs, tmp_path, monkeypatch):
++    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
++    p = make(procs, tmp_path, "crash")
++    p.cmd[0] = sys.executable
++    p.start()
++    assert not p.inhibited
++    assert p.wait() == 1
++
++
++def test_the_log_is_appended(procs, tmp_path):
++    log = tmp_path / "logs" / "train.out"
++    log.parent.mkdir()
++    log.write_text("before\n")
++    p = make(procs, tmp_path, "crash", inhibit=False)
++    p.start()
++    p.wait()
++    assert log.read_text().startswith("before\n")
++
++
++def test_train_command_pins_micro_batch_and_no_deadline(tmp_path):
++    entry = {"model": "configs/m.yaml", "train": "configs/t.yaml",
++             "model_impl": "hybrid", "micro_batch": 2}
++    cmd = train_command(entry, tmp_path / "wt", tmp_path / "data", tmp_path / "out")
++    assert cmd[-4:] == ["--micro-batch", "2", "--deadline-minutes", "0"]
++    assert cmd[cmd.index("--model") + 1].startswith(str(tmp_path / "wt"))
++    assert cmd[cmd.index("--train") + 1].startswith(str(tmp_path / "wt"))
++    assert "--device" not in cmd
++
++
++def test_import_check_reports_the_worktrees_package(tmp_path):
++    (tmp_path / "deluge").mkdir()
++    (tmp_path / "deluge" / "__init__.py").write_text("")
++    found = import_check(sys.executable, tmp_path)
++    assert found == (tmp_path / "deluge" / "__init__.py").resolve()
++
++
++def test_import_check_raises_when_the_command_fails(tmp_path):
++    with pytest.raises(subprocess.CalledProcessError):
++        import_check("false", tmp_path)

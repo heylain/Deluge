@@ -1,0 +1,22 @@
+{
+  "dataset": "HuggingFaceFW/fineweb-edu",
+  "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+  "files": "sample/10BT/*.parquet",
+  "shards": 14,
+  "documents": 9672101,
+  "gpt2_tokens": 9972918177,
+  "calibration": {
+    "documents": 3021,
+    "ratio": 1.1134893495661982,
+    "ratio_quantile": 0.999,
+    "ratio_at_quantile": 1.3220667174363188,
+    "prefilter": 3000
+  },
+  "yield": {
+    "documents": 9672101,
+    "prefiltered": 470481,
+    "qualifying": 339094,
+    "pieces": 574937,
+    "tokens": 2355516889
+  }
+}

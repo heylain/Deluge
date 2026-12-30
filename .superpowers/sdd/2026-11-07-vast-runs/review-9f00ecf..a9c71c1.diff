@@ -1,0 +1,136 @@
+# Review package: 9f00ecf..a9c71c1
+
+## Commits
+a9c71c1 vast: a session.json naming another instance is not fresh
+
+## Files changed
+ deluge/vast/step.py     | 17 +++++++++++++----
+ tests/test_vast_step.py | 36 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 48 insertions(+), 5 deletions(-)
+
+## Diff
+diff --git a/deluge/vast/step.py b/deluge/vast/step.py
+index 4d534bb..717947c 100644
+--- a/deluge/vast/step.py
++++ b/deluge/vast/step.py
+@@ -58,25 +58,34 @@ def affordable(state: State, new: List[Tuple[float, float]], balance: float) ->
+     `new` holds (limit_hours, dph) pairs. Rounded so float noise cannot flip an
+     exact fit (7.8 h x $0.35 + 9.8 h x $0.40 is $6.65).
+     """
+     live = [(run["limit_hours"], run["dph"]) for run in state["runs"].values()
+             if run["instance_id"] is not None]
+     worst = sum(hours * dph for hours, dph in live + list(new))
+     return round(worst, 9) <= balance
+ 
+ 
+ def _fresh(session: Optional[Dict[str, Any]], run: Run) -> Optional[Dict[str, Any]]:
+-    """session.json only counts if it is this session's, as in deluge.chain.step."""
+-    if (isinstance(session, dict) and session.get("run_id") == run["run_id"]
++    """session.json only counts if it is this session's, as in deluge.chain.step.
++
++    One that names its instance must also name the run's (Ruling 18). A session
++    number is reused when a launch is lost (its commit, or a `create` that errored
++    after Vast made the instance), and the orphan's file is not the new one's.
++    """
++    if not (isinstance(session, dict) and session.get("run_id") == run["run_id"]
+             and session.get("session") == run["session"]):
+-        return session
+-    return None
++        return None
++    vast = session.get("vast")
++    named = vast.get("instance_id") if isinstance(vast, dict) else None
++    if named is not None and named != run["instance_id"]:
++        return None
++    return session
+ 
+ 
+ def _release(run: Run) -> None:
+     """The run no longer holds an instance; what the tick recorded at launch goes."""
+     run.update(instance_id=None, machine_id=None, dph=None, launched_at=None,
+                offline_since=None)
+ 
+ 
+ def _exclude(run: Run) -> None:
+     if run["machine_id"] is not None and run["machine_id"] not in run["exclude_machines"]:
+diff --git a/tests/test_vast_step.py b/tests/test_vast_step.py
+index a11ce43..054f5f8 100644
+--- a/tests/test_vast_step.py
++++ b/tests/test_vast_step.py
+@@ -3,21 +3,23 @@
+ decide() is pure, so these need no Vast, no scratch, no clock and no GitHub.
+ """
+ 
+ import copy
+ from datetime import datetime, timedelta, timezone
+ 
+ import pytest
+ 
+ from deluge.chain.step import DONE, MAX_CRASHES, NO_GPU, NO_HANDOFF, RESUMABLE
+ from deluge.vast.api import Instance
+-from deluge.vast.step import Destroy, Fail, Launch, affordable, decide, initial_state
++from deluge.vast.step import (
++    Destroy, Fail, Launch, _fresh, affordable, decide, initial_state,
++)
+ 
+ NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+ FIRST_LAUNCH = NOW - timedelta(days=1)
+ COMMIT = "0123456789abcdef0123456789abcdef01234567"
+ IMAGE = "pytorch/pytorch@sha256:" + "9" * 64
+ CONFIG = {"label": "deluge", "offline_hours": 2, "slack_minutes": 30, "max_wrong_gpu": 3,
+           "low_balance": 1.0, "upload_minutes": 30, "image": IMAGE,
+           "scratch_bucket": "HeyLain/deluge-scratch"}
+ 
+ 
+@@ -385,20 +387,52 @@ def test_stale_session_json_is_ignored():
+     run = launched(session=2, last_tokens=1000)
+     stale = report(run, DONE, 5000, session=1)
+     state, actions = tick(state_of(run), sessions={"a0": stale})
+     assert actions == [Launch("a0")]
+     assert state["done"] == []
+     after = state["runs"]["a0"]
+     assert after["crash_streak"] == 1 and after["last_tokens"] == 1000
+     assert after["session"] == 3
+ 
+ 
++def test_orphan_session_json_with_other_instance_id_is_ignored():
++    # Ruling 18: the launch of instance 201 was lost (its commit, or a create that
++    # errored after Vast made it), so 202 runs the same session number. 201's
++    # session.json is not 202's result.
++    run = launched(session=2, instance_id=202, machine_id=22, last_tokens=1000,
++                   crash_streak=1)
++    start = state_of(run)
++    orphan = report(run, NO_GPU, 0)
++    orphan["vast"] = {"instance_id": 201, "machine_id": 21}
++    state, actions = tick(start, instances=[instance(run, "running")],
++                          sessions={"a0": orphan})
++    assert actions == [] and state == start
++
++
++def test_session_json_naming_an_instance_is_not_fresh_for_a_run_without_one():
++    run = waiting("a0", session=2)
++    named = {**report(run, DONE, 5000), "vast": {"instance_id": 201, "machine_id": 21}}
++    assert _fresh(named, run) is None
++
++
++def test_session_json_without_an_instance_id_keeps_the_run_and_session_rule():
++    run = launched(instance_id=202)
++    for vast in ({"instance_id": None, "machine_id": 22}, {"machine_id": 22}, None):
++        record = report(run, DONE, 5000)
++        if vast is None:
++            del record["vast"]
++        else:
++            record["vast"] = vast
++        assert _fresh(record, run) == record
++    assert _fresh(report(run, DONE, 5000), run) is not None     # names 202 itself
++
++
+ def test_session_json_of_another_run_id_is_ignored():
+     run = launched(last_tokens=1000)
+     other = {**report(run, DONE, 5000), "run_id": "a0@2026-11-01T00:00:00+00:00"}
+     state, actions = tick(state_of(run), sessions={"a0": other})
+     assert actions == [Launch("a0")] and state["done"] == []
+ 
+ 
+ # ---- rows 12-13: leftovers -------------------------------------------------------- #
+ 
+ def test_unknown_labelled_instance_is_destroyed():

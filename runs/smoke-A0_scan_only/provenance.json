@@ -1,0 +1,47 @@
+{
+  "dataset": "HuggingFaceFW/fineweb-edu",
+  "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+  "files": "sample/100BT/*.parquet",
+  "files_read": [
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00000.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00001.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00002.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00003.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00004.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00005.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00006.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00007.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00008.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/000_00009.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/001_00000.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/001_00001.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/001_00002.parquet",
+    "datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/100BT/001_00003.parquet"
+  ],
+  "tokenizer": "mistralai/Mistral-7B-v0.1",
+  "tokenizer_revision": "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+  "tokenizers_version": "0.23.2",
+  "vocab_size": 32000,
+  "builder_commit": "a82614e5132e113b72c6067f9bda99ec0a60b2ad",
+  "piece_len": 4097,
+  "prefilter_gpt2_tokens": 3000,
+  "split": "blake2b(text utf-8, digest_size=16) as a big-endian integer, mod 100 < 1: heldout, else train; heldout.bin in digest order",
+  "train_tokens_target": 2400000000,
+  "documents": {
+    "read": 9733793,
+    "prefiltered": 486362,
+    "qualifying": 344970,
+    "short": 141392,
+    "train": 341422,
+    "heldout": 3548
+  },
+  "tokens": {
+    "train": 2400002115,
+    "heldout": 25319460
+  },
+  "dtype": "uint16",
+  "bytes": {
+    "train.bin": 4800004230,
+    "heldout.bin": 50638920
+  }
+}

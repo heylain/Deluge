@@ -1,0 +1,12 @@
+A0_scan_only	1	2	-	11	7.285	42248.7
+A0_scan_only	2	2	-	12	11.781	40932.9
+A0_scan_only	4	1	oom	0	None	None
+A1_conv_baseline	1	2	-	17	6.078	52303.1
+A1_conv_baseline	2	2	-	17	9.309	51212.2
+A1_conv_baseline	4	1	oom	0	None	None
+A1_lru_baseline	1	2	-	15	7.168	44883.8
+A1_lru_baseline	2	2	-	14	11.562	43090.7
+A1_lru_baseline	4	1	oom	0	None	None
+A0_transformer_baseline	1	2	-	10	6.629	30919.9
+A0_transformer_baseline	2	2	-	10	10.086	31651.5
+A0_transformer_baseline	4	1	oom	0	None	None

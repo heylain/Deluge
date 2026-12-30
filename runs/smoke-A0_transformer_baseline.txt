@@ -1,0 +1,16 @@
+[train] 110.1M params (110.1M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793841405.148, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 8.2219 lr 5.40e-04 31680.6 tok/s
+[train] step 20 loss 7.2713 lr 5.78e-04 31682.2 tok/s
+[train] step 30 loss 7.0543 lr 5.08e-04 31687.9 tok/s
+[train] step 40 loss 6.8921 lr 4.02e-04 31689.2 tok/s
+[train] {'t': 1793841755.222, 'event': 'eval', 'step': 40, 'tokens_seen': 10485760, 'subset_loss': np.float64(6.847581569317683), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.888560766842855), '512-1536': np.float64(6.848932420217308), '1536-4096': np.float64(6.838845389452799)}, 'decay': None, 'state_rms': None}
+[train] step 50 loss 6.7022 lr 2.82e-04 31672.8 tok/s
+[train] step 60 loss 6.5992 lr 1.71e-04 31672.2 tok/s
+[train] step 70 loss 6.4596 lr 9.22e-05 31685.5 tok/s
+[train] step 80 loss 6.4863 lr 6.03e-05 31672.5 tok/s
+[train] {'t': 1793842105.568, 'event': 'eval', 'step': 80, 'tokens_seen': 20971520, 'subset_loss': np.float64(6.481767209900853), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.53366007615549), '512-1536': np.float64(6.4831449631977), '1536-4096': np.float64(6.470837535331187)}, 'decay': None, 'state_rms': None}
+[train] {'t': 1793842333.93, 'event': 'final_eval', 'step': 80, 'tokens_seen': 20971520, 'seed': 1234, 'total_tokens': 20971520, 'seq_len': 4096, 'mixer': 'attention', 'data': {'dataset': 'HuggingFaceFW/fineweb-edu', 'revision': '87f09149ef4734204d70ed1d046ddc9ca3f2b8f9', 'train_tokens': 2400002115}, 'full_loss': np.float64(6.48042305600229), 'full_tokens': 25313280, 'subset_loss': np.float64(6.481767209900853), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.51962813734883), '512-1536': np.float64(6.490403702150042), '1536-4096': np.float64(6.468589781273881)}, 'decay': None, 'state_rms': None, 'skipped_steps': 0}
+[train] {'t': 1793842333.93, 'event': 'stop', 'step': 80, 'reason': 'complete', 'complete': True, 'checkpoint': 'runs/smoke-A0_transformer_baseline/step-000000080.pt', 'elapsed_seconds': 928.8}
+[train] complete at step 80 (0.021B tokens), checkpoint runs/smoke-A0_transformer_baseline/step-000000080.pt

@@ -1,0 +1,35 @@
+# Re-review package: Task 4 fix round 1 (message-only amend of c107d33)
+
+## Commits since the task's base 77a5dce
+6cb8687 train: 4096-token sequences, held-out eval cadence, three seeds, rehearsal
+
+## Parent of HEAD
+77a5dce
+
+## Tree diff between the reviewed commit c107d33 and HEAD (empty means no file changed)
+(end of tree diff)
+
+## Full message of the reviewed commit c107d33
+train: 4096-token sequences, held-out eval cadence, three seeds, rehearsal
+
+seq_len 4096 at the same 262,144 tokens a step (design D5).
+eval_every_tokens is null in base and set by screen (50M) and dev (100M),
+landing on checkpoint steps. Seeds 4321 and 7777 share no epoch ordering
+with 1234. rehearse.yaml is batch 0: 80 steps with a save, an in-run
+eval and the final eval.
+
+Co-Authored-By: Claude Haiku 4.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+
+## Full message of HEAD
+train: 4096-token sequences, held-out eval cadence, three seeds, rehearsal
+
+seq_len 4096 at the same 262,144 tokens a step (design D5).
+eval_every_tokens is null in base and set by screen (50M) and dev (100M),
+landing on checkpoint steps. Seeds 4321 and 7777 share no epoch ordering
+with 1234. rehearse.yaml is batch 0: 80 steps with a save, an in-run
+eval and the final eval.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

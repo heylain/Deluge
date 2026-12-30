@@ -1,0 +1,492 @@
+# Review package: 77a5dce..HEAD
+
+## Commits
+c107d33 train: 4096-token sequences, held-out eval cadence, three seeds, rehearsal
+
+## Files changed
+ configs/train/base.yaml         | 19 ++++++++++--
+ configs/train/dev.yaml          |  1 +
+ configs/train/dev_seed2.yaml    |  5 +++
+ configs/train/dev_seed3.yaml    |  6 ++++
+ configs/train/rehearse.yaml     | 11 +++++++
+ configs/train/screen.yaml       |  3 +-
+ configs/train/screen_seed2.yaml |  9 ++++++
+ deluge/train/config.py          | 25 ++++++++++++---
+ tests/test_resume.py            |  1 +
+ tests/test_torch_backend.py     |  2 +-
+ tests/test_train_config.py      | 69 +++++++++++++++++++++++++++++++++++++++--
+ 11 files changed, 138 insertions(+), 13 deletions(-)
+
+## Diff
+diff --git a/configs/train/base.yaml b/configs/train/base.yaml
+index 1abcd78..db3dc62 100644
+--- a/configs/train/base.yaml
++++ b/configs/train/base.yaml
+@@ -1,25 +1,32 @@
+ # Every knob the training loop takes. Run configs extend this and override the
+ # budget. As with the model configs: no hyperparameter lives in Python.
+ #
+ # Paths (data, output, resume search dirs) are deliberately absent -- they are
+ # environment, not hyperparameters, and differ between Kaggle and local. They
+ # are CLI arguments so that a config file is portable between the two.
+ 
+-seq_len: 1024
++# 4096 because A1's claim is about long-range state (M1 design D5): at 1024 the
++# stacked 512-token windows of blocks 4, 8 and 12 already span the sequence,
++# and A1 would test only local mixing. The data comes in pieces of
++# seq_len + 1 tokens, one document each (docs/kaggle.md, "Data").
++seq_len: 4096
+ 
+ # Tokens consumed per optimizer step. This, not micro_batch, defines the
+ # optimization: micro_batch only says how the step is chunked to fit in VRAM,
+ # and grad_accum is derived from the two. Moving between a T4 and a 4090 should
+ # change micro_batch and nothing else -- the loss curve must not notice.
+-global_batch_tokens: 262144    # 256 sequences of 1024
+-micro_batch: 8                 # sequences per forward; 32 accumulation steps
++global_batch_tokens: 262144    # 64 sequences of 4096
++# Sequences per forward, split over both T4s by --data-parallel, so twice the
++# per-GPU size. A power of two, so it divides the 64 sequences of a step; set
++# by the M1 local smoke (docs/kaggle.md, "Memory").
++micro_batch: 4                 # 16 accumulation steps
+ 
+ total_tokens: 500_000_000
+ 
+ # Optimizer. AdamW, beta2 0.95 (short-horizon second moment, standard below 1B).
+ # Spec 7: peak 3e-4, and 6e-4 at dev scale. Everything that extends this file is
+ # dev-scale; a target-run budget overrides lr back down to 3.0e-4.
+ lr: 6.0e-4
+ min_lr_ratio: 0.1              # cosine floor, as a fraction of lr
+ warmup_tokens: 10_000_000
+ weight_decay: 0.1
+@@ -47,11 +54,17 @@ router_z_weight: 1.0e-3      # router logit z-loss, MoD and (v2) MoE alike
+ # scaler. Set bf16 on anything sm_80 or newer (A100, 4090, 5070 Ti, H100).
+ dtype: fp16
+ 
+ seed: 1234
+ 
+ # Checkpoint cadence in tokens, so it is independent of batch shape. Kaggle
+ # kills a session at 12h; deadline_minutes makes the run checkpoint and exit
+ # cleanly before that rather than losing the partial step. null = no deadline.
+ checkpoint_every_tokens: 25_000_000
+ keep_last: 2
++
++# Held-out eval cadence in tokens, on the first ~2M tokens of heldout.bin. null
++# turns the in-run evals off; the final eval on the whole held-out set still
++# runs whenever heldout.bin sits next to the training data, and the run only
++# completes once it has (deluge/train/loop.py). The budgets set it.
++eval_every_tokens: null
+ deadline_minutes: 660
+diff --git a/configs/train/dev.yaml b/configs/train/dev.yaml
+index f8cc446..5a2cffc 100644
+--- a/configs/train/dev.yaml
++++ b/configs/train/dev.yaml
+@@ -3,10 +3,11 @@
+ # 2.26B. This is the budget an arm is promoted to once screening ranks it.
+ #
+ # ~27 h per arm on Kaggle's 2xT4, which is most of a week's free quota and
+ # spans three sessions; the deadline/resume path is load-bearing here, not a
+ # convenience.
+ extends: base.yaml
+ 
+ total_tokens: 2_260_000_000
+ warmup_tokens: 45_000_000
+ checkpoint_every_tokens: 100_000_000
++eval_every_tokens: 100_000_000     # 381 steps: on every checkpoint
+diff --git a/configs/train/dev_seed2.yaml b/configs/train/dev_seed2.yaml
+new file mode 100644
+index 0000000..f66a683
+--- /dev/null
++++ b/configs/train/dev_seed2.yaml
+@@ -0,0 +1,5 @@
++# The dev budget on the second of the binding A1 verdict's three seeds (M1
++# design 8.3). Why 4321: configs/train/screen_seed2.yaml.
++extends: dev.yaml
++
++seed: 4321
+diff --git a/configs/train/dev_seed3.yaml b/configs/train/dev_seed3.yaml
+new file mode 100644
+index 0000000..3f34d8e
+--- /dev/null
++++ b/configs/train/dev_seed3.yaml
+@@ -0,0 +1,6 @@
++# The dev budget on the third of the binding A1 verdict's three seeds (M1
++# design D4). 7777 shares no seed + epoch ordering key with 1234 or 4321
++# within 100 epochs.
++extends: dev.yaml
++
++seed: 7777
+diff --git a/configs/train/rehearse.yaml b/configs/train/rehearse.yaml
+new file mode 100644
+index 0000000..4154001
+--- /dev/null
++++ b/configs/train/rehearse.yaml
+@@ -0,0 +1,11 @@
++# Batch 0 (M1 design D10): one short real-model run on Kaggle before batch 1,
++# and the budget of the local smoke on the 5070 Ti that sets micro_batch.
++#
++# Long enough that a checkpoint, an in-run eval and the final eval all run;
++# short enough to finish well inside an hour.
++extends: screen.yaml
++
++total_tokens: 20_971_520            # 80 steps of 262,144
++warmup_tokens: 2_621_440            # 10 steps
++checkpoint_every_tokens: 5_242_880  # every 20 steps
++eval_every_tokens: 10_485_760       # every 40 steps
+diff --git a/configs/train/screen.yaml b/configs/train/screen.yaml
+index bf4418d..3d325d0 100644
+--- a/configs/train/screen.yaml
++++ b/configs/train/screen.yaml
+@@ -1,15 +1,16 @@
+ # Screening budget: enough tokens to rank architectures, not to converge one.
+ #
+ # A1 asks whether CfC beats a gated conv *within noise*. That is a matched
+ # comparison, and comparisons separate long before either arm is trained out.
+-# 500M tokens is 0.22 tokens/param against dev's 20 -- far under Chinchilla, and
++# 500M tokens is 4.5 tokens/param against dev's 20 -- far under Chinchilla, and
+ # deliberately so: no arm here is a model, each is a measurement.
+ #
+ # On Kaggle's 2xT4 this is ~6 h per arm, so the A0-A5 ladder plus the B1/B3
+ # baselines fits inside two weeks of the free 30 h/week quota. Promote an arm to
+ # train/dev.yaml only once screening says it is worth the 4.5x.
+ extends: base.yaml
+ 
+ total_tokens: 500_000_000
+ warmup_tokens: 10_000_000
+ checkpoint_every_tokens: 25_000_000
++eval_every_tokens: 50_000_000      # 190 steps: every second checkpoint
+diff --git a/configs/train/screen_seed2.yaml b/configs/train/screen_seed2.yaml
+new file mode 100644
+index 0000000..826ce05
+--- /dev/null
++++ b/configs/train/screen_seed2.yaml
+@@ -0,0 +1,9 @@
++# The screening budget on a second seed (M1 design 8.1): m1-a0-cfc-s2, whose
++# distance from m1-a0-cfc-s1 is A0's noise estimate.
++#
++# The seed sets both the data order and the init. 4321, not 1235: the stream
++# keys each epoch's order as seed + epoch, so adjacent seeds would share
++# orderings across epochs.
++extends: screen.yaml
++
++seed: 4321
+diff --git a/deluge/train/config.py b/deluge/train/config.py
+index 1507aae..f4f8f4d 100644
+--- a/deluge/train/config.py
++++ b/deluge/train/config.py
+@@ -34,20 +34,21 @@ class TrainConfig:
+     beta2: float
+     grad_clip: float
+     mtp_weight: float
+     mtp_weight_final: float
+     mtp_anneal_from: float
+     mod_pred_weight: float
+     router_z_weight: float
+     dtype: str
+     seed: int
+     checkpoint_every_tokens: int
++    eval_every_tokens: Optional[int]
+     keep_last: int
+     deadline_minutes: Optional[float]
+ 
+     def __post_init__(self) -> None:
+         for name in ("seq_len", "micro_batch", "global_batch_tokens",
+                      "total_tokens", "checkpoint_every_tokens"):
+             if getattr(self, name) <= 0:
+                 raise ConfigError(f"{name} must be positive, got {getattr(self, name)}")
+ 
+         micro_tokens = self.micro_batch * self.seq_len
+@@ -94,20 +95,25 @@ class TrainConfig:
+                 f"mtp_anneal_from ({self.mtp_anneal_from}) is a fraction of the "
+                 f"run and must be in [0, 1]")
+         for name in ("beta1", "beta2"):
+             if not 0 <= getattr(self, name) < 1:
+                 raise ConfigError(f"{name} must be in [0, 1), got {getattr(self, name)}")
+         if self.keep_last < 1:
+             raise ConfigError(
+                 "keep_last must be at least 1; rotation that deletes the only "
+                 "checkpoint would make the run unresumable"
+             )
++        if self.eval_every_tokens is not None and self.eval_every_tokens <= 0:
++            raise ConfigError(
++                f"eval_every_tokens ({self.eval_every_tokens}) must be positive, "
++                f"or null for no in-run evals"
++            )
+         if self.deadline_minutes is not None and self.deadline_minutes <= 0:
+             raise ConfigError(
+                 f"deadline_minutes ({self.deadline_minutes}) must be positive, "
+                 f"or null for no deadline"
+             )
+ 
+     # ---- derived shapes -------------------------------------------------- #
+ 
+     @property
+     def grad_accum(self) -> int:
+@@ -120,29 +126,38 @@ class TrainConfig:
+ 
+     @property
+     def total_steps(self) -> int:
+         """Whole optimizer steps in the budget; a ragged tail step is dropped."""
+         return self.total_tokens // self.global_batch_tokens
+ 
+     @property
+     def checkpoint_every_steps(self) -> int:
+         return max(1, self.checkpoint_every_tokens // self.global_batch_tokens)
+ 
++    @property
++    def eval_every_steps(self) -> Optional[int]:
++        """The in-run eval cadence, or None for none. The final eval does not
++        depend on it: it runs whenever there is a heldout.bin (loop.py)."""
++        if self.eval_every_tokens is None:
++            return None
++        return max(1, self.eval_every_tokens // self.global_batch_tokens)
++
+     @property
+     def fingerprint(self) -> str:
+         """The fields a resume may not change.
+ 
+-        micro_batch, keep_last, deadline_minutes and checkpoint_every_tokens are
+-        absent on purpose: those are how a run fits its host, and a session that
+-        moves from a T4 to a 4090 must be free to change them. Everything that
+-        defines the optimization is here, so resuming a dev run under a
+-        screening budget fails loudly instead of silently rescheduling the LR.
++        micro_batch, keep_last, deadline_minutes, checkpoint_every_tokens and
++        eval_every_tokens are absent on purpose: those are how a run fits its
++        host and what it records, and a session that moves from a T4 to a 4090
++        must be free to change them. Everything that defines the optimization
++        is here, so resuming a dev run under a screening budget fails loudly
++        instead of silently rescheduling the LR.
+         """
+         return repr((
+             self.seq_len, self.global_batch_tokens, self.total_tokens,
+             self.lr, self.min_lr_ratio, self.warmup_tokens, self.weight_decay,
+             self.beta1, self.beta2, self.grad_clip, self.dtype, self.seed,
+             self.mtp_weight, self.mtp_weight_final, self.mtp_anneal_from,
+             self.mod_pred_weight, self.router_z_weight,
+         ))
+ 
+     # ---- schedule -------------------------------------------------------- #
+diff --git a/tests/test_resume.py b/tests/test_resume.py
+index d959f81..06a744e 100644
+--- a/tests/test_resume.py
++++ b/tests/test_resume.py
+@@ -38,20 +38,21 @@ BUDGET = dict(
+     beta2=0.95,
+     grad_clip=1.0,
+     mtp_weight=0.3,
+     mtp_weight_final=0.1,
+     mtp_anneal_from=0.6,
+     mod_pred_weight=0.01,
+     router_z_weight=1.0e-3,
+     dtype="fp32",
+     seed=99,
+     checkpoint_every_tokens=128 * 4,
++    eval_every_tokens=None,
+     keep_last=2,
+     deadline_minutes=None,
+ )
+ 
+ 
+ class FakeClock:
+     """Wall time the test advances by hand, so deadlines are deterministic."""
+ 
+     def __init__(self):
+         self.t = 0.0
+diff --git a/tests/test_torch_backend.py b/tests/test_torch_backend.py
+index bfe8220..991af44 100644
+--- a/tests/test_torch_backend.py
++++ b/tests/test_torch_backend.py
+@@ -31,21 +31,21 @@ from deluge.train.trainer import build_backend                # noqa: E402
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ 
+ BUDGET = dict(
+     seq_len=32, global_batch_tokens=256, micro_batch=2,
+     total_tokens=256 * 8, lr=1e-2, min_lr_ratio=0.1, warmup_tokens=256,
+     weight_decay=0.1, beta1=0.9, beta2=0.95, grad_clip=1.0,
+     mtp_weight=0.3, mtp_weight_final=0.1, mtp_anneal_from=0.6,
+     mod_pred_weight=0.01, router_z_weight=1.0e-3,
+     dtype="fp32", seed=5, checkpoint_every_tokens=256 * 4,
+-    keep_last=2, deadline_minutes=None,
++    eval_every_tokens=None, keep_last=2, deadline_minutes=None,
+ )
+ 
+ 
+ class FakeClock:
+     """One second per step, so a deadline stops the run at a known step."""
+ 
+     def __init__(self):
+         self.t = 0.0
+ 
+     def __call__(self) -> float:
+diff --git a/tests/test_train_config.py b/tests/test_train_config.py
+index 440f5aa..72c250b 100644
+--- a/tests/test_train_config.py
++++ b/tests/test_train_config.py
+@@ -23,20 +23,21 @@ SCREEN = dict(
+     beta2=0.95,
+     grad_clip=1.0,
+     mtp_weight=0.3,
+     mtp_weight_final=0.1,
+     mtp_anneal_from=0.6,
+     mod_pred_weight=0.01,
+     router_z_weight=1.0e-3,
+     dtype="fp16",
+     seed=1234,
+     checkpoint_every_tokens=25_000_000,
++    eval_every_tokens=50_000_000,
+     keep_last=2,
+     deadline_minutes=660,
+ )
+ 
+ 
+ def make(**overrides) -> TrainConfig:
+     return TrainConfig(**{**SCREEN, **overrides})
+ 
+ 
+ def test_accepts_the_screening_budget():
+@@ -126,37 +127,39 @@ def test_lr_does_not_run_past_the_floor_if_the_budget_is_overrun():
+ 
+ 
+ # ---- fingerprint ---------------------------------------------------------- #
+ 
+ def test_fingerprint_ignores_how_the_run_is_hosted():
+     # micro_batch, cadence and deadline are how a run fits its machine; changing
+     # them between sessions must not block a resume.
+     cfg = make()
+     for field, value in [("micro_batch", 4), ("keep_last", 5),
+                          ("deadline_minutes", 120),
+-                         ("checkpoint_every_tokens", 1_000_000)]:
++                         ("checkpoint_every_tokens", 1_000_000),
++                         ("eval_every_tokens", None)]:
+         assert dataclasses.replace(cfg, **{field: value}).fingerprint == cfg.fingerprint
+ 
+ 
+ @pytest.mark.parametrize("field,value", [
+     ("lr", 1e-3), ("seed", 5), ("total_tokens", 600_000_000),
+     ("seq_len", 512), ("global_batch_tokens", 524288), ("dtype", "bf16"),
+ ])
+ def test_fingerprint_catches_a_changed_optimization(field, value):
+     cfg = make()
+     assert dataclasses.replace(cfg, **{field: value}).fingerprint != cfg.fingerprint
+ 
+ 
+ # ---- the shipped configs -------------------------------------------------- #
+ 
+ def test_shipped_budgets_load():
+-    for name in ("base", "screen", "dev"):
++    for name in ("base", "screen", "dev", "smoke", "rehearse", "screen_seed2",
++                 "dev_seed2", "dev_seed3"):
+         assert load_train_config(REPO / f"configs/train/{name}.yaml").total_steps > 0
+ 
+ 
+ def test_dev_budget_is_the_twenty_tokens_per_param_floor():
+     # Spec 7 sizes the dev budget at ~20 tokens/param. The param count comes
+     # from config.py, so this fails if the dev architecture moves and the
+     # budget is not moved with it.
+     from deluge.config import load_model_config
+ 
+     params = load_model_config(REPO / "configs/model/dev.yaml").params().total
+@@ -172,28 +175,88 @@ def test_screening_is_a_measurement_not_a_model():
+     from deluge.config import load_model_config
+ 
+     params = load_model_config(REPO / "configs/model/dev.yaml").params().total
+     budget = load_train_config(REPO / "configs/train/screen.yaml").total_tokens
+     assert budget / params < 5
+ 
+ 
+ def test_screen_and_dev_differ_only_in_the_budget():
+     screen = load_train_config(REPO / "configs/train/screen.yaml")
+     dev = load_train_config(REPO / "configs/train/dev.yaml")
+-    budget_fields = {"total_tokens", "warmup_tokens", "checkpoint_every_tokens"}
++    budget_fields = {"total_tokens", "warmup_tokens", "checkpoint_every_tokens",
++                     "eval_every_tokens"}
+     for f in dataclasses.fields(TrainConfig):
+         if f.name not in budget_fields:
+             assert getattr(screen, f.name) == getattr(dev, f.name), (
+                 f"{f.name} differs between the screening and dev budgets; "
+                 f"arms trained under the two would not be comparable")
+ 
+ 
++# ---- M1: 4096-token sequences, held-out evals, seeds ------------------------ #
++
++def test_a_step_is_sixty_four_sequences_of_4096():
++    # M1 design D5 and 8.1: the step count and the LR schedule are unchanged
++    # from 1024, because a step is still 262,144 tokens.
++    cfg = load_train_config(REPO / "configs/train/base.yaml")
++    assert cfg.seq_len == 4096 and cfg.sequences_per_step == 64
++    # micro_batch splits over two T4s and must divide the step's 64 sequences:
++    # a power of two, not merely even.
++    assert cfg.micro_batch & (cfg.micro_batch - 1) == 0 and 64 % cfg.micro_batch == 0
++
++
++def test_rejects_a_non_positive_eval_cadence():
++    with pytest.raises(ConfigError, match="eval_every_tokens"):
++        make(eval_every_tokens=0)
++
++
++def test_no_eval_cadence_means_no_in_run_evals():
++    assert make(eval_every_tokens=None).eval_every_steps is None
++
++
++@pytest.mark.parametrize("name, every", [("screen", 190), ("dev", 381)])
++def test_evals_land_on_checkpoint_steps(name, every):
++    # When both are due the eval runs first, so a kill during it reruns the
++    # eval on resume rather than skipping past it (deluge/train/loop.py).
++    cfg = load_train_config(REPO / f"configs/train/{name}.yaml")
++    assert cfg.eval_every_steps == every
++    assert cfg.eval_every_steps % cfg.checkpoint_every_steps == 0
++
++
++def test_the_rehearsal_saves_evaluates_and_finishes():
++    # Batch 0 must exercise a save, an in-run eval and the final eval.
++    cfg = load_train_config(REPO / "configs/train/rehearse.yaml")
++    assert cfg.total_steps == 80
++    assert cfg.warmup_tokens == 10 * cfg.global_batch_tokens
++    assert cfg.checkpoint_every_steps == 20 and cfg.eval_every_steps == 40
++
++
++@pytest.mark.parametrize("seeded, budget, seed", [
++    ("screen_seed2", "screen", 4321), ("dev_seed2", "dev", 4321), ("dev_seed3", "dev", 7777),
++])
++def test_a_seed_config_changes_only_the_seed(seeded, budget, seed):
++    one = load_train_config(REPO / f"configs/train/{seeded}.yaml")
++    base = load_train_config(REPO / f"configs/train/{budget}.yaml")
++    assert one.seed == seed
++    assert dataclasses.replace(one, seed=base.seed) == base
++
++
++def test_the_three_seeds_share_no_epoch_ordering():
++    # TokenStream keys epoch e's order as seed + e. Seeds whose keys collide
++    # would see the same data order in some epoch, and their difference would
++    # understate the noise the verdicts are built on.
++    seeds = [load_train_config(REPO / f"configs/train/{name}.yaml").seed
++             for name in ("dev", "dev_seed2", "dev_seed3")]
++    assert seeds == [1234, 4321, 7777]
++    keys = [{seed + epoch for epoch in range(100)} for seed in seeds]
++    assert not (keys[0] & keys[1] or keys[0] & keys[2] or keys[1] & keys[2])
++
++
+ # ---- auxiliary loss weights (spec 7) -------------------------------------- #
+ 
+ @pytest.mark.parametrize("field", ["mtp_weight", "mtp_weight_final",
+                                    "mod_pred_weight", "router_z_weight"])
+ def test_rejects_a_negative_loss_weight(field):
+     # 0 is how a term is disabled; negative would reward the thing it penalises.
+     with pytest.raises(ConfigError, match=field):
+         make(**{field: -0.1})
+ 
+ 
+
+## Full commit messages
+c107d33
+train: 4096-token sequences, held-out eval cadence, three seeds, rehearsal
+
+seq_len 4096 at the same 262,144 tokens a step (design D5).
+eval_every_tokens is null in base and set by screen (50M) and dev (100M),
+landing on checkpoint steps. Seeds 4321 and 7777 share no epoch ordering
+with 1234. rehearse.yaml is batch 0: 80 steps with a save, an in-run
+eval and the final eval.
+
+Co-Authored-By: Claude Haiku 4.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

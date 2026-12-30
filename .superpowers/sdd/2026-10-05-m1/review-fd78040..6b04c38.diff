@@ -1,0 +1,123 @@
+# Review package: fd78040..6b04c38
+
+## Commits
+6b04c38 train: the model init follows cfg.seed
+
+## Files changed
+ deluge/train/trainer.py     |  6 +++++-
+ tests/test_torch_backend.py | 22 ++++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/deluge/train/trainer.py b/deluge/train/trainer.py
+index 0e54fae..47d9445 100644
+--- a/deluge/train/trainer.py
++++ b/deluge/train/trainer.py
+@@ -55,21 +55,21 @@ import contextlib
+ import importlib
+ import shutil
+ import sys
+ from pathlib import Path
+ from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ import numpy as np
+ 
+ from ..config import ModelConfig, load_model_config
+ from ..data import PROVENANCE, TOKEN_DTYPE, TokenStream, load_provenance, piece_batches
+-from .checkpoint import Checkpointer
++from .checkpoint import Checkpointer, seed_everything
+ from .config import TrainConfig, load_train_config
+ from .loop import Outcome, TrainLoop, jsonl_logger
+ from .monitors import SUBSET_PIECES, EvalAccumulator, SkipCounter
+ 
+ TORCH_DTYPE = {"fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}
+ HELDOUT = "heldout.bin"
+ 
+ 
+ def resolve_factory(spec: str) -> Callable[[ModelConfig], "torch.nn.Module"]:
+     """Import a "module:attr" model factory, with an actionable error if absent."""
+@@ -116,20 +116,24 @@ def _autocast(cfg: TrainConfig, device: str):
+         return torch.autocast(device_type="cuda", dtype=getattr(torch, TORCH_DTYPE[cfg.dtype]))
+     return contextlib.nullcontext()
+ 
+ 
+ def build_backend(model_cfg: ModelConfig, cfg: TrainConfig, device: str,
+                   data_parallel: bool, factory) -> Tuple[Callable, Dict]:
+     """Construct model/optimizer/scaler and the step function that drives them."""
+     import torch
+     from torch.nn.utils import clip_grad_norm_
+ 
++    # The initial weights follow cfg.seed (design 8.1: another seed changes the
++    # init as well as the data order). TrainLoop.resume() seeds only once the
++    # model exists, so without this they come from an unseeded generator.
++    seed_everything(cfg.seed)
+     model = factory(model_cfg).to(device)
+ 
+     # Weight decay on matrices only. Norm gains and biases are 1-D and decaying
+     # them pulls the normalisers toward zero, which is not what decay is for.
+     # The model may name more: learned state, like the conv buffers and the
+     # attention sinks, is 2-D or 3-D but no more a weight than a bias is.
+     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+     no_decay = set(getattr(model, "no_weight_decay", lambda: ())())
+     unknown = sorted(no_decay - {n for n, _ in named})
+     if unknown:
+diff --git a/tests/test_torch_backend.py b/tests/test_torch_backend.py
+index 455816c..a05736d 100644
+--- a/tests/test_torch_backend.py
++++ b/tests/test_torch_backend.py
+@@ -277,20 +277,42 @@ def test_no_weight_decay_names_land_in_the_undecayed_group(model_cfg):
+ 
+ def test_a_no_weight_decay_name_that_is_not_a_parameter_is_refused(model_cfg):
+     class Typo(WithState):
+         def no_weight_decay(self):
+             return ["bufer"]
+ 
+     with pytest.raises(ValueError, match="bufer"):
+         build_backend(model_cfg, TrainConfig(**BUDGET), "cpu", False, lambda c: Typo())
+ 
+ 
++def test_the_init_follows_the_seed(model_cfg):
++    # Design 8.1: another seed changes the init as well as the data order. The
++    # model used to be built before anything seeded torch, so its initial weights
++    # came from whatever state the process's generator was in. So: one seed from
++    # two different ambient states agrees, and another seed, from the first of
++    # them, does not.
++    cfg = TrainConfig(**BUDGET)
++
++    def initial_weights(run_cfg, ambient_seed):
++        torch.manual_seed(ambient_seed)
++        _, stateful = build_backend(model_cfg, run_cfg, "cpu", False, TinyModel)
++        return stateful["model"].state_dict()
++
++    first = initial_weights(cfg, ambient_seed=123)
++    second = initial_weights(cfg, ambient_seed=456)
++    for name, tensor in first.items():
++        assert torch.equal(tensor, second[name]), name
++
++    other = initial_weights(dataclasses.replace(cfg, seed=cfg.seed + 1), ambient_seed=123)
++    assert any(not torch.equal(tensor, other[name]) for name, tensor in first.items())
++
++
+ # --------------------------------------------------------------------------- #
+ # M1: the held-out evaluator, the skip counter, and a whole CLI run on CPU
+ # --------------------------------------------------------------------------- #
+ 
+ import json                                                   # noqa: E402
+ 
+ import yaml                                                   # noqa: E402
+ 
+ from deluge.config import ModelConfig                          # noqa: E402
+ from deluge.model import build                                 # noqa: E402
+
+## Full commit messages
+6b04c38
+train: the model init follows cfg.seed
+
+build_backend built the model before anything seeded torch, and resume()
+seeds only after that, so a run's initial weights were neither
+reproducible nor set by its seed. Design 8.1 has another seed change
+both the data order and the init; seed before the build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

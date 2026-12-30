@@ -1,0 +1,36 @@
+# Review package: 27a37b8..HEAD
+
+## Commits
+95c9ef1 data: keep local datasets, runs and the CUDA venv out of git
+
+## Files changed
+ .gitignore | 3 +++
+ 1 file changed, 3 insertions(+)
+
+## Diff
+diff --git a/.gitignore b/.gitignore
+index ad411be..b5402dd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,7 +1,10 @@
+ __pycache__/
+ *.py[cod]
+ .venv/
+ *.egg-info/
+ .pytest_cache/
+ checkpoints/
+ wandb/
++/.venv-*/
++/data/
++/runs/
+
+## Full commit messages
+95c9ef1
+data: keep local datasets, runs and the CUDA venv out of git
+
+Anchored at the repo root: an unanchored runs/ would also hide
+docs/results/runs/, where the exporter commits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

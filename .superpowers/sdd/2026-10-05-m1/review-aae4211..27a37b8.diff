@@ -1,0 +1,518 @@
+# Review package: aae4211..HEAD
+
+## Commits
+27a37b8 docs: M1 in the spec, the runbook and the layout
+
+## Files changed
+ docs/cfc-hybrid-spec.md                            |  16 +--
+ docs/kaggle.md                                     | 136 ++++++++++++++++++---
+ docs/project-structure.md                          |  25 ++--
+ .../specs/2026-09-27-kaggle-chain-design.md        |   4 +-
+ 4 files changed, 145 insertions(+), 36 deletions(-)
+
+## Diff
+diff --git a/docs/cfc-hybrid-spec.md b/docs/cfc-hybrid-spec.md
+index 0c2eb22..3bf309f 100644
+--- a/docs/cfc-hybrid-spec.md
++++ b/docs/cfc-hybrid-spec.md
+@@ -56,42 +56,42 @@ Pre-norm residual stack, RMSNorm everywhere. Repeating unit:
+ | Attn heads / KV heads | 12 / 4 (hd 64) | 16 / 4 (hd 128) | same |
+ | Window W | 512 | 2048 | 2048 |
+ | Chunk C | 64 | 64 | 64 |
+ | FFN | SwiGLU d_ff 2048 | SwiGLU d_ff 5632 | 16 experts d_ff 1408, top-2 + shared d_ff 2816 |
+ | Vocab | 32k | 32k | 32k |
+ | MoD capacity ρ | 0.5 | 0.5 | 0.5 |
+ | Params total / active | ~113M | ~1.3B | ~4.2B / ~1.3B |
+ | bf16 weights | 0.23 GB | 2.6 GB | 8.4 GB |
+ | int4 weights | — | 0.7 GB | ~2.4 GB |
+ 
+-Parameter counts recomputed from this table (tied embeddings; learned h₀, conv buffers and sink KV included): dev 113M, v1 1.331B, v2 4.239B total / 1.332B active — v2 is sized so its *active* params equal v1's to within 1M, making the MoE ablation clean. The dev row previously read ~160M; that was an overestimate, and the corrected number is what the matched tiny-transformer baseline in M0/A0 should be sized to (it also moves dev's ~20 tokens/param floor to ~2.3B tokens). Re-derive all three from the instantiated model once `config.py` exists — before any remote-compute commitment (§7).
++Parameter counts are derived by `config.py` (`ModelConfig.params()`), and `tests/test_model.py` holds the M1 arms' instantiated models to theirs. They include the tied embedding, the learned h₀, conv buffers and sink KV, the gate bias b_g (§3) and the final norm: dev 113.0M, v1 1.331B, v2 4.239B total / 1.332B active. v2 is sized so its *active* params equal v1's to within 1M, making the MoE ablation clean. The dev row once read ~160M; that was an overestimate, and dev's ~20 tokens/param floor is 2.26B tokens. A0's matched transformer is sized to A0's 110.0M (dev with chunk summaries off), not to dev's 113M (`docs/superpowers/specs/2026-10-01-m1-design.md`, D3). Re-derive these from `config.py` before any remote-compute commitment (§7).
+ 
+ ---
+ 
+ ## 3. CfC-mix layer
+ 
+ Input x_t ∈ ℝ^d. All gates depend on the **input only** — this is what makes the recurrence linear in h and therefore parallel-scannable. State-dependent time constants (the original "liquid" property) are deliberately dropped; the continuous-time property survives through Δ_t. Recorded as [ADR-0001](decisions/0001-input-only-gates.md); the scan kernel, MoD Δ-gaps and speculative rollback all assume it.
+ 
+ ```
+ v_t   = SiLU( DWConv_k4( W_v x_t ) )                 candidate, ℝ^{d_inner}
+ λ_t   = softplus( W_f x_t + b_f )                    decay rate, ℝ^{H}, broadcast over head channels
+ a_t   = exp( −Δ_t · λ_t )                            decay ∈ (0,1)
+ b_t   = sqrt( 1 − a_t² )                             input scale (Griffin normalisation, bounded state)
+ h_t   = a_t ⊙ h_{t−1} + b_t ⊙ v_t                    scan
+-y_t   = W_out ( RMSNorm(h_t) ⊙ SiLU( W_g x_t ) )     gated readout
++y_t   = W_out ( RMSNorm(h_t) ⊙ SiLU( W_g x_t + b_g ) )   gated readout
+ ```
+ 
+ Correspondence to CfC: with h-independent heads, CfC's σ(−f·t) interpolation reduces to the exponential-decay form above; f ↔ λ, the "time" argument ↔ Δ_t.
+ 
+ **Δ_t semantics.** Δ_t = 1 for consecutive processed tokens. When MoD skips this block for one or more tokens, Δ_t for the next processed token = 1 + number of skipped tokens (§6). For irregularly sampled inputs (audio/event streams, future work) Δ_t = real time gap.
+ 
+-**Init.** λ initialised so that a_t at Δ=1 is log-uniform in [0.9, 0.999] across heads (λ ∈ [0.001, 0.105]); set b_f accordingly. W_g init so the gate starts near 1. DWConv init identity on the centre tap. This init is the single most important stability lever.
++**Init.** λ initialised so that a_t at Δ=1 is log-uniform in [0.9, 0.999] across heads (λ ∈ [0.001, 0.105]): a geometric grid of λ from −ln 0.999 to −ln 0.9, so dev's 12 heads remember 999, 655, 429, … 9 tokens (M1 design D6; a linear grid would give one long head). b_f = softplus⁻¹(λ) and W_f = 0, so the decays are exact at step 0. The gate starts near 1 through its bias: W_g = 0 and b_g = 1.278, so SiLU(b_g) = 0.9995 (D7; on zero-mean pre-normed input SiLU(W_g x) averages ~0.07 whatever W_g is, so only a bias can do it). DWConv init identity on the centre tap, read causally: the current token's. This init is the single most important stability lever.
+ 
+ **Initial state h₀.** A learned parameter per layer (ℝ^{d_inner}, zero-init, weight-decay-free), not a zero constant. See §15 — this is the recurrent half of the baked-in system prompt. The conv buffer's initial contents are likewise learned (3 × d_inner per layer).
+ 
+ **Numerics.** Store and compute λ (log-domain), never a_t directly; a_t is materialised inside the kernel in fp32. Precision near a=1 matters: 0.999 vs 0.998 halves the time constant.
+ 
+ **Kernels.** Training: chunked parallel scan (GLA/Mamba2-style, chunk 64–128) in Triton; within-chunk parallel, cross-chunk sequential state passing. Inference: fused single-step kernel (decay + update + norm + gate + W_out in one launch).
+ 
+ **Expressivity note.** Diagonal positive decays cannot represent some state-tracking (parity etc.). Accepted; attention layers cover retrieval, and negative-eigenvalue variants are an ablation, not a v1 feature.
+ 
+ ---
+@@ -237,41 +237,43 @@ Whole struct at target v1 ≈ a few hundred KB excluding the KV ring; copy = sna
+ | ID | Change | Question answered |
+ |---|---|---|
+ | A0 | Dev config, dense FFN, no MoD, window-only attention | Does the scan train stably? |
+ | A1 | CfC-mix vs gated conv (B3) vs LRU (B4) | Is CfC worth having on text at all? |
+ | A2 | + chunk-summary attention | How much retrieval survives O(L/C) cache? |
+ | A3 | + MoD with Δ-gap coupling; ablate Δ-gap → Δ=1 | Does continuous time do work under MoD? |
+ | A4 | + MTP head | Draft acceptance rate vs quality cost |
+ | A5 | dense FFN → MoE (v2) | Quality at matched active; decode speedup at int4 |
+ | A6 | negative-eigenvalue decays; depth-2 MTP; ρ sweep | Nice-to-haves |
+ 
+-Go/no-go after A1: if CfC ≤ conv within noise, freeze text work and re-target the architecture to audio/event tokens.
++A1 runs at 4k tokens on long documents: at 1k the stacked attention windows already reach the whole sequence, and A1 would test only local mixing (M1 design D5). Δ is always 1 at A1, so the LRU arm (B4) measures the short conv only; whether Δ does work is A3's question.
++
++Go/no-go after A1: if CfC does not beat the conv by the margin pre-registered in the M1 design (§8.3: three seeds per arm at the dev budget; GO iff the mean gap is at least 2·noise/√3), freeze text work and re-target the architecture to audio/event tokens.
+ 
+ ---
+ 
+ ## 12. Risks
+ 
+ - **A1 fails** — mitigated by the pivot rule above; the runtime, MoD and summary-attention work carry over regardless of layer type.
+ - **MoD non-causality bugs** — train-time top-k must never leak into inference; the causal predictor is the only inference path. Unit-test that inference outputs match teacher-forced training routing on held-out sequences within tolerance.
+ - **Summary-attention mask leakage** — brute-force reference test in CI.
+ - **Rollback correctness** — golden test: greedy decode with speculation must equal greedy decode without it, token for token.
+ - **Long-context decay range** — a=0.999 ≈ 1k-token memory; MoD gaps extend effective horizon, but genuine 32k dependencies are the attention path's job. Do not oversell recurrent long-range recall.
+ - **Runtime scope creep** — the decode engine is the real cost. Time-box: kernels for scan + fused CfC step + int4 GEMV first; everything else can be plain PyTorch initially.
+ 
+ ---
+ 
+ ## 13. Milestones
+ 
+-1. **M0** — Repo, config system, chunked scan kernel + brute-force reference tests. A0 trains on the dev config to the same loss as a matched tiny transformer.
+-2. **M1** — A1 result. Go/no-go.
++1. **M0** — What exists before M1: repo, config system with derived parameter counts, the training harness, the Kaggle chain, reference scans. (The scan kernel moved to M3 and A0 to M1. The branch that built the harness is called `m1-training-harness`, from before this numbering.)
++2. **M1** — The model on PyTorch kernels; A0 (the hybrid trains stably to the loss of a matched transformer); the A1 result and the go/no-go. Design: `docs/superpowers/specs/2026-10-01-m1-design.md`; results: `docs/results/m1.md`.
+ 3. **M2** — Chunk-summary attention + MoD + MTP implemented; A2–A4 at dev scale. Also sweep the §16 questions tagged **M3** (n_sink, MTP block sharing, effort-token conditioning of the MoD predictor) — they freeze at pretraining time, so this is the last milestone that can answer them.
+-4. **M3** — Target v1 remote run (50B tokens). Baselines B1/B3 trained alongside. Preconditions: param counts and compute budget re-derived from `config.py` (§2.1), and every §16 **M3** question answered.
++4. **M3** — Target v1 remote run (50B tokens). Baselines B1/B3 trained alongside. Preconditions: the Triton chunked scan and the kernel registry, with parity tests against the references; param counts and compute budget re-derived from `config.py` (§2.1); and every §16 **M3** question answered.
+ 5. **M4** — Decode engine: int4, CUDA graphs, snapshots, speculative rollback. Speed numbers vs B1.
+ 6. **M5** — v2 MoE run and A5.
+ 7. **M6** — Writeup + release.
+ 
+ ---
+ 
+ ## 14. Thinking mode and effort tiers (follow-on project, planned for now)
+ 
+ v1 ships without a thinking mode. A pretrained model has none by definition; it's a post-training behaviour. The follow-on ("Deluge-think") adds it on the same weights. What v1 does now so that project needs no retraining:
+ 
+diff --git a/docs/kaggle.md b/docs/kaggle.md
+index 242d754..9937cac 100644
+--- a/docs/kaggle.md
++++ b/docs/kaggle.md
+@@ -19,23 +19,23 @@ the resume fingerprint, so switching it starts a new run rather than continuing
+ an old one.
+ 
+ ## Session shape
+ 
+ ```python
+ !git clone https://github.com/<you>/Deluge /kaggle/working/Deluge
+ %cd /kaggle/working/Deluge
+ !pip install -qe .
+ 
+ !python -m deluge.train \
+-    --model configs/model/dev.yaml \
++    --model configs/ablations/A0_scan_only.yaml \
+     --train configs/train/screen.yaml \
+-    --data /kaggle/input/deluge-tokens/tokens.bin \
++    --data /kaggle/input/deluge-long4k/train.bin \
+     --out /kaggle/working/runs/A0 \
+     --resume-from /kaggle/input/deluge-A0-prev \
+     --data-parallel
+ ```
+ 
+ Then **Save Version**. `/kaggle/working` becomes a dataset; attach it as
+ `--resume-from` on the next session and the run continues from the step it
+ stopped at.
+ 
+ `--data-parallel` splits each micro-batch across both T4s. It is the inefficient
+@@ -47,71 +47,133 @@ session resumes on one GPU unchanged.
+ 
+ `deadline_minutes: 660` stops the run at 11 h, an hour before Kaggle's kill, and
+ checkpoints. The loop stops *before* a step it predicts will overrun rather
+ than losing a partial one, and it also handles SIGTERM, so an early kill still
+ lands on a checkpoint.
+ 
+ Exit codes:
+ 
+ | code | meaning |
+ |---|---|
+-| 0 | budget spent, the run is done |
++| 0 | the run is done: budget spent and, with a held-out set, `final_eval.json` written |
+ | 2 | out of time, resumable — queue another session |
+ 
+-## Data
++With a `heldout.bin` beside the training data, the run evaluates on it every
++`eval_every_tokens` and once more, on the whole set, when the budget is spent.
++A session killed during that final eval leaves the run resumable, and the next
++session runs only the eval.
+ 
+-Tokenize once, upload as a Kaggle Dataset, attach it read-only to every arm:
++## Data
+ 
+-```bash
+-python scripts/prepare_data.py \
+-    --dataset HuggingFaceFW/fineweb-edu --name sample-10BT \
+-    --tokenizer mistralai/Mistral-7B-v0.1 \
+-    --tokens 600_000_000 --out data/tokens.bin
+-```
++Every M1 arm trains at `seq_len` 4096 on long documents, and every arm
++attaches the same private dataset, `heylaine/deluge-long4k`:
+ 
+-600M tokens (1.2 GB) covers a screening arm with margin. A dev arm needs 2.26B,
+-which is 4.5 GB — under Kaggle's dataset limit, and worth preparing once since
+-every arm must see identical data for the ladder to mean anything.
++| file | what |
++|---|---|
++| `train.bin` | ~2.4B tokens: documents of at least 4,097 Mistral tokens, cut into whole 4,097-token pieces (the dev budget's 2.26B plus margin) |
++| `heldout.bin` | ~24M tokens: the 1% of documents whose text hashes there, in hash order |
++| `provenance.json` | source and revision, tokenizer, `piece_len`, pre-filter, split rule, counts |
++
++A piece is 4,097 tokens because a sequence reads 4,096 inputs plus one shifted
++target, and a piece never spans two documents. `deluge.train` reads the data in
++pieces whenever `provenance.json` names a `piece_len`, and refuses to start if
++it is not `seq_len + 1`. It picks up `heldout.bin` and `provenance.json` from
++beside `--data`, so the chain's `data:` field stays
++`heylaine/deluge-long4k:train.bin`.
++
++How the dataset is made:
++
++1. **Measure** the yield before fixing a size. This reads only FineWeb-edu's
++   `token_count` column (GPT-2 tokens), plus a few thousand documents to
++   calibrate the GPT-2 → Mistral ratio and suggest a pre-filter:
++
++   ```bash
++   pip install huggingface_hub pyarrow tokenizers
++   python scripts/prepare_data.py measure \
++       --dataset HuggingFaceFW/fineweb-edu --files 'sample/10BT/*.parquet' \
++       --tokenizer mistralai/Mistral-7B-v0.1
++   ```
++
++   If `yield.tokens` is under ~2.43B (2.4B to train.bin, plus the 1% held
++   out), use `--files 'sample/100BT/*.parquet'`: the long mode stops once
++   train.bin is full, so the larger sample costs only download time.
++2. **Build** it in a Kaggle CPU kernel with internet, so the download and
++   tokenizing never run on the home PC. `scripts/kaggle_prep.py` renders the
++   kernel, which clones this repo at a pinned commit (it must be on GitHub)
++   and runs `prepare_data.py long` into `/kaggle/working`:
++
++   ```bash
++   python scripts/kaggle_prep.py --owner heylaine --commit <sha> --dir /tmp/prep-kernel -- \
++       --dataset HuggingFaceFW/fineweb-edu --files 'sample/10BT/*.parquet' \
++       --revision <sha that measure printed> --tokenizer mistralai/Mistral-7B-v0.1 \
++       --prefilter <from measure> --train-tokens 2_400_000_000
++   KAGGLE_CONFIG_DIR=~/Downloads kaggle kernels push -p /tmp/prep-kernel
++   ```
++3. **Publish** the kernel's output as the private dataset `deluge-long4k`: on
++   Kaggle, open the kernel's output and create a new dataset from it. If that
++   route is not available, download the output and upload it with
++   `kaggle datasets create`.
++
++The pre-filter, the source revision and the split rule are in
++`provenance.json`, which the trainer copies into every run directory and the
++exporter puts in each run's Hugging Face `run.json`.
+ 
+ ## Budgeting a session
+ 
+ | | tokens | ~wall clock on 2xT4 | sessions |
+ |---|---|---|---|
+ | screening arm (`train/screen.yaml`) | 500M | ~6 h | 1 |
+ | dev arm (`train/dev.yaml`) | 2.26B | ~27 h | 3 |
+ 
+ These assume ~16 TFLOP/s delivered across the pair, which is a guess until the
+-first run measures it. `log.jsonl` records `tokens_per_second` every step —
+-take the number from there and re-derive before planning a ladder around it.
++first run measures it, and were made at `seq_len` 1024. At 4096 the hybrid
++costs roughly 17% more and the all-attention transformer roughly 70% more.
++`log.jsonl` records `tokens_per_second` every step: re-derive this table from
++the first A0 session's number before planning around it.
++
++## Memory
++
++`micro_batch` in `configs/train/base.yaml` is split across the two T4s by
++`--data-parallel`, so it is twice the per-GPU batch. It is the largest power of
++two (so it divides a step's 64 sequences) whose peak *reserved* memory per GPU
++stays at or under ~13 GiB, on the largest M1 arm. A T4 has ~14.7 GiB usable;
++13 leaves margin, and on the 5070 Ti, where it is measured, the display uses
++some too. `log.jsonl` records `peak_alloc_gib` and `peak_reserved_gib` every
++step, the max over the GPUs in use.
++
++If even one sequence per GPU does not fit, the first lever is the loss: the
++fp32 cross-entropy over the 32k vocab is ~1–1.5 GB per 4,096-token sequence,
++and computing it in sequence chunks recovers most of that. Per-block activation
++checkpointing comes after.
+ 
+ ## Checkpoint size
+ 
+ The checkpoint holds fp32 weights, both Adam moments and the scaler. For the
+-113M dev config that is roughly 1.8 GB, so `keep_last: 2` is ~3.6 GB of the
+-20 GB working directory. Drop to `keep_last: 1` if that gets tight — rotation
+-never deletes the only checkpoint.
++110M M1 arms that is ~1.3 GB, so `keep_last: 2` is ~2.6 GB of the 20 GB
++working directory. Drop to `keep_last: 1` if that gets tight — rotation never
++deletes the only checkpoint.
+ 
+ ## If a session dies badly
+ 
+ `load_latest` tries checkpoints newest-first and skips any that fail to
+ deserialize, so a kill during a write costs one cadence interval, not the run.
+ Writes are atomic (temp file, fsync, rename), so a half-written checkpoint never
+ appears under a real name in the first place.
+ 
+ ## The chain
+ 
+ A scheduled GitHub Action works through `configs/chain/runs.yaml`, one
+ session at a time, with no machine of yours involved. The design is in
+ `docs/superpowers/specs/2026-09-27-kaggle-chain-design.md`.
+ 
+ **Adding a run.** Append an entry to `configs/chain/runs.yaml` and push to
+-`master`. The next idle tick (within 30 min) pins the run to that commit
++`master`. M1's runs set `export: true` (see "Results and checkpoints"). The next idle tick (within 30 min) pins the run to that commit
+ and pushes its first session. Code pushed later affects only later runs.
+ Names are identities: a name already in `done` never runs again, so rename
+ to rerun.
+ 
+ **Where things are.**
+ - Progress: `.github/chain/state.json`, whose `git log` is the chain's history.
+ - Each session's output (checkpoints, `log.jsonl`, `session.json`) is the
+   output of the private kernel `deluge-<run>-a` or `-b`:
+   `kaggle kernels output <you>/deluge-<run>-<side> -p out/`.
+ - Every session's output holds the run's newest checkpoint, so the most
+@@ -133,10 +195,44 @@ to rerun.
+ 
+ Running out of GPU quota is normal: the chain waits 6 h and retries, and
+ doesn't email.
+ 
+ **Your local `master` falls behind.** The bot commits state to `master`, so
+ `git pull --rebase` before pushing.
+ 
+ **Sixty days.** GitHub disables scheduled workflows in a public repo after 60
+ days without activity. The state commits should count as activity. If the
+ schedule is disabled anyway, re-enable it under Actions → chain.
++
++## Results and checkpoints
++
++`.github/workflows/export.yml` runs hourly, apart from the chain's tick. For
++each done run with `export: true` it takes two independent steps, each skipped
++once its marker is in the repo:
++
++1. **Results.** It fetches `final_eval.json` and `log.jsonl` from the kernel
++   that ran the run's last session, and commits `final_eval.json`,
++   `evals.csv` and a downsampled `train.csv` to `docs/results/runs/<name>/`.
++   `scripts/m1_verdict.py` reads only these.
++2. **Checkpoint.** It uploads the newest `step-*.pt`, the full `log.jsonl` and
++   a `run.json` (the queue entry, the done record, the data provenance) to
++   `<name>/` in the private Hugging Face repo named in
++   `configs/chain/export.yaml`, then commits `docs/results/runs/<name>/export.json`
++   (repo, path, sha256, size).
++
++Setup, once, before the first exported run:
++- Create a Hugging Face token that can write to and create repos in your
++  namespace, and add it as the repo secret `HF_TOKEN`
++  (`gh secret set HF_TOKEN`).
++- Set `hf_repo: <hf-user>/deluge-runs` in `configs/chain/export.yaml`. The
++  repo is created private if it does not exist.
++
++A step that fails writes nothing, and the next hourly run retries it. The
++workflow fails, and so emails you, only for a run done more than 3 h without
++that step succeeding; then it fails every hour until fixed. A Hugging Face
++failure never holds up the results.
++
++Each checkpoint is ~1.3 GB; M1's twelve exported runs come to ~16 GB of the
++free account's 100 GB of private storage. If the export cannot be fixed in
++time, the checkpoint can still be fetched by hand while Kaggle keeps the
++kernel's output:
++`kaggle kernels output heylaine/deluge-<run>-<side> -p out/`.
+diff --git a/docs/project-structure.md b/docs/project-structure.md
+index bb792bc..5aaaa32 100644
+--- a/docs/project-structure.md
++++ b/docs/project-structure.md
+@@ -28,23 +28,26 @@ deluge/
+ │   ├── base.yaml               # every knob, documented inline
+ │   ├── model/
+ │   │   ├── screen.yaml         # 43M half-width, for harness work only
+ │   │   ├── dev.yaml            # 113M single-GPU
+ │   │   ├── target_v1.yaml      # 1.3B dense
+ │   │   └── target_v2.yaml      # 4.2B/1.3B MoE (inherits v1, overrides ffn:)
+ │   ├── train/                  # budgets; the model config is chosen separately
+ │   │   ├── base.yaml           # every knob, documented inline
+ │   │   ├── screen.yaml         # 500M tokens: ranks arms, does not train one
+ │   │   ├── dev.yaml            # 2.26B tokens, the ~20 tok/param floor
++│   │   ├── screen_seed2.yaml, dev_seed2.yaml, dev_seed3.yaml   # M1's extra seeds
++│   │   ├── rehearse.yaml       # 80 steps: M1's batch 0 and local smoke
+ │   │   └── remote_v1.yaml
+ │   └── ablations/
+ │       ├── A0_scan_only.yaml
++│       ├── A0_transformer_baseline.yaml   # A0's matched transformer (M1 D3)
+ │       ├── A1_conv_baseline.yaml
+ │       ├── A1_lru_baseline.yaml
+ │       ├── A2_chunk_summary.yaml
+ │       ├── A3_mod_delta_gap.yaml
+ │       ├── A3_mod_delta_one.yaml
+ │       ├── A4_mtp.yaml
+ │       ├── A4_mtp_shared.yaml   # the spec 16 M3 sharing question, as two arms
+ │       └── A5_moe.yaml          # not yet: needs MoE dims derived at dev width
+ │
+ ├── deluge/                     # the importable package
+@@ -66,77 +69,83 @@ deluge/
+ │   │   │   └── moe.py          # experts, router, bias-balancing, dropless dispatch
+ │   │   ├── mod.py              # Mixture-of-Depths: train router, causal predictor, gap counter
+ │   │   ├── mtp.py              # MTP head
+ │   │   ├── norm.py             # RMSNorm
+ │   │   ├── rope.py
+ │   │   ├── state.py            # SequenceState dataclass: per-layer h, conv_buf, kv ring,
+ │   │   │                       #   summaries, mod gaps; snapshot()/restore(); tensor-only, pickle-safe
+ │   │   └── init.py             # decay init (log-uniform a∈[0.9,0.999]), gate init, conv identity
+ │   │
+ │   ├── kernels/
+-│   │   ├── registry.py         # get("scan") -> reference or triton, chosen by env/config
++│   │   ├── head_scan.py        # M1's training scan: per-head chunked, plain torch
++│   │   ├── registry.py         # M3: get("scan") -> reference or triton, chosen by env/config
+ │   │   ├── reference/
+ │   │   │   ├── scan.py         # sequential + chunked scan in plain torch
+ │   │   │   ├── cfc_step.py     # single-token step
+ │   │   │   ├── summary_mask.py # brute-force mask builder — the oracle
+ │   │   │   └── grouped_mm.py   # for-loop-over-experts MoE
+-│   │   └── triton/
++│   │   └── triton/             # M3 (M1 design D2)
+ │   │       ├── scan_fwd_bwd.py
+ │   │       ├── cfc_step_fused.py
+ │   │       ├── swa_summary_attn.py
+ │   │       ├── grouped_mm.py
+ │   │       └── int4_gemv.py
+ │   │
+ │   ├── data/
+ │   │   ├── stream.py           # uint16 memmap; order is a pure function of (seed, step)
++│   │   ├── prep.py             # long-document pieces, the hash split (scripts/prepare_data.py)
+ │   │   ├── tokenizer.py        # wraps the 32k tokenizer; reserves <think>, </think>, effort tags now
+ │   │   ├── mixture.py          # domain weights, sampling
+ │   │   ├── packing.py          # sequence packing with chunk-aligned boundaries (C divides pack length)
+ │   │   └── loaders.py
+ │   │
+ │   ├── train/
+ │   │   ├── config.py           # TrainConfig: budget, LR schedule, resume fingerprint
+ │   │   ├── loop.py             # the driver: stepping, cadence, deadlines, resume. No torch.
+ │   │   ├── trainer.py          # torch adapter + CLI: `python -m deluge.train`
+ │   │   ├── losses.py           # ce + mtp + mod_pred + z-loss; weights from config
+ │   │   ├── schedule.py         # LR, MTP-weight anneal, length extension switch
+ │   │   ├── parallel.py         # FSDP / expert-parallel wrappers; the only file that imports them
+-│   │   ├── monitors.py         # decay histograms, MoD skip rate, router entropy, state norms
++│   │   ├── monitors.py         # held-out eval sums, decay summary, skip count (MoD/router: M2)
+ │   │   └── checkpoint.py       # atomic save/load incl. optimizer, scaler and RNG
+ │   │
+ │   ├── chain/                  # unattended Kaggle sessions (docs/kaggle.md, "The chain")
+ │   │   ├── step.py             # the pure decision; every transition is a unit test
+ │   │   ├── orchestrate.py      # one tick of .github/workflows/chain.yml
+ │   │   ├── kaggle.py           # kaggle CLI adapter + kernel rendering
+ │   │   ├── session.py          # what a Kaggle kernel runs
+-│   │   └── queue.py            # configs/chain/runs.yaml
++│   │   ├── queue.py            # configs/chain/runs.yaml
++│   │   └── export.py           # results to docs/results/runs/, checkpoints to HF
+ │   │
+ │   ├── infer/
+ │   │   ├── engine.py           # decode loop; owns CUDA graphs and the state struct
+ │   │   ├── quant/
+ │   │   │   ├── export.py       # bf16 checkpoint -> int4/int8 packed weights
+ │   │   │   └── calibrate.py    # AWQ-style scale search
+ │   │   ├── graphs.py           # capture per-block graphs (process / skip variants)
+ │   │   ├── speculative.py      # MTP draft, batched verify, snapshot-per-position rollback
+ │   │   ├── cache.py            # KV ring + summary list, int8 key/value quant
+ │   │   ├── snapshots.py        # prefix cache store (disk + memory)
+ │   │   └── server.py           # minimal streaming API; optional
+ │   │
+ │   └── eval/
++│       ├── m1.py               # the pre-registered A0/A1 rules (M1 design 7.3, 8.3)
+ │       ├── perplexity.py
+ │       ├── tasks/              # lm-eval-harness adapters
+ │       ├── niah.py             # needle placement inside vs outside window, multi-needle
+ │       ├── speed.py            # tok/s decode & prefill, latency breakdown, cache bytes vs ctx
+ │       └── report.py           # writes docs/results/*.md — enforces "no speed number without baseline"
+ │
+ ├── scripts/
+-│   ├── prepare_data.py         # corpus -> uint16 .bin + provenance .json
++│   ├── prepare_data.py         # corpus -> uint16 .bin + provenance .json (measure, long, stream)
++│   ├── kaggle_prep.py          # renders the Kaggle CPU kernel that runs prepare_data.py long
++│   ├── m1_verdict.py           # writes the M1 verdict tables into docs/results/m1.md
+ │   ├── export.py
+ │   ├── bench.py
+ │   ├── run_ladder.sh           # runs A0..A5 in order on the dev config
+ │   └── remote/                 # cluster launch, env, sync
+ │
+ ├── tests/
+ │   ├── test_resume.py          # killing and restarting a run is bit-identical to not
+ │   ├── test_checkpoint.py      # atomicity, rotation, fallback past a corrupt newest
+ │   ├── test_data.py            # every sequence once per epoch; position is seek-able
+ │   ├── test_train_config.py    # budget invariants
+@@ -159,14 +168,14 @@ deluge/
+ - **`kernels/registry.py`** lets you develop the entire model with reference kernels on the 5070 Ti, then flip to Triton once parity tests pass. Never let a Triton kernel be the only implementation.
+ - **`data/packing.py`** must keep pack boundaries chunk-aligned (multiples of C) or the summary schedule drifts between train and inference.
+ - **`test_train_infer_equivalence.py`** is the most valuable test in the repo. It catches Δ-counter drift, mask drift, and RoPE drift in one shot. Run it on every commit that touches `model/` or `infer/`.
+ - **`train/loop.py` imports no torch, and that is the point.** Everything a resume depends on — data position, RNG, step accounting, when to save — lives there, so `test_resume.py` proves bit-identical restart in a tenth of a second on any machine. The torch adapter in `trainer.py` stays thin enough that its own tests only have to check that real modules and optimizers plug into the same sockets.
+ - **`docs/decisions/`** — one dated file per irreversible choice (e.g. "input-only gates", "summary from residual+state", "32k vocab"). Cheap now; invaluable when you write it up.
+ 
+ ## Order of first commits
+ 
+ 1. `config.py`, `model/` with reference kernels only, `state.py`, `test_state_roundtrip`, `test_config_invariants`.
+ 2. `kernels/reference/summary_mask.py` + `attention.py` + `test_mask_oracle`.
+-3. `train/` minimal loop, dev config, A0 runs. (Loop, checkpointing, budgets and
+-   data ordering are done and tested; what they wait on is `deluge.model:build`.)
++3. `train/` minimal loop, dev config, A0 runs. (The M1 model trains on
++   `kernels/head_scan.py`; there is no registry until a second implementation exists.)
+ 4. `infer/engine.py` in plain PyTorch + `test_train_infer_equivalence` — before any speed work.
+-5. Triton scan + parity test. Only now start caring about tok/s.
++5. Triton scan + parity test, and the registry (M3). Only now start caring about tok/s.
+diff --git a/docs/superpowers/specs/2026-09-27-kaggle-chain-design.md b/docs/superpowers/specs/2026-09-27-kaggle-chain-design.md
+index b9ebaab..33c5fc9 100644
+--- a/docs/superpowers/specs/2026-09-27-kaggle-chain-design.md
++++ b/docs/superpowers/specs/2026-09-27-kaggle-chain-design.md
+@@ -30,21 +30,23 @@ collection of results into `docs/results/`. No quota accounting beyond
+ "detect and wait". No notifications beyond GitHub's failed-workflow email.
+ 
+ ## Prerequisites
+ 
+ - `m1-training-harness` merged into `master`. `master` (`5d1d88b`) predates the
+   trainer; scheduled workflows run only from the default branch, and sessions
+   clone the pinned commit, which must contain `deluge.train`.
+ - Repo secrets `KAGGLE_USERNAME`, `KAGGLE_KEY` (done, 2026-09-27).
+ - Kaggle account phone-verified (GPU and internet in kernels need it).
+ - For real arms: the tokenized dataset uploaded once (`docs/kaggle.md`), and
+-  M2's `deluge.model:build`. Until then the queue holds only `smoke`.
++  M1's `deluge.model:build` (M2 when this was written; the milestones were
++  renumbered in `2026-10-01-m1-design.md` §3). Until then the queue holds
++  only `smoke`.
+ 
+ ## Handoff mechanism: two kernels per run
+ 
+ Each run owns two private Kaggle script kernels, `deluge-<run>-a` and
+ `deluge-<run>-b`. Sessions alternate between them. Each kernel lists the
+ other in `kernel_sources`, so session n+1 mounts session n's output read-only
+ at `/kaggle/input/deluge-<run>-<other>/`. No checkpoint passes through GitHub.
+ 
+ The first session of a run is pushed on side `a` with **no** `kernel_sources`
+ (side `b` does not exist yet, and a same-named kernel from an earlier run of
+
+## Full commit messages
+27a37b8
+docs: M1 in the spec, the runbook and the layout
+
+Spec: derived counts, b_g and the geometric lambda grid, A1 at 4k with
+the pre-registered go/no-go, the milestone renumbering. kaggle.md: the
+long-document dataset, memory, results and checkpoints. Project layout:
+the files M1 adds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

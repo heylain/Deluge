@@ -1,0 +1,1703 @@
+# Review package: dbbabdf..f00b27f
+
+## Commits
+f00b27f docs: the plan and the runbook match the review's fixes
+267c0bc vast: the review's minors (Ruling 36 a-e)
+b05047a vast: the tick redacts the reader token and the Vast key too
+9065ca0 vast: a run with no allowed offer for 6 h fails once
+edd030a vast: a halted watcher destroys every held instance it sees
+7a113bd vast: a run that crashes before its first checkpoint can resume
+
+## Files changed
+ configs/vast/runs.yaml                         |   5 +-
+ deluge/chain/export.py                         |   5 +-
+ deluge/vast/queue.py                           |  15 ++-
+ deluge/vast/step.py                            |  24 +++-
+ deluge/vast/tick.py                            |  70 +++++++++---
+ docs/superpowers/plans/2026-11-07-vast-runs.md |  52 ++++++---
+ docs/vast.md                                   |  48 ++++++--
+ scripts/mirror_data.py                         |  28 ++++-
+ tests/test_chain_export.py                     |  15 +++
+ tests/test_mirror_data.py                      |  67 ++++++++++-
+ tests/test_vast_queue.py                       |  16 +++
+ tests/test_vast_step.py                        | 101 ++++++++++++++++-
+ tests/test_vast_tick.py                        | 149 +++++++++++++++++++++++--
+ 13 files changed, 526 insertions(+), 69 deletions(-)
+
+## Diff
+diff --git a/configs/vast/runs.yaml b/configs/vast/runs.yaml
+index cbc20c0..b14a379 100644
+--- a/configs/vast/runs.yaml
++++ b/configs/vast/runs.yaml
+@@ -1,15 +1,16 @@
+ # The Vast queue: runs on rented Vast.ai GPUs, one instance per run, labelled
+ # deluge-<name>. A name already done or live in either system (this queue or
+ # the Kaggle chain's) is never launched again -- rename to rerun.
+ #
+ #   name:        [a-z0-9-], becomes the instance label deluge-<name>
+ #   model/train: config paths from the repo root
+ #   model_impl:  factory, default deluge.model:build
+-#   data:        synthetic | <owner>/<repo>:<file> (a Hugging Face dataset repo)
++#   data:        synthetic | <owner>/<repo>:train.bin (a Hugging Face dataset
++#                repo; the host always trains on its train.bin)
+ #   gpu:         the GPU model the run is pinned to, e.g. "RTX 5070 Ti"
+ #   num_gpus:    1 (phase 1 runs one GPU per run)
+ #   micro_batch: sequences per forward pass; must divide 64 (global batch
+ #                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
+-#   hours:       expected run length; the limit is 2 x this
++#   hours:       expected run length, at least 0.25; the limit is 2 x this
+ #   export:      true | false: whether the run is exported once it is done
+ runs: []
+diff --git a/deluge/chain/export.py b/deluge/chain/export.py
+index 750ee0d..cbeeae2 100644
+--- a/deluge/chain/export.py
++++ b/deluge/chain/export.py
+@@ -362,26 +362,29 @@ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime
+                 traceback.print_exc()
+             code = 1 if late else code
+             continue
+         print(f"[export] {name}: {step} exported")
+     return code
+ 
+ 
+ def make_scratch(config_path: Path):
+     """The scratch bucket named in vast.yaml. HfApi is imported here so a
+     Kaggle-only export needs neither huggingface_hub nor HF_TOKEN."""
++    token = os.environ.get("HF_TOKEN")
++    if not token:       # checked first: the more useful message of the two
++        raise ExportError("HF_TOKEN is not set (a repo secret, in the workflow)")
+     from huggingface_hub import HfApi
+ 
+     from ..vast.scratch import Scratch
+ 
+     bucket = yaml.safe_load(config_path.read_text())["scratch_bucket"]
+-    return Scratch(bucket, HfApi(token=os.environ["HF_TOKEN"]))
++    return Scratch(bucket, HfApi(token=token))
+ 
+ 
+ def main(argv=None) -> int:
+     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+     parser.add_argument("--step", choices=STEPS, required=True)
+     parser.add_argument("--state", type=Path, default=STATE)
+     parser.add_argument("--vast-state", type=Path, default=VAST_STATE)
+     parser.add_argument("--queue", type=Path, default=QUEUE)
+     parser.add_argument("--vast-queue", type=Path, default=VAST_QUEUE)
+     parser.add_argument("--vast-config", type=Path, default=VAST_CONFIG)
+diff --git a/deluge/vast/queue.py b/deluge/vast/queue.py
+index 55541ce..4d16525 100644
+--- a/deluge/vast/queue.py
++++ b/deluge/vast/queue.py
+@@ -13,20 +13,24 @@ import yaml
+ 
+ from ..chain.queue import DATA_RE, MAX_NAME, NAME_RE
+ from ..config import ConfigError
+ 
+ REQUIRED = ("name", "model", "train", "data", "gpu", "num_gpus", "micro_batch",
+             "hours", "export")
+ DEFAULTS = {"model_impl": "deluge.model:build"}
+ # global_batch_tokens 262,144 / seq_len 4096: the sequences in one optimizer
+ # step, which micro_batch must divide evenly.
+ BATCH_SEQUENCES = 64
++# The trainer's deadline is 2 x hours x 60 - 20 minutes (tick.py): at least 10.
++MIN_HOURS = 0.25
++# fetch_data in deluge/vast/host.py fetches a dataset repo's train.bin, always.
++DATA_FILE = "train.bin"
+ 
+ IMAGE_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+ STRINGS = ("image", "vast_cli", "cpu_arch", "scratch_bucket", "label")
+ NUMBERS = ("min_cuda", "disk_gb", "max_dph", "min_reliability", "max_inet_cost",
+            "min_duration_days", "low_balance", "offline_hours", "slack_minutes",
+            "upload_minutes", "max_wrong_gpu")
+ LISTS = ("exclude_geolocations",)
+ CONFIG_KEYS = STRINGS + NUMBERS + LISTS
+ 
+ 
+@@ -59,36 +63,45 @@ def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
+                 f"single hyphens -- it becomes the instance label")
+         if len(name) > MAX_NAME:
+             raise ConfigError(f"{where}: name {name!r} is over {MAX_NAME} characters")
+         if name in seen:
+             raise ConfigError(f"{where}: name {name!r} appears more than once")
+         seen.add(name)
+         data = entry["data"]
+         if data != "synthetic" and not (isinstance(data, str) and DATA_RE.match(data)):
+             raise ConfigError(
+                 f"{where}: data {data!r} must be `synthetic` or "
+-                f"`<owner>/<repo>:<file>`")
++                f"`<owner>/<repo>:{DATA_FILE}`")
++        if data != "synthetic" and data.split(":", 1)[1] != DATA_FILE:
++            raise ConfigError(
++                f"{where}: data {data!r} must name {DATA_FILE}: the host always trains "
++                f"on {DATA_FILE} (deluge/vast/host.py, fetch_data), so any other file "
++                f"would be ignored")
+         gpu = entry["gpu"]
+         if not isinstance(gpu, str) or not gpu.strip():
+             raise ConfigError(f"{where}: gpu {gpu!r} must be a non-empty string")
+         if entry["num_gpus"] != 1 or isinstance(entry["num_gpus"], bool):
+             raise ConfigError(
+                 f"{where}: num_gpus {entry['num_gpus']!r} must be 1 in phase 1")
+         micro = entry["micro_batch"]
+         if (not isinstance(micro, int) or isinstance(micro, bool) or micro < 1
+                 or BATCH_SEQUENCES % micro):
+             raise ConfigError(
+                 f"{where}: micro_batch {micro!r} must be a positive integer "
+                 f"dividing {BATCH_SEQUENCES}")
+         hours = entry["hours"]
+         if not _is_number(hours) or hours <= 0:
+             raise ConfigError(f"{where}: hours {hours!r} must be a positive number")
++        if hours < MIN_HOURS:
++            raise ConfigError(
++                f"{where}: hours {hours!r} must be at least {MIN_HOURS}, so the trainer's "
++                f"deadline (2 x hours x 60 - 20 minutes) is at least 10 minutes")
+         if not isinstance(entry["export"], bool):
+             raise ConfigError(f"{where}: export must be true or false, got "
+                               f"{entry['export']!r}")
+         queue.append({**DEFAULTS, **entry})
+     return queue
+ 
+ 
+ def load_config(path: Union[str, Path]) -> Dict[str, Any]:
+     raw = yaml.safe_load(Path(path).read_text()) or {}
+     if not isinstance(raw, dict):
+diff --git a/deluge/vast/step.py b/deluge/vast/step.py
+index 717947c..00ac537 100644
+--- a/deluge/vast/step.py
++++ b/deluge/vast/step.py
+@@ -107,21 +107,23 @@ class _Decision:
+     # ---- building blocks ---------------------------------------------------- #
+ 
+     def destroy(self, instance_id: int, why: str) -> None:
+         if instance_id not in self.destroyed:       # one Destroy per instance per call
+             self.destroyed.add(instance_id)
+             self.actions.append(Destroy(instance_id, why))
+ 
+     def relaunch(self, run: Run) -> None:
+         """Decide the run's next session. The tick gives it an instance."""
+         run["session"] += 1
+-        run["first"] = not run["last_tokens"] > 0
++        # Ruling 32: only a run with a checkpoint in scratch may refuse step 0. Tokens
++        # are no guide: a session can train and crash before its first upload.
++        run["first"] = not run["handed_off"]
+         _release(run)
+ 
+     def halt_run(self, run: Run, why: str) -> None:
+         run["halted"] = True
+         _release(run)
+         self.actions.append(Fail(f"{run['name']}: {why}. Fix it, then run the vast "
+                                  f"workflow with command=resume."))
+ 
+     def crash(self, run: Run, why: str) -> None:
+         run["crash_streak"] += 1
+@@ -137,20 +139,25 @@ class _Decision:
+             "sessions": run["session"], "finished": _iso(self.now),
+             "export": bool(run["entry"]["export"]), "platform": "vast",
+             "instance_id": run["instance_id"], "machine_id": run["machine_id"],
+             "dph": run["dph"], "gpu": run["entry"]["gpu"],
+             "image": run["history"][-1]["image"], "history": run["history"]})
+         del self.s["runs"][run["name"]]
+ 
+     # ---- rows 8-11: the session ended, and its session.json says how ------------ #
+ 
+     def settle(self, run: Run, session: Dict[str, Any]) -> None:
++        # Sticky, as the chain's handoff (deluge/chain/step.py): once scratch has held
++        # a checkpoint of this run, a later session's empty record never clears it.
++        # A record without the field counts as true there too.
++        if session.get("checkpoint", True):
++            run["handed_off"] = True
+         tokens = session.get("tokens_seen") or 0
+         progressed = tokens > run["last_tokens"]
+         # Never down (Ruling 14): a session that failed before reaching the run
+         # reports 0, and the next launch must still refuse to start from step 0.
+         run["last_tokens"] = max(run["last_tokens"], tokens)
+         if progressed:                              # as in the chain: a new streak
+             run["crash_streak"] = 0
+         code = session.get("exit_code")
+         if code == DONE:                                            # row 8
+             self.finish(run)
+@@ -210,32 +217,36 @@ class _Decision:
+                 self.relaunch(run)      # not a crash
+             return
+         run["offline_since"] = None     # loading, running or unknown: back, if it was away
+         limit = timedelta(hours=run["limit_hours"], minutes=self.config["slack_minutes"])
+         if self.now - datetime.fromisoformat(run["launched_at"]) > limit:  # row 4
+             self.destroy(inst.id, "past its time limit")
+             self.crash(run, f"instance {inst.id} still {inst.status} "
+                             f"{run['limit_hours']} h plus slack after its launch")
+         # row 3: within its limit, so wait
+ 
+-    def observe_halted(self, run: Run, sweep: bool) -> None:
+-        """A halted tick: rows 13 and 17 only (row 16); `sweep` also ends the rest."""
++    def observe_halted(self, run: Run) -> None:
++        """A halted tick (rows 14 and 16): every held instance present is destroyed.
++
++        Every halted tick, not only the halt's own (Ruling 33): a halt recorded
++        during a read outage destroyed nothing, and a sweep's listing can miss one.
++        """
+         inst = self.instances.get(run["instance_id"])
+         if inst is None:
+             return                      # gone: decided by session.json on resume
+         session = _fresh(self.sessions.get(run["name"]), run)
+         if session is not None:                                     # row 17
+             self.destroy(inst.id, f"session {run['session']} ended")
+             self.settle(run, session)   # a relaunch waits for the resume
+         elif inst.status == "exited":                               # row 13
+             self.destroy(inst.id, "exited")     # decided by session.json on resume
+-        elif sweep or inst.status == "stopped":                     # rows 14, 5
++        else:                                                       # rows 14, 16, 5
+             self.destroy(inst.id, "halted")
+             self.relaunch(run)          # the halt ended this session; not a crash
+ 
+     # ---- rows 1-2: queue entries not yet started ------------------------------ #
+ 
+     def start(self, queue: List[Dict[str, Any]], taken_names: Set[str],
+               commit: Optional[str]) -> None:
+         finished = {record["name"] for record in self.s["done"]}
+         for entry in queue:
+             name = entry["name"]
+@@ -251,21 +262,22 @@ class _Decision:
+                 continue
+             if not commit:
+                 raise ValueError("starting a run needs the commit to pin it to")
+             self.s["runs"][name] = {                                # row 1
+                 "name": name, "run_id": f"{name}@{_iso(self.now)}", "commit": commit,
+                 "entry": dict(entry), "session": 1, "first": True,
+                 "instance_id": None, "machine_id": None, "dph": None,
+                 "launched_at": None, "limit_hours": 2 * entry["hours"],
+                 "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
+                 "offline_since": None, "exclude_machines": [], "history": [],
+-                "halted": False}
++                "halted": False, "handed_off": False,
++                "waiting_since": None, "wait_reported": False}   # the tick's (Ruling 34)
+ 
+ 
+ # ---- the decision ----------------------------------------------------------------- #
+ 
+ def decide(state: State, queue: List[Dict[str, Any]], instances: List[Instance],
+            sessions: Dict[str, Optional[dict]], taken_names: Set[str], balance: float,
+            now: datetime, command: str, commit: Optional[str],
+            config: Dict[str, Any]) -> Tuple[State, List[Action]]:
+     if command not in COMMANDS:
+         raise ValueError(f"unknown command {command!r}; expected one of {COMMANDS}")
+@@ -294,19 +306,19 @@ def decide(state: State, queue: List[Dict[str, Any]], instances: List[Instance],
+         d.actions.append(Fail(
+             f"stopped — balance ${balance:.2f}: Vast stopped instance(s) "
+             f"{', '.join(map(str, stopped))}, so every instance is destroyed and the "
+             f"vast queue is halted. Top up, then run the vast workflow with "
+             f"command=resume."))
+     if sweep:
+         s["status"] = "halted"
+ 
+     for run in [run for run in runs.values() if run["instance_id"] is not None]:
+         if s["status"] == "halted":
+-            d.observe_halted(run, sweep)                            # rows 16, 14
++            d.observe_halted(run)                                   # rows 14, 16
+         else:
+             d.observe(run)
+ 
+     if s["status"] == "active":
+         d.start(queue, taken_names, commit)                         # rows 1, 2
+         d.actions += [Launch(run["name"]) for run in runs.values()
+                       if run["instance_id"] is None and not run["halted"]]
+     return s, d.actions
+diff --git a/deluge/vast/tick.py b/deluge/vast/tick.py
+index e202cba..34e2805 100644
+--- a/deluge/vast/tick.py
++++ b/deluge/vast/tick.py
+@@ -13,40 +13,46 @@ Exit status 1 means something needs a human: the failed workflow run is what
+ emails you. Otherwise 0.
+ """
+ 
+ import argparse
+ import base64
+ import copy
+ import json
+ import os
+ import sys
+ import time
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Callable, Dict, List, Optional, Set, Tuple
+ 
+ from ..chain.step import MAX_API_ERRORS
+ from .api import Offer, VastCLI
+ from .bootstrap import ENTRYPOINT, encode_spec, render_bootstrap
+ from .queue import load_config, load_queue
+ from .scratch import Scratch
+ from .step import COMMANDS, Destroy, Fail, Launch, _iso, affordable, decide
+ 
+ STATE = Path(".github/vast/state.json")
+ QUEUE = Path("configs/vast/runs.yaml")
+ CONFIG = Path("configs/vast/vast.yaml")
+ CHAIN_STATE = Path(".github/chain/state.json")
+ # `destroy` prints nothing either way (Task 0, V3): the list says when it is done.
+ CONFIRM_LISTINGS = 3
+ CONFIRM_WAIT_SECONDS = 20
+ # The trainer stops this long before the bootstrap's hard limit, to save and upload.
+ DEADLINE_MARGIN_MINUTES = 20
++# Every value of these is redacted from what the tick prints and commits (Ruling 35):
++# the repo, its commit messages and its workflow logs are public.
++SECRETS = ("HF_HOST_TOKEN", "HF_TOKEN", "VAST_API_KEY")
++# A run with no allowed offer for this long is reported, once per wait (Ruling 34):
++# a typo in `gpu` matches nothing and would otherwise wait in silence.
++MAX_OFFER_WAIT_HOURS = 6
+ 
+ 
+ def taken_names(chain_state_path: Path) -> Set[str]:
+     """Every name done in the Kaggle chain, or live there: never launched here."""
+     chain = json.loads(Path(chain_state_path).read_text())
+     names = {record["name"] for record in chain["done"]}
+     if chain["run"] is not None:
+         names.add(chain["run"]["name"])
+     return names
+ 
+@@ -72,51 +78,63 @@ def tick(api: VastCLI, scratch: Scratch, state_path: Path, queue_path: Path,
+     state = json.loads(state_path.read_text())
+     work = _Tick(api, scratch, config, now, host_token, repo, sleep)
+     new = work.run(state, queue_path, chain_state_path, command, commit)
+ 
+     message = None
+     if new != state:
+         state_path.write_text(json.dumps(new, indent=2) + "\n")
+         message = work.redact(describe(state, new, work.launched, work.destroyed,
+                                        work.fails))
+     for fail in work.fails:
+-        print(f"[vast] needs attention: {work.redact(fail.reason)}", file=sys.stderr)
++        work.say(f"[vast] needs attention: {fail.reason}", err=True)
+     return (1 if work.fails else 0), message
+ 
+ 
+ class _Tick:
+     """One tick's I/O, and what it did: the runs launched, the instances destroyed, the Fails."""
+ 
+     def __init__(self, api, scratch, config: dict, now: datetime, host_token: str,
+                  repo: str, sleep: Callable[[float], None]):
+         self.api, self.scratch, self.config, self.now = api, scratch, config, now
+         self.host_token, self.repo, self.sleep = host_token, repo, sleep
+         self.launched: List[str] = []
+         self.destroyed: List[str] = []
+         self.fails: List[Fail] = []
+ 
+     def redact(self, text: str) -> str:
+-        return text.replace(self.host_token, "***") if self.host_token else text
++        """Every secret's value as ***: the host token given, and each of SECRETS.
++
++        Read from the environment at each call, as VastCLI._redact reads its key,
++        so no caller can leave one out. Longest first, in case one holds another.
++        """
++        values = {self.host_token, *(os.environ.get(var) for var in SECRETS)}
++        for value in sorted(filter(None, values), key=len, reverse=True):
++            text = text.replace(value, "***")
++        return text
++
++    def say(self, text: str, err: bool = False) -> None:
++        """Print one line of the tick's log, redacted."""
++        print(self.redact(text), file=sys.stderr if err else sys.stdout)
+ 
+     def run(self, state: dict, queue_path: Path, chain_state_path: Path, command: str,
+             commit: Optional[str]) -> dict:
+         # Every live run's session.json, whatever its instance's status: a finished
+         # or crashed bootstrap can still read `running` (Task 0, V11).
+         try:
+             balance = self.api.balance()
+             instances = self.api.instances(self.config["label"])
+             sessions = {name: self.scratch.session(name) for name in state["runs"]}
+         except Exception as error:      # noqa: BLE001 - any read failure (Ruling 19)
+             # The state keeps only a count, so the workflow log is the one place
+             # the reason for ticks 1..MAX_API_ERRORS-1 survives.
+             reason = f"{type(error).__name__}: {error}"
+-            print(f"[vast] read failed: {self.redact(reason)}", file=sys.stderr)
++            self.say(f"[vast] read failed: {reason}", err=True)
+             new, fail = api_error(state, reason)
+             if fail is not None:
+                 self.fails.append(fail)
+             if command != "tick":
+                 # Green would hide that nothing was done (Ruling 23).
+                 self.fails.append(Fail(f"{command} not done: Vast/scratch reads failed "
+                                        f"({reason}); dispatch it again"))
+                 if command == "halt":
+                     new["status"] = "halted"    # no reads needed; ticks launch nothing
+             return new
+@@ -150,36 +168,34 @@ class _Tick:
+                                    f"until it is fixed: {error}"))
+             return []
+ 
+     # ---- acting ------------------------------------------------------------------ #
+ 
+     def _destroy(self, destroys: List[Destroy], labels: Dict[int, str]) -> None:
+         """Destroy each, then list until each is absent: absent is done, whatever the call said."""
+         if not destroys:
+             return
+         for action in destroys:
+-            print(f"[vast] destroying {action.instance_id}: {action.why}")
++            self.say(f"[vast] destroying {action.instance_id}: {action.why}")
+             try:
+                 self.api.destroy(action.instance_id)
+             except Exception as error:  # noqa: BLE001 - the list decides
+                 # An instance that already destroyed itself may make the call error.
+-                print(f"[vast] destroy {action.instance_id} errored: "
+-                      f"{self.redact(str(error))}", file=sys.stderr)
++                self.say(f"[vast] destroy {action.instance_id} errored: {error}", err=True)
+         pending = {action.instance_id for action in destroys}
+         for listing in range(CONFIRM_LISTINGS):
+             if listing:
+                 self.sleep(CONFIRM_WAIT_SECONDS)
+             try:
+                 listed = {inst.id for inst in self.api.instances(self.config["label"])}
+             except Exception as error:  # noqa: BLE001 - unconfirmed, not an outage
+-                print(f"[vast] listing to confirm destroys failed: "
+-                      f"{self.redact(str(error))}", file=sys.stderr)
++                self.say(f"[vast] listing to confirm destroys failed: {error}", err=True)
+                 continue
+             pending &= listed
+             if not pending:
+                 break
+         prefix = self.config["label"] + "-"
+         for action in destroys:
+             if action.instance_id not in pending:
+                 name = labels.get(action.instance_id, "")[len(prefix):] or "?"
+                 self.destroyed.append(f"{name} ({action.instance_id})")
+         if pending:
+@@ -216,51 +232,77 @@ class _Tick:
+         entry = run["entry"]
+         try:
+             offers = self.api.offers(entry["gpu"], entry["num_gpus"], self.config)
+         except Exception as error:      # noqa: BLE001 - this run waits; the others go on
+             self.fails.append(Fail(f"{run['name']}: the offer search failed: {error}"))
+             return None
+         allowed = [o for o in offers if o.dph <= self.config["max_dph"]
+                    and o.machine_id not in run["exclude_machines"]
+                    and o.id not in taken_offers]
+         if not allowed:
+-            print(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
+-                  f"${self.config['max_dph']}/h on an allowed machine; it waits")
++            self.say(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
++                     f"${self.config['max_dph']}/h on an allowed machine; it waits")
++            self._no_offer(run, offers, taken_offers)
+             return None
+         return min(allowed, key=lambda o: o.dph)
+ 
++    def _no_offer(self, run: dict, offers: List[Offer], taken_offers: Set[int]) -> None:
++        """Time the run's wait for an offer; past MAX_OFFER_WAIT_HOURS, Fail once."""
++        if run["waiting_since"] is None:
++            run["waiting_since"] = _iso(self.now)
++        waited = self.now - datetime.fromisoformat(run["waiting_since"])
++        if waited < timedelta(hours=MAX_OFFER_WAIT_HOURS) or run["wait_reported"]:
++            return
++        run["wait_reported"] = True
++        gpu, max_dph = run["entry"]["gpu"], self.config["max_dph"]
++        if not offers:
++            why = f"no {gpu} offers on Vast at any price — a typo in gpu?"
++        else:
++            over = [o for o in offers if o.dph > max_dph]
++            excluded = [o for o in offers if o not in over
++                        and o.machine_id in run["exclude_machines"]]
++            taken = [o for o in offers if o not in over and o not in excluded
++                     and o.id in taken_offers]
++            why = (f"Vast lists {len(offers)} {gpu} offers: {len(over)} over max_dph "
++                   f"${max_dph}/h and {len(excluded)} on machines this run excludes"
++                   + (f", and {len(taken)} taken by other runs this tick" if taken else ""))
++        self.fails.append(Fail(f"{run['name']}: no offer to launch it on for "
++                               f"{waited.total_seconds() / 3600:.1f} h: {why}. It keeps "
++                               f"waiting; this is said once per wait"))
++
+     def _create(self, run: dict, offer: Offer) -> None:
+         limit_minutes = round(run["limit_hours"] * 60)
+         spec = self._spec(run, offer, limit_minutes - DEADLINE_MARGIN_MINUTES)
+         try:
+             boot = render_bootstrap(spec, limit_minutes)
+             env = {"DELUGE_BOOT_B64": base64.b64encode(boot.encode()).decode("ascii"),
+                    "DELUGE_RUN_B64": encode_spec(spec),
+                    "HF_TOKEN": self.host_token}
+             instance_id = self.api.create(offer.id, self.config["image"],
+                                           self.config["disk_gb"],
+                                           f"{self.config['label']}-{run['name']}", env,
+                                           ENTRYPOINT)
+         except Exception as error:      # noqa: BLE001 - Ruling 21
+             # The run still awaits an instance, so the next tick asks again. One
+             # Vast made anyway is unknown to the state: row 12 destroys it.
+             self.fails.append(Fail(f"{run['name']}: create on offer {offer.id} failed: "
+                                    f"{error}"))
+             return
+         launched_at = _iso(self.now)
+         run.update(instance_id=instance_id, machine_id=offer.machine_id, dph=offer.dph,
+-                   launched_at=launched_at)
++                   launched_at=launched_at, waiting_since=None, wait_reported=False)
+         run["history"].append({"session": run["session"], "instance_id": instance_id,
++                               "offer_id": offer.id,     # the spec: record the offer
+                                "machine_id": offer.machine_id, "dph": offer.dph,
+                                "image": self.config["image"], "launched_at": launched_at})
+-        print(f"[vast] launched {run['name']} session {run['session']} on instance "
+-              f"{instance_id} (machine {offer.machine_id}, ${offer.dph}/h)")
++        self.say(f"[vast] launched {run['name']} session {run['session']} on instance "
++                 f"{instance_id} (machine {offer.machine_id}, ${offer.dph}/h)")
+         self.launched.append(f"{run['name']} (session {run['session']})")
+ 
+     def _spec(self, run: dict, offer: Offer, deadline_minutes: int) -> dict:
+         """What host.main reads (DELUGE_RUN_B64). The host token is its own env var."""
+         entry = run["entry"]
+         data = entry["data"]
+         return {"run": {**entry, "commit": run["commit"], "run_id": run["run_id"]},
+                 "session": run["session"], "first": run["first"], "repo": self.repo,
+                 "scratch_bucket": self.config["scratch_bucket"],
+                 "data_repo": None if data == "synthetic" else data.split(":", 1)[0],
+diff --git a/docs/superpowers/plans/2026-11-07-vast-runs.md b/docs/superpowers/plans/2026-11-07-vast-runs.md
+index 96dfb2b..d08ffe2 100644
+--- a/docs/superpowers/plans/2026-11-07-vast-runs.md
++++ b/docs/superpowers/plans/2026-11-07-vast-runs.md
+@@ -822,27 +822,35 @@ order:
+ 
+ **Files:**
+ - Create: `deluge/vast/step.py`
+ - Test: `tests/test_vast_step.py`, one test per row below.
+ 
+ **Interfaces:**
+ - Consumes: `DONE, RESUMABLE, NO_GPU, NO_HANDOFF`, `MAX_CRASHES` from
+   `deluge.chain.step`; `Instance` (Task 3).
+ - Produces:
+   - `initial_state() -> dict`:
+-    `{"status": "active", "runs": {}, "done": []}`
++    `{"status": "active", "runs": {}, "done": []}`. Two keys appear once a
++    tick needs them: `refused` (names row 2 has reported) and `api_errors`
++    (failed reads in a row).
+   - Per live run: `{name, run_id, commit, entry, session, first,
+     instance_id, machine_id, dph, launched_at, limit_hours, last_tokens,
+-    crash_streak, wrong_gpu, offline_since, exclude_machines, history}`.
+-    `history` lists every session's
+-    `{session, instance_id, machine_id, dph, image, launched_at}`; the tick
+-    appends one per launch.
++    crash_streak, wrong_gpu, offline_since, exclude_machines, history,
++    halted, handed_off, waiting_since, wait_reported}`.
++    - `halted`: the run stopped at `MAX_CRASHES` or `max_wrong_gpu`, until
++      a resume.
++    - `handed_off`: scratch has held a checkpoint of this run (below).
++    - `waiting_since` and `wait_reported`: the tick's, for a run with no
++      allowed offer (Task 7).
++    - `history` lists every session's
++      `{session, instance_id, offer_id, machine_id, dph, image, launched_at}`;
++      the tick appends one per launch.
+   - `@dataclass Launch(name: str)`, `@dataclass Destroy(instance_id: int, why: str)`,
+     `@dataclass Fail(reason: str)`.
+   - `decide(state, queue, instances: List[Instance], sessions: Dict[str, Optional[dict]], taken_names: Set[str], balance: float, now, command, commit, config) -> Tuple[dict, List[action]]`.
+     `taken_names` is every name done or live in the Kaggle chain state.
+     `balance` is Task 3's `credit`.
+   - `affordable(state, new: List[Tuple[float, float]], balance: float) -> bool`.
+     `new` holds `(limit_hours, dph)` pairs, and the result is true iff
+     Σ live `limit_hours × dph` + Σ new ≤ `balance`.
+   - Done records have the shape `{name, run_id, commit, sessions, finished,
+     export, platform: "vast", instance_id, machine_id, dph, gpu, image,
+@@ -858,39 +866,50 @@ Rows. Each instance is matched to its live run by `instance_id`.
+   alone (row 17).
+ - An instance gets at most one `Destroy` per tick, even when rows overlap (13
+   and 17, say).
+ 
+ | # | Seen | Then |
+ |---|---|---|
+ | 1 | idle queue entries not done/live/taken | `Launch` for each; the run becomes live with `session=1, first=True` |
+ | 2 | a queue name in `taken_names` | not launched; a `Fail` names it (once) |
+ | 3 | instance `loading`/`running`/`unknown`, within `limit_hours + slack`, no fresh `session.json` | nothing |
+ | 4 | instance `loading`/`running`/`unknown` past `limit_hours + slack` | `Destroy`; counts as a crash, then row 9's rules |
+-| 5 | instance `stopped` | `Destroy` it. If `balance < low_balance`: also `Destroy` every other live instance, `status=halted`, `Fail("stopped — balance $<balance>")`. Otherwise relaunch the run excluding the machine (`session+1`, `first=False` if `last_tokens>0`), which is not a crash, and `Fail` names it once so the user hears |
++| 5 | instance `stopped` | `Destroy` it. If `balance < low_balance`: also `Destroy` every other live instance, `status=halted`, `Fail("stopped — balance $<balance>")`. Otherwise relaunch the run excluding the machine (`session+1`, `first` as below), which is not a crash, and `Fail` names it once so the user hears |
+ | 6 | instance `offline` (a raw `offline` or `unknown`: a lost heartbeat), first seen | set `offline_since` |
+-| 7 | `offline` > `offline_hours` | `Destroy`; relaunch (`session+1`, `first=False` if `last_tokens>0`), add the machine to `exclude_machines`; not a crash |
++| 7 | `offline` > `offline_hours` | `Destroy`; relaunch (`session+1`, `first` as below), add the machine to `exclude_machines`; not a crash |
+ | 8 | instance absent or `exited`, fresh `session.json` with `exit_code == DONE` | run moves to `done` |
+ | 9 | absent/exited, fresh session.json `RESUMABLE` with progress | relaunch; `crash_streak=0` |
+ | 10 | absent/exited, `NO_GPU` | relaunch excluding the machine; `wrong_gpu+=1`; at `max_wrong_gpu`, halt the run with `Fail` |
+ | 11 | absent/exited, `NO_HANDOFF`, other non-zero code, or no fresh session.json | crash: `crash_streak+=1`; relaunch; at `MAX_CRASHES` the run is halted with `Fail` (other runs continue) |
+ | 12 | an instance with the config label prefix whose id no live run holds | `Destroy("unknown instance")` |
+ | 13 | `exited` instance still present | also `Destroy` (exited instances keep disk) before deciding by session.json |
+ | 14 | `command == "halt"` | `Destroy` every labelled instance; `status=halted` |
+ | 15 | `command == "resume"` | `status=active`; halted runs get `crash_streak=0, wrong_gpu=0` and relaunch |
+-| 16 | `status == halted`, `command == "tick"` | nothing except rows 12, 13 and 17 (still destroy leftovers) |
++| 16 | `status == halted`, `command == "tick"` | rows 12, 13 and 17, and `Destroy` every other held instance still listed, relaunching its run (not a crash) as row 14 does: a halt recorded during a read outage destroyed nothing, and a sweep's listing can miss one. Nothing launches |
+ | 17 | instance present and not `stopped`, with a fresh `session.json` | `Destroy` it (its self-destroy failed or is still landing), then rows 8–11 by the `session.json` |
+ 
+ "Fresh" means `run_id` and `session` match, as `deluge.chain.step._fresh`
+-checks. `run_id` (`<name>@<first launch time>`) is fixed at the first launch,
+-and a relaunch only increments `session`. `Launch` actions carry the run name
+-only; the tick reads the run's live record for the spec, whose `data_repo` is
+-the `<owner>/<repo>` part of the entry's `data`.
++checks, and, when the session.json carries `vast.instance_id`, that it equals
++the run's `instance_id`: a lost launch reuses a session number, and the
++orphan's file is not the new instance's. `run_id`
++(`<name>@<first launch time>`) is fixed at the first launch, and a relaunch
++only increments `session`. `Launch` actions carry the run name only; the tick
++reads the run's live record for the spec, whose `data_repo` is the
++`<owner>/<repo>` part of the entry's `data`.
++
++Every relaunch sets `first = not handed_off`. `handed_off` starts False and
++turns True, never back, when a fresh session.json reports `checkpoint` true (a
++record without the field counts as true), as the chain's handoff does. Tokens
++are no guide: a session can train and crash before its first checkpoint
++reaches scratch, and the next one must then be allowed to start from step 0.
++Progress and the crash streak still go by `last_tokens`, which never goes
++down.
+ 
+ - [ ] **Step 1: Failing tests.** One per row, named
+   `test_row_<n>_<what>`. They include:
+   - `test_unknown_labelled_instance_is_destroyed` (row 12)
+   - `test_stopped_instance_is_destroyed_and_halts` (row 5, with `balance`
+     0.0)
+   - `test_stopped_instance_with_credit_relaunches_elsewhere` (row 5, with
+     `balance` 10.0: one `Destroy`, a relaunch excluding the machine,
+     `crash_streak` unchanged)
+   - `test_row_17_running_instance_with_done_session_is_destroyed_and_done`:
+@@ -927,36 +946,41 @@ the `<owner>/<repo>` part of the entry's `data`.
+ 1. Load the state. Load the queue, only when there are idle entries, so a
+    typo can't stall live runs.
+ 2. Read `api.balance()`, `api.instances(label)`, and `scratch.session(name)`
+    for **every** live run: a finished or crashed instance can still read
+    `running` (Task 0, V11).
+ 3. Call `decide`, with the balance.
+ 4. For the `Launch` actions:
+    - find the cheapest offer per run with `api.offers(gpu, num_gpus, config)`,
+      excluding that run's `exclude_machines` and anything with
+      `dph > max_dph`;
++   - a run with no allowed offer waits. Its first such tick records
++     `waiting_since`. After `MAX_OFFER_WAIT_HOURS` (6) it gets one `Fail` per
++     wait (`wait_reported`), saying whether Vast lists no offers of that GPU
++     at all (a typo in `gpu`?) or how many are over `max_dph` or on excluded
++     machines. A successful `create` clears both;
+    - check `affordable` for all new launches together;
+    - if that fails, launch none and return 1 with `Fail("balance …
+      needed …")`;
+    - otherwise `create` each instance with:
+      - the label `<label>-<name>`, `config.image`, `config.disk_gb` and
+        `bootstrap.ENTRYPOINT`;
+      - env of exactly
+        `{DELUGE_BOOT_B64: base64(render_bootstrap(spec, limit_hours × 60)), DELUGE_RUN_B64: encode_spec(spec), HF_TOKEN: host_token}`;
+      - a spec that carries the offer's `machine_id` and
+        `repo` = `$GITHUB_REPOSITORY` (`heylain/Deluge`, public, so the
+        tarball needs no token), with `deadline_minutes` =
+        `limit_hours × 60 − 20`.
+    - Record `instance_id`, `machine_id`, `dph` (the offer's `dph_total`) and
+      `launched_at`. Append
+-     `{session, instance_id, machine_id, dph, image, launched_at}` to the
+-     run's `history`.
++     `{session, instance_id, offer_id, machine_id, dph, image, launched_at}`
++     to the run's `history`.
+ 5. Run every `Destroy`, then confirm. `destroy` prints nothing either way
+    (Task 0, V3), so list the instances again, up to 3 times, 20 s apart:
+    - A destroy is done when its id is absent from the list, whatever the
+      destroy call returned. An instance that already destroyed itself may make
+      the call error.
+    - Ids still listed give `Fail("destroy not confirmed: …")`, and the next
+      tick's rows 12, 13 and 17 try again.
+ 6. Write the state only if it changed. The commit message names the runs
+    launched, done and destroyed.
+ 
+diff --git a/docs/vast.md b/docs/vast.md
+index 777fd47..e5297c4 100644
+--- a/docs/vast.md
++++ b/docs/vast.md
+@@ -1,32 +1,35 @@
+ # Running on Vast.ai
+ 
+ Runs on rented GPUs, one instance per run, alongside the Kaggle chain
+ (`docs/kaggle.md`). A scheduled GitHub Action, `.github/workflows/vast.yml`,
+ works through `configs/vast/runs.yaml`: it rents the cheapest allowed offer
+ for each queued run, watches it, and destroys the instance when the session
+ ends. No machine of yours is involved. What Vast, the image and the Hub
+ actually do was measured in `docs/vast-spike.md`; this page is the operating
+ manual.
+ 
+-Credit is the only limit. The account is credit-only with no card behind it,
+-so the worst case is an empty balance, never a bill.
++Credit is the limit, but not a hard floor. The account is credit-only with
++no card behind it, yet the balance can go negative: at zero Vast stops
++instances rather than destroying them, and a stopped instance keeps billing
++disk (the spec's anti-goals). The spend guard below bounds the worst case, and
++the watcher destroys a stopped instance on its next tick.
+ 
+ ## One-time setup
+ 
+ Do this after the `vast` branch is merged to `master`. The workflow runs
+ only from `master` (a tick dispatched from another branch does nothing), and
+ `gh workflow run` cannot dispatch a workflow that is not on the default branch.
+ 
+ 1. **Vast account and credit.** Add credit in the Vast console. Do not set up
+    auto top-up: the guard below reads the balance, and an empty balance is the
+-   backstop.
++   backstop (not a hard floor: see above).
+ 2. **A restricted API key.** In the Vast console, create a key with only these
+    categories: `instance_read`, `instance_write`, `user_read`, `misc` (search
+    is `misc`; create and destroy are `instance_write`; listing is
+    `instance_read`; the balance is `user_read`). The CLI route is
+    `vastai create api-key --permission_file`, see "Restricted keys" in
+    `docs/vast-spike.md`. Then:
+    ```bash
+    gh secret set VAST_API_KEY
+    ```
+ 3. **Mirror the data.** Instances fetch data from the Hub, not Kaggle. Dispatch
+@@ -99,21 +102,22 @@ sum over live and new runs of  limit_hours x dph   <=   Vast balance (credit)
+ 
+ where `limit_hours` is 2 x the entry's `hours` and `dph` is the chosen offer's
+ `dph_total` (GPU plus disk; bandwidth is billed on top and capped by the offer
+ filters, so it is not in the sum). All or none: if the batch does not fit,
+ nothing launches and the workflow fails ("balance $X, but $Y needed ... Top
+ up; the next tick tries again"). Example, with the cheapest 5070 Ti offer
+ seen, $0.1711/h (`docs/vast-spike.md`, Part B): three runs of `hours: 16` is
+ 3 x 32 x 0.1711 = $16.43, so the credit must be at least that, even though
+ the runs are expected to cost half. The real `dph` is whatever offer is
+ cheapest when it launches, up to `max_dph` in `configs/vast/vast.yaml`
+-($0.60); a run waits if nothing is under that.
++($0.60); a run waits if nothing is under that, and the workflow fails once if
++it has waited 6 h.
+ 
+ **Names are global, but only the Vast side enforces it.** The watcher refuses
+ a queue name that is done or live in the Kaggle chain. The Kaggle chain does
+ not read `.github/vast/state.json`, so **never queue on Kaggle a name the
+ vast queue has run or holds.** A name already done never runs again; rename to
+ rerun. A refused name is reported once, then stays quiet.
+ 
+ ## Watching
+ 
+ - **State:** `.github/vast/state.json`; its `git log` is the watcher's
+@@ -125,54 +129,75 @@ rerun. A refused name is reported once, then stays quiet.
+   ```bash
+   gh workflow run vast.yml -f command=tick
+   gh run watch
+   ```
+ - **Results** arrive in `docs/results/runs/<name>/` (as on Kaggle, plus a
+   `platform.json` with the GPU, image and instance history) from the hourly
+   `export.yml`, which reads Vast runs from the scratch bucket. Hurry it with
+   `gh workflow run export.yml`. Export deletes a run's scratch folder only
+   on the hourly run **after** its `export.json` is committed, about an hour
+   after the export itself, not in the run that exports it.
++- **A run with `export: false` keeps its scratch folder:** export never
++  touches it, so delete the folder `<name>/` of the scratch bucket
++  `HeyLain/deluge-scratch` by hand when you are done with it, on the bucket's
++  page on the Hub, or in Python with this repo's
++  `Scratch("HeyLain/deluge-scratch", HfApi()).delete_run("<name>")`
++  (`deluge/vast/scratch.py`; `HfApi()` reads `HF_TOKEN`).
+ - **When it emails you.** A failed `vast` run means something needs you:
+   - *Run halted* (two failed sessions in a row without progress, or no GPU
+     of the right model on three machines in a row): look at the run's
+-    `log.jsonl` in the scratch bucket, fix it, then
+-    `gh workflow run vast.yml -f command=resume`.
++    `log.jsonl` in the scratch bucket. A run is pinned to the commit it
++    started at, so a resume reruns the same code: it helps only when the
++    cause was outside the code (the market, a bad host, credit), with
++    `gh workflow run vast.yml -f command=resume`. A fix in the code needs
++    the run renamed and queued again, so that it starts at a commit with the
++    fix.
+   - *Stopped with a low balance* (below `low_balance`, $1.00): Vast stopped
+     an instance, so every instance is destroyed and the queue is halted. Top
+     up, then `-f command=resume`.
+   - *Balance too low for the batch*: top up; the next tick retries.
++  - *No offer for 6 h*: a run found no allowed offer for 6 h. The message
++    says whether Vast lists no offers of that GPU at all (a typo in `gpu`?)
++    or how many are over `max_dph` or on machines the run excludes. Said once
++    per wait; the run keeps waiting.
+   - *Destroy not confirmed*: an instance is still listed; the next tick
+     tries again. If it persists, see the last resort below.
+   - *Reads failing for 6 ticks* (about 3 h): Vast or the Hub is down; it
+     recovers on its own.
+   - *Queue did not load*, or *name taken in the Kaggle chain*: fix the entry.
+ - Every instance destroys itself on every exit path of its own bootstrap, and
+   the watcher destroys any instance it does not hold in its state, so an
+   instance outliving its run is a bug to report, not a state to expect.
+ 
+ ## Stopping everything
+ 
+ ```bash
+ gh workflow run vast.yml -f command=halt
+ ```
+ 
+ This destroys every instance labelled `deluge-` and sets the status to
+ halted, so scheduled ticks launch nothing. A halted run keeps its checkpoint
+ in scratch; `-f command=resume` carries on from it (a run refuses to start
+-from step 0 once it has trained).
++from step 0 once a checkpoint of it has reached scratch).
++
++**Check the halt actually ran.** Runs of the workflow wait for each other
++(concurrency group `vast`), and GitHub keeps only the newest pending one: a
++scheduled tick queued while your halt waits cancels the halt. So after
++dispatching, check with `gh run list --workflow vast.yml` that the halt ran
++rather than showing as cancelled, and dispatch it again if it was cancelled.
+ 
+ **Check the run went green.** If Vast or the scratch bucket could not be read
+ when the halt ran, it exits 1 (a red run) with `halt not done: ... dispatch it
+-again`. It records the halted status, so nothing new launches, **but it
+-destroys nothing**: dispatch the halt again. A `resume` on a failed read also
+-exits 1 and changes nothing.
++again`. It records the halted status, so nothing new launches, and each later
++tick that can read destroys what the halt could not; dispatching the halt
++again does it sooner. A `resume` on a failed read also exits 1 and changes
++nothing.
+ 
+ **Last resort,** if the workflow cannot do it:
+ ```bash
+ vastai destroy instance <id> -y
+ ```
+ Without `-y` it prints `Aborted.`, exits 0 and destroys nothing (V3 in
+ `docs/vast-spike.md`). Or use the Vast console. Confirm with
+ `vastai show instances`; a destroyed instance is simply absent from the list.
+ The CLI reads `VAST_API_KEY` from the environment.
+ 
+@@ -186,20 +211,23 @@ The CLI reads `VAST_API_KEY` from the environment.
+ | 5070 Ti, `A0_transformer_baseline` | 31,680 | | same |
+ | Kaggle 2xT4, `A0_scan_only` | ~9.5k | free tier | batch 0, `docs/results/runs/rehearse-m1/train.csv` (median of 80 steps; 6.4k to 10.6k, warm-up included) |
+ | Vast RTX 5070 Ti, rented | | 0.171 to 0.30 | `docs/vast-spike.md`, market snapshot 2026-12-01: 17 of 23 verified single-GPU offers; the rest 0.41 to 1.49; includes 40 GB disk; bandwidth on top at $2.6 to 80/TB |
+ 
+ The 5070 Ti rates are from the owner's own card, not a rented one: **a rented
+ 5070 Ti's rate is confirmed by Task 12's `rehearse-m1-5070ti` run and filled
+ in then.** Until then, treat the cost below as an estimate. As arithmetic on
+ the table's numbers, the 2.26B-token dev budget (`configs/train/dev.yaml`) at
+ the local `A0_scan_only` rate is 2.26e9 / 40,768 / 3600 = 15.4 h, about
+ $2.63 at $0.171/h and $4.62 at $0.30/h; on 2xT4 at ~9.5k it would be about 66 h.
++That leaves out bandwidth: a long run moves about 20 GB, up to ~$1.40 on the
++priciest hosts in the market snapshot (`docs/vast-spike.md`), less under
++`max_inet_cost` ($0.01/GB each way).
+ `log.jsonl` and `train.csv` record `tokens_per_second` every step: re-derive
+ this table from the rented run before sizing a batch.
+ 
+ ## The hardware rule
+ 
+ Batch 1 runs on rented RTX 5070 Tis and batch 2 may run on a Kaggle T4, so the
+ early A1 read can compare runs from different hardware. The rule is in the M1
+ design's amendment of 2026-11-07
+ (`docs/superpowers/specs/2026-10-01-m1-design.md`, the Early A1 read):
+ `rehearse-m1-5070ti` against batch 0's loss gives
+diff --git a/scripts/mirror_data.py b/scripts/mirror_data.py
+index 276e270..5f88618 100644
+--- a/scripts/mirror_data.py
++++ b/scripts/mirror_data.py
+@@ -4,21 +4,22 @@
+ Vast instances fetch their data from the Hub (deluge/vast/host.py, fetch_data),
+ not from Kaggle. Also creates the private scratch bucket they upload to.
+ 
+     python scripts/mirror_data.py --kaggle heylaine/deluge-long4k \\
+         --hf HeyLain/deluge-long4k --scratch HeyLain/deluge-scratch
+ 
+ It downloads the dataset, checks train.bin and heldout.bin against the token
+ counts in provenance.json (uint16, so 2 bytes a token), writes checksums.json
+ ({file: {size, sha256}} for those two and provenance.json, the three fetch_data
+ checks), uploads the four files, and reads each one's checksum back from the
+-Hub. Exits 1 on any mismatch. Needs HF_TOKEN (write) and the kaggle CLI's login.
++Hub. Exits 1 on any mismatch, or if the dataset repo or the bucket is not
++private. Needs HF_TOKEN (write) and the kaggle CLI's login.
+ """
+ 
+ import argparse
+ import hashlib
+ import json
+ import subprocess
+ import sys
+ import tempfile
+ from pathlib import Path
+ from typing import Any, Callable, Dict, List, Optional
+@@ -33,22 +34,26 @@ class MirrorError(RuntimeError):
+ 
+ def sha256(path: Path) -> str:
+     digest = hashlib.sha256()
+     with open(path, "rb") as handle:
+         for block in iter(lambda: handle.read(1 << 20), b""):
+             digest.update(block)
+     return digest.hexdigest()
+ 
+ 
+ def git_blob_sha1(path: Path) -> str:
+-    data = path.read_bytes()
+-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
++    """The git blob id: sha1 of a "blob <size>" header and the bytes, streamed."""
++    digest = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
++    with open(path, "rb") as handle:
++        for block in iter(lambda: handle.read(1 << 20), b""):
++            digest.update(block)
++    return digest.hexdigest()
+ 
+ 
+ def download(kaggle: str, dest: Path, runner: Callable) -> None:
+     result = runner(["kaggle", "datasets", "download", kaggle, "-p", str(dest), "--unzip"],
+                     capture_output=True, text=True)
+     if result.returncode != 0:
+         raise MirrorError(f"kaggle download of {kaggle} failed: {result.stderr}")
+     missing = [name for name in CHECKED if not (dest / name).exists()]
+     if missing:
+         raise MirrorError(f"{kaggle} has no {', '.join(missing)}")
+@@ -63,39 +68,52 @@ def check_sizes(folder: Path) -> None:
+ 
+ 
+ def write_checksums(folder: Path) -> None:
+     sums: Dict[str, Any] = {name: {"size": (folder / name).stat().st_size,
+                                    "sha256": sha256(folder / name)} for name in CHECKED}
+     (folder / "checksums.json").write_text(json.dumps(sums, indent=2) + "\n")
+ 
+ 
+ def verify(api, repo: str, folder: Path) -> None:
+     """Each uploaded file against the local copy: by LFS sha256 if the Hub
+-    stores it in LFS, else (small JSON, a plain git blob) by git blob id."""
+-    for info in api.get_paths_info(repo, list(UPLOADED), repo_type="dataset"):
++    stores it in LFS, else (small JSON, a plain git blob) by git blob id. The
++    Hub leaves a path it does not have out of its answer: each must be there."""
++    infos = api.get_paths_info(repo, list(UPLOADED), repo_type="dataset")
++    listed = {info.path for info in infos}
++    if listed != set(UPLOADED):
++        raise MirrorError(f"the Hub lists {sorted(listed)} after the upload, not "
++                          f"{sorted(UPLOADED)}")
++    for info in infos:
+         local = folder / info.path
+         if info.lfs is not None:
+             ok = info.lfs.sha256 == sha256(local)
+         else:
+             ok = info.blob_id == git_blob_sha1(local)
+         if not ok:
+             raise MirrorError(f"{info.path} on the Hub does not match the local copy")
+ 
+ 
+ def mirror(kaggle: str, hf: str, scratch: str, api, runner: Callable, work: Path) -> None:
+     folder = work / "data"
+     folder.mkdir(parents=True, exist_ok=True)
+     download(kaggle, folder, runner)
+     check_sizes(folder)
+     write_checksums(folder)
+     api.create_repo(hf, repo_type="dataset", private=True, exist_ok=True)
+     api.create_bucket(scratch, private=True, exist_ok=True)   # public unless private=True
++    # exist_ok leaves one that already exists as it is, public or not.
++    if api.repo_info(hf, repo_type="dataset").private is not True:
++        raise MirrorError(f"the dataset repo {hf} is not private; make it private "
++                          f"on the Hub, then run this again")
++    if api.bucket_info(scratch).private is not True:
++        raise MirrorError(f"the bucket {scratch} is not private; make it private "
++                          f"on the Hub, then run this again")
+     for name in UPLOADED:
+         api.upload_file(path_or_fileobj=str(folder / name), path_in_repo=name,
+                         repo_id=hf, repo_type="dataset", commit_message=f"mirror {name}")
+     verify(api, hf, folder)
+ 
+ 
+ def main(argv: Optional[List[str]] = None, runner: Callable = subprocess.run,
+          api=None, work: Optional[Path] = None) -> int:
+     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+     parser.add_argument("--kaggle", required=True, help="<owner>/<dataset> to download")
+diff --git a/tests/test_chain_export.py b/tests/test_chain_export.py
+index 614e9e7..3bd38c7 100644
+--- a/tests/test_chain_export.py
++++ b/tests/test_chain_export.py
+@@ -591,20 +591,35 @@ def test_main_without_hf_token_still_exports_kaggle_records(tmp_path, monkeypatc
+     (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
+     code = export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
+                         "--vast-state", str(tmp_path / "vast.json"),
+                         "--config", str(tmp_path / "export.yaml"),
+                         "--vast-config", str(tmp_path / "vast.yaml"),
+                         "--root", str(tmp_path / "r")])
+     assert code == 0 and (tmp_path / "r" / DONE["name"] / "final_eval.json").exists()
+     assert "HF_TOKEN" in capsys.readouterr().err
+ 
+ 
++def test_make_scratch_names_a_missing_hf_token_before_importing_the_hub(tmp_path,
++                                                                        monkeypatch):
++    # A missing token is the more useful message, also where huggingface_hub is
++    # not installed (sys.modules None makes the import fail, as it would there).
++    import sys
++
++    from deluge.chain import export
++
++    monkeypatch.delenv("HF_TOKEN", raising=False)
++    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
++    (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
++    with pytest.raises(export.ExportError, match="HF_TOKEN is not set"):
++        export.make_scratch(tmp_path / "vast.yaml")
++
++
+ def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
+         tmp_path, monkeypatch):
+     from deluge.chain import export
+ 
+     built = []
+     monkeypatch.setenv("KAGGLE_USERNAME", "o")
+     monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
+     monkeypatch.setattr(export, "make_scratch", lambda config: built.append(config))
+     (tmp_path / "chain.json").write_text(json.dumps(state()))
+     (tmp_path / "vast.json").write_text(json.dumps(state(VAST)))
+diff --git a/tests/test_mirror_data.py b/tests/test_mirror_data.py
+index 82b514b..4a71783 100644
+--- a/tests/test_mirror_data.py
++++ b/tests/test_mirror_data.py
+@@ -28,37 +28,51 @@ def fake_kaggle(train=TRAIN, heldout=HELDOUT):
+         (dest / "heldout.bin").write_bytes(heldout)
+         (dest / "provenance.json").write_text(json.dumps(PROVENANCE))
+         return SimpleNamespace(returncode=0, stdout="", stderr="")
+ 
+     runner.calls = calls
+     return runner
+ 
+ 
+ class FakeApi:
+     """Remembers uploads. Big files report an LFS sha256; small ones only a
+-    git blob id, as the Hub does for JSON."""
++    git blob id, as the Hub does for JSON. `missing` paths are left out of
++    get_paths_info, as the Hub leaves out a path it does not have."""
+ 
+-    def __init__(self, corrupt=None):
+-        self.corrupt, self.uploaded, self.calls = corrupt, {}, []
++    def __init__(self, corrupt=None, missing=(), public_repo=False, public_bucket=False):
++        self.corrupt, self.missing, self.uploaded, self.calls = corrupt, missing, {}, []
++        self.public_repo, self.public_bucket = public_repo, public_bucket
+ 
+     def create_repo(self, repo, **kwargs):
+         self.calls.append(("create_repo", repo, kwargs))
+ 
+     def create_bucket(self, bucket, **kwargs):
+         self.calls.append(("create_bucket", bucket, kwargs))
+ 
++    def repo_info(self, repo, *, repo_type):
++        # huggingface_hub 1.33.0: DatasetInfo.private is bool | None.
++        self.calls.append(("repo_info", repo, repo_type))
++        return SimpleNamespace(id=repo, private=not self.public_repo)
++
++    def bucket_info(self, bucket):
++        # huggingface_hub 1.33.0: BucketInfo.private is a bool.
++        self.calls.append(("bucket_info", bucket))
++        return SimpleNamespace(id=bucket, private=not self.public_bucket)
++
+     def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type, **kwargs):
+         self.uploaded[path_in_repo] = Path(path_or_fileobj).read_bytes()
+ 
+     def get_paths_info(self, repo, paths, *, repo_type):
+         out = []
+         for path in paths:
++            if path in self.missing:
++                continue
+             data = self.uploaded[path]
+             if path == self.corrupt:
+                 data = data + b"x"
+             if path.endswith(".bin"):
+                 lfs = SimpleNamespace(sha256=hashlib.sha256(data).hexdigest())
+                 out.append(SimpleNamespace(path=path, lfs=lfs, blob_id="unused"))
+             else:
+                 blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                 out.append(SimpleNamespace(path=path, lfs=None, blob_id=blob))
+         return out
+@@ -103,10 +117,57 @@ def test_scratch_bucket_created_private(tmp_path):
+     assert ("create_repo", "HeyLain/deluge-long4k",
+             {"repo_type": "dataset", "private": True, "exist_ok": True}) in api.calls
+ 
+ 
+ def test_the_dataset_is_downloaded_with_the_kaggle_cli(tmp_path):
+     runner = fake_kaggle()
+     run(tmp_path, runner)
+     [cmd] = runner.calls
+     assert cmd[:4] == ["kaggle", "datasets", "download", "heylaine/deluge-long4k"]
+     assert "--unzip" in cmd
++
++
++def test_a_path_missing_from_the_hub_exits_1(tmp_path, capsys):
++    code, api = run(tmp_path, api=FakeApi(missing=("provenance.json",)))
++    assert code == 1 and "provenance.json" in capsys.readouterr().err
++
++
++def test_git_blob_sha1_streams_the_file(tmp_path, monkeypatch):
++    path = tmp_path / "big.json"
++    data = b"0123456789" * 300_000
++    path.write_bytes(data)
++    expected = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
++
++    def no_whole_read(self):
++        raise AssertionError("read the whole file")
++
++    monkeypatch.setattr(Path, "read_bytes", no_whole_read)
++    assert mirror_data.git_blob_sha1(path) == expected
++
++
++def test_blob_sha1_only_for_files_without_lfs(tmp_path, monkeypatch):
++    hashed = []
++    real = mirror_data.git_blob_sha1
++    monkeypatch.setattr(mirror_data, "git_blob_sha1",
++                        lambda path: hashed.append(path.name) or real(path))
++    code, _ = run(tmp_path)
++    assert code == 0 and sorted(hashed) == ["checksums.json", "provenance.json"]
++
++
++@pytest.mark.parametrize("public", ["repo", "bucket"])
++def test_a_public_repo_or_bucket_exits_1_before_any_upload(tmp_path, capsys, public):
++    # create_* with exist_ok leaves an existing public one public.
++    api = FakeApi(public_repo=public == "repo", public_bucket=public == "bucket")
++    code, api = run(tmp_path, api=api)
++    err = capsys.readouterr().err
++    assert code == 1 and api.uploaded == {}
++    name = "HeyLain/deluge-long4k" if public == "repo" else "HeyLain/deluge-scratch"
++    assert name in err and "not private" in err
++
++
++def test_privacy_is_checked_after_creating(tmp_path):
++    _, api = run(tmp_path)
++    kinds = [call[0] for call in api.calls]
++    assert kinds.index("repo_info") > kinds.index("create_repo")
++    assert kinds.index("bucket_info") > kinds.index("create_bucket")
++    assert ("repo_info", "HeyLain/deluge-long4k", "dataset") in api.calls
++    assert ("bucket_info", "HeyLain/deluge-scratch") in api.calls
+diff --git a/tests/test_vast_queue.py b/tests/test_vast_queue.py
+index 4a3b1e6..c519ba3 100644
+--- a/tests/test_vast_queue.py
++++ b/tests/test_vast_queue.py
+@@ -76,20 +76,28 @@ def test_hours_must_be_positive_number(tmp_path, literal):
+     path.write_text(path.read_text().replace("hours: 0", f"hours: {literal}"))
+     with pytest.raises(ConfigError, match="hours"):
+         load_queue(path)
+ 
+ 
+ def test_fractional_hours_are_fine(tmp_path):
+     (entry,) = load_queue(write_queue(tmp_path, hours=0.5))
+     assert entry["hours"] == 0.5
+ 
+ 
++def test_hours_must_leave_the_trainer_a_deadline(tmp_path):
++    # deadline_minutes = 2 x hours x 60 - 20 must be at least 10.
++    (entry,) = load_queue(write_queue(tmp_path, hours=0.25))
++    assert 2 * entry["hours"] * 60 - 20 == 10
++    with pytest.raises(ConfigError, match="hours 0.2 must be at least 0.25"):
++        load_queue(write_queue(tmp_path, hours=0.2))
++
++
+ @pytest.mark.parametrize("num_gpus", [2, 0])
+ def test_num_gpus_must_be_1_in_phase_1(tmp_path, num_gpus):
+     with pytest.raises(ConfigError, match="num_gpus"):
+         load_queue(write_queue(tmp_path, num_gpus=num_gpus))
+ 
+ 
+ def test_micro_batch_must_divide_64(tmp_path):
+     load_queue(write_queue(tmp_path, micro_batch=2))
+     with pytest.raises(ConfigError, match="micro_batch"):
+         load_queue(write_queue(tmp_path, micro_batch=3))
+@@ -101,20 +109,28 @@ def test_gpu_must_be_nonempty_string(tmp_path):
+     with pytest.raises(ConfigError, match="gpu"):
+         load_queue(write_queue(tmp_path, gpu=""))
+ 
+ 
+ def test_data_must_be_synthetic_or_hf_ref(tmp_path):
+     load_queue(write_queue(tmp_path, data="synthetic"))
+     with pytest.raises(ConfigError, match="data"):
+         load_queue(write_queue(tmp_path, data="nonsense"))
+ 
+ 
++@pytest.mark.parametrize("data", ["HeyLain/deluge-long4k:heldout.bin",
++                                  "HeyLain/deluge-long4k:train2.bin"])
++def test_data_file_must_be_train_bin(tmp_path, data):
++    # The host always trains on train.bin (deluge/vast/host.py, fetch_data).
++    with pytest.raises(ConfigError, match="always trains on train.bin"):
++        load_queue(write_queue(tmp_path, data=data))
++
++
+ def test_export_must_be_bool(tmp_path):
+     with pytest.raises(ConfigError, match="export"):
+         load_queue(write_queue(tmp_path, export="yes"))
+ 
+ 
+ def good_config(tmp_path):
+     text = (ROOT / "configs/vast/vast.yaml").read_text()
+     path = tmp_path / "vast.yaml"
+     path.write_text(text)
+     return path, text
+diff --git a/tests/test_vast_step.py b/tests/test_vast_step.py
+index 054f5f8..10e0bbb 100644
+--- a/tests/test_vast_step.py
++++ b/tests/test_vast_step.py
+@@ -41,36 +41,40 @@ def launched(name="a0", session=1, instance_id=101, machine_id=7, dph=0.35,
+                 "image": IMAGE, "launched_at": iso(FIRST_LAUNCH + timedelta(hours=n))}
+                for n in range(1, session)]
+     history.append({"session": session, "instance_id": instance_id,
+                     "machine_id": machine_id, "dph": dph, "image": IMAGE,
+                     "launched_at": iso(at)})
+     run = {"name": name, "run_id": f"{name}@{iso(FIRST_LAUNCH)}", "commit": COMMIT,
+            "entry": entry(name), "session": session, "first": session == 1,
+            "instance_id": instance_id, "machine_id": machine_id, "dph": dph,
+            "launched_at": iso(at), "limit_hours": 7.8, "last_tokens": 0,
+            "crash_streak": 0, "wrong_gpu": 0, "offline_since": None,
+-           "exclude_machines": [], "history": history, "halted": False}
++           "exclude_machines": [], "history": history, "halted": False,
++           "waiting_since": None, "wait_reported": False}
+     run.update(overrides)
++    if "handed_off" not in overrides:
++        # Ruling 32: as a run that has trained leaves it, once a checkpoint landed.
++        run["handed_off"] = run["last_tokens"] > 0
+     return run
+ 
+ 
+ def released(run, **overrides):
+     run.update(instance_id=None, machine_id=None, dph=None, launched_at=None,
+                offline_since=None)
+     run.update(overrides)
+     return run
+ 
+ 
+ def waiting(name="a0", session=2, **overrides):
+     """A run between sessions: relaunch decided, no instance recorded yet."""
+     run = launched(name, session=session - 1, **overrides)
+-    return released(run, session=session, first=run["last_tokens"] == 0)
++    return released(run, session=session, first=not run["handed_off"])
+ 
+ 
+ def halted(name="a0", session=2, **overrides):
+     """A run halted at MAX_CRASHES or max_wrong_gpu (Ruling 17)."""
+     return released(launched(name, session=session, **overrides), halted=True)
+ 
+ 
+ def state_of(*runs, **overrides):
+     state = initial_state()
+     state["runs"] = {run["name"]: run for run in runs}
+@@ -118,21 +122,22 @@ def fails(actions):
+ 
+ def test_row_1_idle_entries_launch_as_session_1_first():
+     state, actions = tick(initial_state(), queue=[entry("a0"), entry("a1", hours=4.9)])
+     assert actions == [Launch("a0"), Launch("a1")]
+     assert state["status"] == "active"
+     assert state["runs"]["a1"] == {
+         "name": "a1", "run_id": f"a1@{iso(NOW)}", "commit": COMMIT,
+         "entry": entry("a1", hours=4.9), "session": 1, "first": True,
+         "instance_id": None, "machine_id": None, "dph": None, "launched_at": None,
+         "limit_hours": 9.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
+-        "offline_since": None, "exclude_machines": [], "history": [], "halted": False}
++        "offline_since": None, "exclude_machines": [], "history": [], "halted": False,
++        "handed_off": False, "waiting_since": None, "wait_reported": False}
+     assert state["runs"]["a0"]["limit_hours"] == 7.8
+ 
+ 
+ def test_row_1_skips_names_done_or_live():
+     run = launched("a0")
+     start = state_of(run, done=[{"name": "a1"}])
+     state, actions = tick(start, queue=[entry("a0"), entry("a1"), entry("a2")],
+                           instances=[instance(run)])
+     assert actions == [Launch("a2")]
+     assert state["runs"]["a0"] == run and "a1" not in state["runs"]
+@@ -426,20 +431,77 @@ def test_session_json_without_an_instance_id_keeps_the_run_and_session_rule():
+     assert _fresh(report(run, DONE, 5000), run) is not None     # names 202 itself
+ 
+ 
+ def test_session_json_of_another_run_id_is_ignored():
+     run = launched(last_tokens=1000)
+     other = {**report(run, DONE, 5000), "run_id": "a0@2026-11-01T00:00:00+00:00"}
+     state, actions = tick(state_of(run), sessions={"a0": other})
+     assert actions == [Launch("a0")] and state["done"] == []
+ 
+ 
++# ---- Ruling 32: `first` follows the handoff, not the tokens -------------------- #
++
++def test_a_crash_before_the_first_checkpoint_relaunches_as_first():
++    # Session 1 trained, then crashed before any checkpoint reached scratch. Scratch
++    # is empty, so the next session must be allowed to start from step 0.
++    run = launched(session=1, instance_id=101)
++    crashed = {**report(run, 1, 13_000_000), "checkpoint": False}
++    state, actions = tick(state_of(run), sessions={"a0": crashed})
++    assert actions == [Launch("a0")]
++    after = state["runs"]["a0"]
++    assert after["session"] == 2 and after["first"] is True
++    assert after["handed_off"] is False
++    assert after["last_tokens"] == 13_000_000 and after["crash_streak"] == 1
++
++
++def test_a_run_that_never_handed_off_resumes_as_first():
++    # The reviewer's scenario A, to the end: halted at MAX_CRASHES without ever
++    # landing a checkpoint, the resume must not demand one.
++    run = halted("a0", session=2, crash_streak=MAX_CRASHES, last_tokens=13_000_000,
++                 handed_off=False)
++    state, actions = tick(state_of(run, status="halted"), command="resume")
++    assert actions == [Launch("a0")]
++    after = state["runs"]["a0"]
++    assert after["session"] == 3 and after["first"] is True
++
++
++def test_a_session_with_a_checkpoint_hands_off():
++    run = launched(session=1, instance_id=101)
++    state, _ = tick(state_of(run), sessions={"a0": report(run, 1, 3000)})
++    after = state["runs"]["a0"]
++    assert after["handed_off"] is True and after["first"] is False
++
++
++def test_a_session_json_without_a_checkpoint_field_counts_as_handed_off():
++    # As in the chain (deluge/chain/step.py): a record without the field hands off.
++    run = launched(session=1, instance_id=101)
++    record = report(run, RESUMABLE, 3000)
++    del record["checkpoint"]
++    state, _ = tick(state_of(run), sessions={"a0": record})
++    after = state["runs"]["a0"]
++    assert after["handed_off"] is True and after["first"] is False
++
++
++def test_handed_off_is_never_cleared():
++    # Session 1 landed a checkpoint; session 2 found no GPU and reports none.
++    run = launched(session=1, instance_id=101)
++    state, _ = tick(state_of(run), sessions={"a0": report(run, RESUMABLE, 3000)})
++    run = state["runs"]["a0"]
++    run.update(instance_id=102, machine_id=8, dph=0.35, launched_at=iso(NOW))
++    no_gpu = {**report(run, NO_GPU, 0), "checkpoint": False}
++    state, actions = tick(state, sessions={"a0": no_gpu})
++    assert actions == [Launch("a0")]
++    after = state["runs"]["a0"]
++    assert after["handed_off"] is True and after["first"] is False
++    assert after["session"] == 3
++
++
+ # ---- rows 12-13: leftovers -------------------------------------------------------- #
+ 
+ def test_unknown_labelled_instance_is_destroyed():
+     run = launched()
+     start = state_of(run)
+     state, actions = tick(start, instances=[instance(run), stray(999)])
+     assert actions == [Destroy(999, "unknown instance")]
+     assert state == start
+ 
+ 
+@@ -516,40 +578,67 @@ def test_row_15_resume_decides_a_session_that_ended_while_halted():
+ 
+ 
+ def test_halted_run_is_not_relaunched_on_tick():
+     run = halted("a0", session=2, wrong_gpu=3)
+     start = state_of(run)
+     # Its session's session.json is still fresh; reading it again must not count twice.
+     state, actions = tick(start, sessions={"a0": report(run, NO_GPU, 0)})
+     assert actions == [] and state == start
+ 
+ 
+-def test_row_16_halted_tick_only_destroys_leftovers():
++def test_row_16_halted_tick_destroys_every_present_instance():
++    # Ruling 33: halted means nothing bills. A halt recorded during a read outage
++    # destroyed nothing, so the next halted tick that can read does it.
+     late = launched("a0", instance_id=101, at=NOW - timedelta(hours=12))
+     exited = launched("a1", instance_id=102)
+     finished = launched("a2", instance_id=103, last_tokens=1000)
+     gone = launched("a3", instance_id=104)
+     pending = waiting("a4")
+     start = state_of(late, exited, finished, gone, pending, status="halted")
+     state, actions = tick(start, queue=[entry("a5")],
+                           instances=[instance(late), instance(exited, "exited"),
+                                      instance(finished), stray(999)],
+                           sessions={"a2": report(finished, DONE, 5000)})
+-    assert destroyed(actions) == [102, 103, 999]
++    assert destroyed(actions) == [101, 102, 103, 999]
+     assert launches(actions) == [] and fails(actions) == []
+     assert state["status"] == "halted"
+     assert [r["name"] for r in state["done"]] == ["a2"]
+-    for run in (late, exited, gone, pending):
++    # The running one: its session ended with the halt, not a crash (as row 14).
++    after = state["runs"]["a0"]
++    assert after["instance_id"] is None and after["session"] == 2
++    assert after["first"] is True and after["crash_streak"] == 0
++    # The exited one is decided by its session.json on resume (row 13).
++    for run in (exited, gone, pending):
+         assert state["runs"][run["name"]] == run
+     assert "a5" not in state["runs"]
+ 
+ 
++@pytest.mark.parametrize("status", ["loading", "running", "unknown", "offline"])
++def test_instance_missed_by_the_halt_sweep_is_destroyed_when_it_reappears(status):
++    # The halt's listing missed instance 101, so the sweep destroyed nothing. A
++    # later halted tick sees it again and destroys it; the session ended with the
++    # halt, which is not a crash.
++    run = launched(last_tokens=1000, crash_streak=1)
++    state, actions = tick(state_of(run), command="halt")
++    assert actions == [] and state["status"] == "halted"
++    assert state["runs"]["a0"]["instance_id"] == 101
++    state, actions = tick(state, instances=[instance(run, status)],
++                          now=NOW + timedelta(hours=1))
++    assert destroyed(actions) == [101]
++    assert launches(actions) == [] and fails(actions) == []
++    after = state["runs"]["a0"]
++    assert state["status"] == "halted"
++    assert after["instance_id"] is None and after["session"] == 2
++    assert after["first"] is False and after["crash_streak"] == 1
++    assert after["exclude_machines"] == []
++
++
+ def test_row_16_stopped_instance_seen_while_halted_is_still_destroyed():
+     # A stopped instance bills disk and never destroys itself, so it is a leftover
+     # too. Its session was cut short by the stop, not by a crash.
+     run = launched(last_tokens=1000, crash_streak=1)
+     state, actions = tick(state_of(run, status="halted"),
+                           instances=[instance(run, "stopped")], balance=0.0)
+     assert destroyed(actions) == [101]
+     assert launches(actions) == [] and fails(actions) == []
+     after = state["runs"]["a0"]
+     assert after["instance_id"] is None and after["session"] == 2
+diff --git a/tests/test_vast_tick.py b/tests/test_vast_tick.py
+index 89f2bf5..a6e4fe3 100644
+--- a/tests/test_vast_tick.py
++++ b/tests/test_vast_tick.py
+@@ -46,20 +46,21 @@ def offer(id, dph, machine_id):
+ 
+ def live_run(name, instance_id, machine_id=7, dph=0.35, session=1, at=NOW - timedelta(hours=1),
+              **overrides):
+     """A run holding instance `instance_id`, as an earlier tick left it."""
+     run = {"name": name, "run_id": f"{name}@{iso(NOW - timedelta(days=1))}",
+            "commit": COMMIT, "entry": {**entry(name), "model_impl": "deluge.model:build"},
+            "session": session, "first": session == 1, "instance_id": instance_id,
+            "machine_id": machine_id, "dph": dph, "launched_at": iso(at),
+            "limit_hours": 7.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
+            "offline_since": None, "exclude_machines": [], "halted": False,
++           "handed_off": session > 1, "waiting_since": None, "wait_reported": False,
+            "history": [{"session": session, "instance_id": instance_id,
+                         "machine_id": machine_id, "dph": dph, "image": IMAGE,
+                         "launched_at": iso(at)}]}
+     run.update(overrides)
+     return run
+ 
+ 
+ def instance_of(run, status="running"):
+     return Instance(id=run["instance_id"], status=status, label=f"deluge-{run['name']}",
+                     machine_id=run["machine_id"], dph=run["dph"])
+@@ -219,24 +220,91 @@ def test_excluded_machine_never_rented(files):
+     state = read_state(files)["runs"]["a0"]
+     assert state["exclude_machines"] == [7] and state["machine_id"] == 8
+     assert vast.destroyed() == [101]
+ 
+ 
+ def test_run_without_an_allowed_offer_waits(files, capsys):
+     write_queue(files, entry("a0"))
+     vast = FakeVast(offers=[offer(31, 0.61, 3)])
+     code, message = run_tick(files, vast)
+     assert code == 0 and vast.created == []
+-    assert read_state(files)["runs"]["a0"]["instance_id"] is None
++    run = read_state(files)["runs"]["a0"]
++    assert run["instance_id"] is None
++    assert (run["waiting_since"], run["wait_reported"]) == (iso(NOW), False)
+     assert "no RTX 5070 Ti offer" in capsys.readouterr().out
+     # Recorded once as started; the next tick asks again and changes nothing.
+-    assert run_tick(files, vast) == (0, None)
++    assert run_tick(files, vast, now=NOW + timedelta(minutes=30)) == (0, None)
++
++
++def waiting_run(name="a0", since=None, **overrides):
++    """A run between sessions with no instance yet, waiting for an offer since `since`."""
++    return live_run(name, None, machine_id=None, dph=None, launched_at=None, history=[],
++                    waiting_since=None if since is None else iso(since), **overrides)
++
++
++def test_no_offer_waits_silently_under_max_offer_wait(files):
++    write_state(files, waiting_run(since=NOW))
++    vast = FakeVast(offers=[])
++    later = NOW + timedelta(hours=tick_module.MAX_OFFER_WAIT_HOURS) - timedelta(minutes=1)
++    assert run_tick(files, vast, now=later) == (0, None)
++    assert read_state(files)["runs"]["a0"]["wait_reported"] is False
++
++
++def test_no_offer_for_max_offer_wait_fails_once(files, capsys):
++    assert tick_module.MAX_OFFER_WAIT_HOURS == 6
++    write_state(files, waiting_run(since=NOW))
++    vast = FakeVast(offers=[])
++    at = NOW + timedelta(hours=6)
++    code, message = run_tick(files, vast, now=at)
++    assert code == 1 and vast.created == []
++    err = capsys.readouterr().err
++    assert "a0:" in err and "no RTX 5070 Ti offers on Vast at any price" in err
++    assert "a typo in gpu?" in err and "a typo in gpu?" in message
++    run = read_state(files)["runs"]["a0"]
++    assert (run["waiting_since"], run["wait_reported"]) == (iso(NOW), True)
++    # Said once per wait: the next ticks stay quiet while it keeps waiting.
++    assert run_tick(files, vast, now=at + timedelta(minutes=30)) == (0, None)
++    assert run_tick(files, vast, now=at + timedelta(hours=6)) == (0, None)
++
++
++def test_no_allowed_offer_names_what_ruled_each_out(files, capsys):
++    write_state(files, waiting_run(since=NOW - timedelta(hours=7), exclude_machines=[7, 8]))
++    vast = FakeVast(offers=[offer(31, 0.61, 3), offer(32, 0.90, 4), offer(33, 0.20, 7),
++                            offer(34, 0.30, 8), offer(35, 0.65, 8)])
++    code, _ = run_tick(files, vast)
++    assert code == 1
++    err = capsys.readouterr().err
++    assert "Vast lists 5 RTX 5070 Ti offers" in err
++    assert "3 over max_dph $0.6/h" in err and "2 on machines this run excludes" in err
++    assert "a typo" not in err
++
++
++def test_a_successful_launch_ends_the_wait(files):
++    write_state(files, waiting_run(since=NOW - timedelta(hours=9), wait_reported=True))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)])
++    code, _ = run_tick(files, vast)
++    run = read_state(files)["runs"]["a0"]
++    assert code == 0 and run["instance_id"] == vast.created[0]["id"]
++    assert (run["waiting_since"], run["wait_reported"]) == (None, False)
++
++
++def test_a_failed_offer_search_is_a_fail_and_starts_no_wait(files, capsys):
++    write_state(files, waiting_run())
++    vast = FakeVast()
++
++    def broken(gpu, num_gpus, config):
++        raise VastError("vastai search offers: HTTP 503: down")
++
++    vast.offers = broken
++    code, _ = run_tick(files, vast)
++    assert code == 1 and "the offer search failed" in capsys.readouterr().err
++    assert read_state(files)["runs"]["a0"]["waiting_since"] is None
+ 
+ 
+ def test_state_unchanged_means_no_message(files):
+     run = live_run("a0", 101)
+     write_state(files, run)
+     before = files[0].read_text()
+     vast = FakeVast(instances=[instance_of(run, "running")])
+     assert run_tick(files, vast) == (0, None)
+     assert files[0].read_text() == before and vast.calls == []
+ 
+@@ -347,33 +415,35 @@ def test_reads_session_for_every_live_run(files):
+     assert code == 0 and [r["name"] for r in state["done"]] == ["a0"]
+     assert vast.destroyed() == [101] and "a0" not in state["runs"]
+     assert "done a0" in message and "destroyed a0 (101)" in message
+ 
+ 
+ def test_history_records_each_launch(files):
+     write_queue(files, entry("a0"))
+     vast = FakeVast(offers=[offer(21, 0.25, 2)])
+     run_tick(files, vast)
+     first = read_state(files)["runs"]["a0"]
+-    assert first["history"] == [{"session": 1, "instance_id": 7001, "machine_id": 2,
+-                                 "dph": 0.25, "image": IMAGE, "launched_at": iso(NOW)}]
++    # The spec asks for the offer to be recorded: offer_id is the one rented.
++    assert first["history"] == [{"session": 1, "instance_id": 7001, "offer_id": 21,
++                                 "machine_id": 2, "dph": 0.25, "image": IMAGE,
++                                 "launched_at": iso(NOW)}]
+     # Session 1 ends resumable with progress, and its instance has gone: relaunch.
+     vast.live.clear()
+     vast.offer_list = [offer(22, 0.28, 4)]
+     later = NOW + timedelta(hours=8)
+     scratch = FakeScratch({"a0": report(first, RESUMABLE, 4096)})
+     code, message = run_tick(files, vast, scratch, now=later)
+     run = read_state(files)["runs"]["a0"]
+     assert code == 0 and run["session"] == 2 and run["instance_id"] == 7002
+     assert run["history"] == first["history"] + [
+-        {"session": 2, "instance_id": 7002, "machine_id": 4, "dph": 0.28, "image": IMAGE,
+-         "launched_at": iso(later)}]
++        {"session": 2, "instance_id": 7002, "offer_id": 22, "machine_id": 4, "dph": 0.28,
++         "image": IMAGE, "launched_at": iso(later)}]
+     assert message.startswith("vast: launched a0 (session 2)")
+ 
+ 
+ # ---- destroys ------------------------------------------------------------------- #
+ 
+ def test_unconfirmed_destroy_fails_loudly(files, capsys):
+     stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
+     vast = FakeVast(instances=[stray], keep={999})
+     sleeps = []
+     code, message = run_tick(files, vast, sleeps=sleeps)
+@@ -461,20 +531,60 @@ def test_a_halt_or_resume_on_a_failed_read_fails_loudly(files, capsys, command):
+ def test_a_tick_on_a_failed_read_still_exits_0_below_the_limit(files):
+     code, _ = run_tick(files, FakeVast(read_error=VastError("HTTP 503")), command="tick")
+     assert code == 0 and read_state(files)["status"] == "active"
+ 
+ 
+ def test_an_api_error_names_its_count_in_the_message(files):
+     _, message = run_tick(files, FakeVast(read_error=VastError("HTTP 503")))
+     assert message == f"vast: Vast API error 1/{MAX_API_ERRORS}"
+ 
+ 
++READER = "hf_readerTokenThatMustNeverLeak0123"
++VAST_KEY = "vastKeyThatMustNeverLeak0123456789abcdef"
++
++
++@pytest.mark.parametrize("command", ["tick", "halt"])
++@pytest.mark.parametrize("secret, vast_error, scratch_error", [
++    (READER, None, OSError(f"401 Unauthorized for Bearer {READER}")),
++    (VAST_KEY, VastError(f"vastai show user exited 1: bad key {VAST_KEY}"), None),
++], ids=["hf_token", "vast_api_key"])
++def test_read_errors_never_leak_a_secret(files, capsys, monkeypatch, command, secret,
++                                         vast_error, scratch_error):
++    # Ruling 35: the commit message goes to a public repo, and the log is public too.
++    monkeypatch.setenv("HF_TOKEN", READER)
++    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
++    monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    run = live_run("a0", 101)
++    write_state(files, run, api_errors=MAX_API_ERRORS - 1)    # this read's Fail is in it
++    vast = FakeVast(instances=[instance_of(run)], read_error=vast_error)
++    code, message = run_tick(files, vast, FakeScratch(error=scratch_error), command=command)
++    out = capsys.readouterr()
++    assert code == 1 and "***" in message and "***" in out.err
++    for text in (out.out, out.err, message, files[0].read_text()):
++        assert secret not in text
++
++
++def test_errors_after_the_reads_never_leak_a_secret(files, capsys, monkeypatch):
++    monkeypatch.setenv("HF_TOKEN", READER)
++    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
++    stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
++    write_queue(files, entry("a0"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[stray], keep={999},
++                    create_error=VastError(f"HTTP 400 {READER} {VAST_KEY}"),
++                    destroy_error=VastError(f"HTTP 500 {VAST_KEY}"))
++    code, message = run_tick(files, vast)
++    out = capsys.readouterr()
++    assert code == 1
++    for text in (out.out, out.err, message):
++        assert READER not in text and VAST_KEY not in text
++
++
+ # ---- the queue ------------------------------------------------------------------ #
+ 
+ def test_a_broken_queue_does_not_stall_live_runs(files, capsys):
+     run = live_run("a0", 101)
+     write_state(files, run)
+     files[1].write_text("runs:\n  - name: Bad_Name\n")
+     vast = FakeVast(instances=[instance_of(run, "running")])
+     code, _ = run_tick(files, vast, FakeScratch({"a0": report(run, DONE, 5000)}))
+     assert code == 1 and "queue" in capsys.readouterr().err
+     assert [r["name"] for r in read_state(files)["done"]] == ["a0"]
+@@ -490,21 +600,21 @@ def test_committed_state_file_has_the_state_schema():
+     # Live, like the chain's: only its shape is fixed. api_errors and refused
+     # appear only once a tick has needed them.
+     committed = json.loads((ROOT / ".github/vast/state.json").read_text())
+     assert set(initial_state()) <= set(committed) <= set(initial_state()) | {
+         "api_errors", "refused"}
+ 
+ 
+ # ---- the CLI ---------------------------------------------------------------------- #
+ 
+ def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, capsys):
+-    import huggingface_hub
++    huggingface_hub = pytest.importorskip("huggingface_hub")
+ 
+     state, queue, chain = files
+     write_queue(files, entry("a0"))
+     config = tmp_path / "vast.yaml"
+     config.write_text((ROOT / "configs/vast/vast.yaml").read_text())
+     vast = FakeVast(offers=[offer(21, 0.25, 2)])
+     hub_tokens = []
+ 
+     class FakeHfApi:
+         def __init__(self, token=None):
+@@ -521,19 +631,44 @@ def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, c
+                              "--config", str(config), "--chain-state", str(chain),
+                              "--commit", COMMIT, "--message-file", str(message_file)])
+     assert code == 0 and hub_tokens == ["hf_readerToken"]
+     assert vast.created[0]["env"]["HF_TOKEN"] == TOKEN
+     assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["repo"] == REPO
+     assert message_file.read_text().startswith("vast: launched a0")
+     out = capsys.readouterr()
+     assert TOKEN not in out.out + out.err and "hf_readerToken" not in out.out + out.err
+ 
+ 
++def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatch, capsys):
++    huggingface_hub = pytest.importorskip("huggingface_hub")
++    state, queue, chain = files
++    run = live_run("a0", 101)
++    write_state(files, run, api_errors=MAX_API_ERRORS - 1)
++    config = tmp_path / "vast.yaml"
++    config.write_text((ROOT / "configs/vast/vast.yaml").read_text())
++    vast = FakeVast(read_error=VastError(f"bad key {VAST_KEY}, token {READER}"))
++    monkeypatch.setattr(tick_module, "VastCLI", lambda: vast)
++    monkeypatch.setattr(huggingface_hub, "HfApi", lambda token=None: None)
++    monkeypatch.setattr(tick_module, "Scratch", lambda bucket, api: FakeScratch())
++    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
++    monkeypatch.setenv("HF_TOKEN", READER)
++    monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
++    message_file = tmp_path / "message"
++    code = tick_module.main(["--state", str(state), "--queue", str(queue),
++                             "--config", str(config), "--chain-state", str(chain),
++                             "--commit", COMMIT, "--message-file", str(message_file)])
++    out = capsys.readouterr()
++    assert code == 1 and "***" in message_file.read_text()
++    for text in (out.out, out.err, message_file.read_text()):
++        assert READER not in text and VAST_KEY not in text
++
++
+ @pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"])
+ def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, missing):
+     for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"):
+         monkeypatch.setenv(var, REPO if var == "GITHUB_REPOSITORY" else TOKEN)
+     monkeypatch.delenv(missing)
+     with pytest.raises(SystemExit):
+         tick_module.main(["--state", str(files[0])])
+     err = capsys.readouterr().err
+     assert missing in err and TOKEN not in err

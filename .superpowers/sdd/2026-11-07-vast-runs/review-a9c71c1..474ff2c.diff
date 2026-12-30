@@ -1,0 +1,1072 @@
+# Review package: a9c71c1..474ff2c
+
+## Commits
+474ff2c vast: tick and workflow
+
+## Files changed
+ .github/vast/state.json     |   5 +
+ .github/workflows/vast.yml  |  87 ++++++++
+ deluge/vast/tick.py         | 325 ++++++++++++++++++++++++++++
+ tests/test_vast_tick.py     | 505 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/test_vast_workflow.py | 106 ++++++++++
+ 5 files changed, 1028 insertions(+)
+
+## Diff
+diff --git a/.github/vast/state.json b/.github/vast/state.json
+new file mode 100644
+index 0000000..8f34cac
+--- /dev/null
++++ b/.github/vast/state.json
+@@ -0,0 +1,5 @@
++{
++  "status": "active",
++  "runs": {},
++  "done": []
++}
+diff --git a/.github/workflows/vast.yml b/.github/workflows/vast.yml
+new file mode 100644
+index 0000000..e27e953
+--- /dev/null
++++ b/.github/workflows/vast.yml
+@@ -0,0 +1,87 @@
++# The Vast watcher's tick (deluge/vast/tick.py), modelled on chain.yml.
++#
++# Every 30 minutes: read .github/vast/state.json, ask Vast about the labelled
++# instances and the scratch bucket about each live run's session.json, destroy
++# what is done or lost, rent what the queue needs, and commit the state file if
++# it changed. There is no pull_request trigger on purpose: the Vast key must
++# never be reachable from a fork's code.
++name: vast
++
++on:
++  schedule:
++    # Off the chain's minutes (0 and 30), so the two ticks' state commits rarely race.
++    - cron: "7,37 * * * *"
++  workflow_dispatch:
++    inputs:
++      command:
++        description: "tick, resume a halted watcher, or halt: destroy every instance"
++        type: choice
++        options: [tick, resume, halt]
++        default: tick
++
++concurrency:
++  group: vast
++  cancel-in-progress: false
++
++permissions:
++  contents: write
++
++jobs:
++  tick:
++    # State lives on master; a tick dispatched from another branch would commit
++    # it there, and the next scheduled tick would rent the same run again.
++    if: github.ref == 'refs/heads/master'
++    runs-on: ubuntu-latest
++    timeout-minutes: 15
++    steps:
++      # ref: master, not the triggering SHA -- a tick queued behind another must
++      # see that tick's state commit, or it rents a second instance. Full history,
++      # as in chain.yml.
++      - uses: actions/checkout@v4
++        with:
++          ref: master
++          fetch-depth: 0
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.12"
++      # Pinned: deluge/vast/api.py parses this vastai's output (docs/vast-spike.md),
++      # and deluge/vast/scratch.py calls this huggingface_hub's bucket API.
++      - run: pip install -e . "vastai==1.12.0" "huggingface_hub==1.33.0"
++      - id: tick
++        name: Tick
++        # The secrets are env values only, never on a command line: the vastai CLI
++        # reads its key from the environment. The key is the restricted one
++        # (instance_read, instance_write, user_read, misc). HF_TOKEN reads the
++        # scratch bucket; HF_HOST_TOKEN is what instances get.
++        env:
++          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
++          HF_TOKEN: ${{ secrets.HF_TOKEN }}
++          HF_HOST_TOKEN: ${{ secrets.HF_HOST_TOKEN }}
++          COMMAND: ${{ inputs.command || 'tick' }}
++        run: |
++          set +e
++          python -m deluge.vast.tick --command "$COMMAND" \
++            --commit "$(git rev-parse HEAD)" --message-file "$RUNNER_TEMP/message"
++          echo "code=$?" >> "$GITHUB_OUTPUT"
++      # Commit even when the tick failed: a halt is recorded before it emails.
++      - name: Commit state
++        if: always()
++        run: |
++          if [ -s "$RUNNER_TEMP/message" ]; then
++            git config user.name "github-actions[bot]"
++            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++            git add .github/vast/state.json
++            git commit --quiet -F "$RUNNER_TEMP/message"
++            # A human push (or the chain's tick) can land between checkout and
++            # here; the state may record a rented instance, so losing it would
++            # leave that instance to row 12 and rent the run again.
++            for attempt in 1 2 3 4 5; do
++              git pull --rebase --quiet && git push --quiet && exit 0
++              sleep $((attempt * 5))
++            done
++            echo "::error::could not push the vast state after 5 attempts"
++            exit 1
++          fi
++      - name: Fail if the watcher needs attention
++        if: steps.tick.outputs.code != '0'
++        run: exit 1
+diff --git a/deluge/vast/tick.py b/deluge/vast/tick.py
+new file mode 100644
+index 0000000..02d234c
+--- /dev/null
++++ b/deluge/vast/tick.py
+@@ -0,0 +1,325 @@
++"""One tick of the Vast watcher: observe, decide, act, record.
++
++Run by .github/workflows/vast.yml every 30 minutes. The decision is
++deluge.vast.step's; this module only does the I/O around it, as
++deluge/chain/orchestrate.py does for the Kaggle chain. It writes the state file
++only when the state changed, so that file's git history reads as the watcher's
++log, and a failed push is never recorded as a live instance (row 12 destroys
++an instance whose record was lost).
++
++Within one tick, every Destroy runs and is confirmed before any launch, and a
++Fail never skips either: each Fail is printed and the tick exits 1 at the end.
++Exit status 1 means something needs a human: the failed workflow run is what
++emails you. Otherwise 0.
++"""
++
++import argparse
++import base64
++import copy
++import json
++import os
++import sys
++import time
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Callable, Dict, List, Optional, Set, Tuple
++
++from ..chain.step import MAX_API_ERRORS
++from .api import Offer, VastCLI
++from .bootstrap import ENTRYPOINT, encode_spec, render_bootstrap
++from .queue import load_config, load_queue
++from .scratch import Scratch
++from .step import COMMANDS, Destroy, Fail, Launch, _iso, affordable, decide
++
++STATE = Path(".github/vast/state.json")
++QUEUE = Path("configs/vast/runs.yaml")
++CONFIG = Path("configs/vast/vast.yaml")
++CHAIN_STATE = Path(".github/chain/state.json")
++# `destroy` prints nothing either way (Task 0, V3): the list says when it is done.
++CONFIRM_LISTINGS = 3
++CONFIRM_WAIT_SECONDS = 20
++# The trainer stops this long before the bootstrap's hard limit, to save and upload.
++DEADLINE_MARGIN_MINUTES = 20
++
++
++def taken_names(chain_state_path: Path) -> Set[str]:
++    """Every name done in the Kaggle chain, or live there: never launched here."""
++    chain = json.loads(Path(chain_state_path).read_text())
++    names = {record["name"] for record in chain["done"]}
++    if chain["run"] is not None:
++        names.add(chain["run"]["name"])
++    return names
++
++
++def api_error(state: dict, reason: str) -> Tuple[dict, Optional[Fail]]:
++    """A read failed. Change nothing else; fail once at the threshold.
++
++    As deluge.chain.step.api_error, with a missing count read as 0.
++    """
++    s = copy.deepcopy(state)
++    s["api_errors"] = s.get("api_errors", 0) + 1
++    if s["api_errors"] == MAX_API_ERRORS:
++        return s, Fail(f"Vast or scratch reads failing for {MAX_API_ERRORS} ticks in a "
++                       f"row: {reason}")
++    return s, None
++
++
++def tick(api: VastCLI, scratch: Scratch, state_path: Path, queue_path: Path,
++         chain_state_path: Path, config: dict, now: datetime, command: str,
++         commit: Optional[str], host_token: str, *, repo: str,
++         sleep: Callable[[float], None] = time.sleep) -> Tuple[int, Optional[str]]:
++    state_path = Path(state_path)
++    state = json.loads(state_path.read_text())
++    work = _Tick(api, scratch, config, now, host_token, repo, sleep)
++    new = work.run(state, queue_path, chain_state_path, command, commit)
++
++    message = None
++    if new != state:
++        state_path.write_text(json.dumps(new, indent=2) + "\n")
++        message = work.redact(describe(state, new, work.launched, work.destroyed,
++                                       work.fails))
++    for fail in work.fails:
++        print(f"[vast] needs attention: {work.redact(fail.reason)}", file=sys.stderr)
++    return (1 if work.fails else 0), message
++
++
++class _Tick:
++    """One tick's I/O, and what it did: the runs launched, the instances destroyed, the Fails."""
++
++    def __init__(self, api, scratch, config: dict, now: datetime, host_token: str,
++                 repo: str, sleep: Callable[[float], None]):
++        self.api, self.scratch, self.config, self.now = api, scratch, config, now
++        self.host_token, self.repo, self.sleep = host_token, repo, sleep
++        self.launched: List[str] = []
++        self.destroyed: List[str] = []
++        self.fails: List[Fail] = []
++
++    def redact(self, text: str) -> str:
++        return text.replace(self.host_token, "***") if self.host_token else text
++
++    def run(self, state: dict, queue_path: Path, chain_state_path: Path, command: str,
++            commit: Optional[str]) -> dict:
++        # Every live run's session.json, whatever its instance's status: a finished
++        # or crashed bootstrap can still read `running` (Task 0, V11).
++        try:
++            balance = self.api.balance()
++            instances = self.api.instances(self.config["label"])
++            sessions = {name: self.scratch.session(name) for name in state["runs"]}
++        except Exception as error:      # noqa: BLE001 - any read failure (Ruling 19)
++            # The state keeps only a count, so the workflow log is the one place
++            # the reason for ticks 1..MAX_API_ERRORS-1 survives.
++            reason = f"{type(error).__name__}: {error}"
++            print(f"[vast] read failed: {self.redact(reason)}", file=sys.stderr)
++            new, fail = api_error(state, reason)
++            if fail is not None:
++                self.fails.append(fail)
++            return new
++        if state.get("api_errors"):
++            state = {**state, "api_errors": 0}
++
++        new, actions = decide(state, self._queue(state, queue_path, command), instances,
++                              sessions, taken_names(chain_state_path), balance, self.now,
++                              command, commit, self.config)
++        self.fails += [a for a in actions if isinstance(a, Fail)]
++        labels = {inst.id: inst.label for inst in instances}
++        self._destroy([a for a in actions if isinstance(a, Destroy)], labels)
++        self._launch(new, [a for a in actions if isinstance(a, Launch)], balance)
++        return new
++
++    # ---- observing ------------------------------------------------------------ #
++
++    def _queue(self, state: dict, queue_path: Path, command: str) -> List[dict]:
++        """The queue, when the watcher could start a run from it (rows 1-2).
++
++        A broken queue is a Fail, never a crash: a typo in a new entry must not
++        stall the runs in flight.
++        """
++        active = command == "resume" or (command == "tick" and state["status"] == "active")
++        if not active:
++            return []
++        try:
++            return load_queue(queue_path)
++        except Exception as error:      # noqa: BLE001 - ConfigError, YAML, missing file
++            self.fails.append(Fail(f"the vast queue did not load, so no new run starts "
++                                   f"until it is fixed: {error}"))
++            return []
++
++    # ---- acting ------------------------------------------------------------------ #
++
++    def _destroy(self, destroys: List[Destroy], labels: Dict[int, str]) -> None:
++        """Destroy each, then list until each is absent: absent is done, whatever the call said."""
++        if not destroys:
++            return
++        for action in destroys:
++            print(f"[vast] destroying {action.instance_id}: {action.why}")
++            try:
++                self.api.destroy(action.instance_id)
++            except Exception as error:  # noqa: BLE001 - the list decides
++                # An instance that already destroyed itself may make the call error.
++                print(f"[vast] destroy {action.instance_id} errored: "
++                      f"{self.redact(str(error))}", file=sys.stderr)
++        pending = {action.instance_id for action in destroys}
++        for listing in range(CONFIRM_LISTINGS):
++            if listing:
++                self.sleep(CONFIRM_WAIT_SECONDS)
++            try:
++                listed = {inst.id for inst in self.api.instances(self.config["label"])}
++            except Exception as error:  # noqa: BLE001 - unconfirmed, not an outage
++                print(f"[vast] listing to confirm destroys failed: "
++                      f"{self.redact(str(error))}", file=sys.stderr)
++                continue
++            pending &= listed
++            if not pending:
++                break
++        prefix = self.config["label"] + "-"
++        for action in destroys:
++            if action.instance_id not in pending:
++                name = labels.get(action.instance_id, "")[len(prefix):] or "?"
++                self.destroyed.append(f"{name} ({action.instance_id})")
++        if pending:
++            # Rows 12, 13 and 17 of the next tick try again.
++            self.fails.append(Fail(f"destroy not confirmed: instance(s) "
++                                   f"{', '.join(map(str, sorted(pending)))} still listed "
++                                   f"after {CONFIRM_LISTINGS} listings"))
++
++    def _launch(self, state: dict, launches: List[Launch], balance: float) -> None:
++        """Rent the cheapest allowed offer for each run, all or none by the balance."""
++        chosen: List[Tuple[dict, Offer]] = []
++        for action in launches:
++            run = state["runs"][action.name]
++            offer = self._cheapest(run, {o.id for _, o in chosen})
++            if offer is not None:
++                chosen.append((run, offer))
++        if not chosen:
++            return
++        new = [(run["limit_hours"], offer.dph) for run, offer in chosen]
++        if not affordable(state, new, balance):
++            live = sum(run["limit_hours"] * run["dph"] for run in state["runs"].values()
++                       if run["instance_id"] is not None)
++            needed = live + sum(hours * dph for hours, dph in new)
++            self.fails.append(Fail(
++                f"balance ${balance:.2f}, but ${needed:.2f} needed for every live and new "
++                f"run at its time limit; launched none of "
++                f"{', '.join(run['name'] for run, _ in chosen)}. Top up; the next tick "
++                f"tries again"))
++            return
++        for run, offer in chosen:
++            self._create(run, offer)
++
++    def _cheapest(self, run: dict, taken_offers: Set[int]) -> Optional[Offer]:
++        entry = run["entry"]
++        try:
++            offers = self.api.offers(entry["gpu"], entry["num_gpus"], self.config)
++        except Exception as error:      # noqa: BLE001 - this run waits; the others go on
++            self.fails.append(Fail(f"{run['name']}: the offer search failed: {error}"))
++            return None
++        allowed = [o for o in offers if o.dph <= self.config["max_dph"]
++                   and o.machine_id not in run["exclude_machines"]
++                   and o.id not in taken_offers]
++        if not allowed:
++            print(f"[vast] {run['name']}: no {entry['gpu']} offer at or under "
++                  f"${self.config['max_dph']}/h on an allowed machine; it waits")
++            return None
++        return min(allowed, key=lambda o: o.dph)
++
++    def _create(self, run: dict, offer: Offer) -> None:
++        limit_minutes = round(run["limit_hours"] * 60)
++        spec = self._spec(run, offer, limit_minutes - DEADLINE_MARGIN_MINUTES)
++        try:
++            boot = render_bootstrap(spec, limit_minutes)
++            env = {"DELUGE_BOOT_B64": base64.b64encode(boot.encode()).decode("ascii"),
++                   "DELUGE_RUN_B64": encode_spec(spec),
++                   "HF_TOKEN": self.host_token}
++            instance_id = self.api.create(offer.id, self.config["image"],
++                                          self.config["disk_gb"],
++                                          f"{self.config['label']}-{run['name']}", env,
++                                          ENTRYPOINT)
++        except Exception as error:      # noqa: BLE001 - Ruling 21
++            # The run still awaits an instance, so the next tick asks again. One
++            # Vast made anyway is unknown to the state: row 12 destroys it.
++            self.fails.append(Fail(f"{run['name']}: create on offer {offer.id} failed: "
++                                   f"{error}"))
++            return
++        launched_at = _iso(self.now)
++        run.update(instance_id=instance_id, machine_id=offer.machine_id, dph=offer.dph,
++                   launched_at=launched_at)
++        run["history"].append({"session": run["session"], "instance_id": instance_id,
++                               "machine_id": offer.machine_id, "dph": offer.dph,
++                               "image": self.config["image"], "launched_at": launched_at})
++        print(f"[vast] launched {run['name']} session {run['session']} on instance "
++              f"{instance_id} (machine {offer.machine_id}, ${offer.dph}/h)")
++        self.launched.append(f"{run['name']} (session {run['session']})")
++
++    def _spec(self, run: dict, offer: Offer, deadline_minutes: int) -> dict:
++        """What host.main reads (DELUGE_RUN_B64). The host token is its own env var."""
++        entry = run["entry"]
++        data = entry["data"]
++        return {"run": {**entry, "commit": run["commit"], "run_id": run["run_id"]},
++                "session": run["session"], "first": run["first"], "repo": self.repo,
++                "scratch_bucket": self.config["scratch_bucket"],
++                "data_repo": None if data == "synthetic" else data.split(":", 1)[0],
++                "machine_id": offer.machine_id,     # no env var carries it (Task 0, V10)
++                "upload_minutes": self.config["upload_minutes"],
++                "deadline_minutes": deadline_minutes}
++
++
++def describe(old: dict, new: dict, launched: List[str], destroyed: List[str],
++             fails: List[Fail]) -> str:
++    """The commit message: the runs launched, done and destroyed, then each Fail."""
++    parts = []
++    if launched:
++        parts.append("launched " + ", ".join(launched))
++    done = [record["name"] for record in new["done"][len(old["done"]):]]
++    if done:
++        parts.append("done " + ", ".join(done))
++    if destroyed:
++        parts.append("destroyed " + ", ".join(destroyed))
++    if new["status"] != old["status"]:
++        parts.append(f"now {new['status']}")
++    if parts:
++        subject = "; ".join(parts)
++    elif new.get("api_errors", 0) > old.get("api_errors", 0):
++        subject = f"Vast API error {new['api_errors']}/{MAX_API_ERRORS}"
++    elif fails:
++        subject = "needs attention"
++    else:
++        subject = "state updated"
++    body = "\n".join(f"needs attention: {fail.reason}" for fail in fails)
++    return f"vast: {subject}" + (f"\n\n{body}" if body else "")
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    parser.add_argument("--command", choices=COMMANDS, default="tick")
++    parser.add_argument("--state", type=Path, default=STATE)
++    parser.add_argument("--queue", type=Path, default=QUEUE)
++    parser.add_argument("--config", type=Path, default=CONFIG)
++    parser.add_argument("--chain-state", type=Path, default=CHAIN_STATE)
++    parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA"),
++                        help="the full sha a newly started run is pinned to")
++    parser.add_argument("--message-file", type=Path,
++                        help="written with the commit message when the state changed")
++    args = parser.parse_args(argv)
++
++    # Names only: a value is never printed.
++    for var, what in (("GITHUB_REPOSITORY", "set by GitHub Actions"),
++                      ("HF_TOKEN", "a repo secret: reads the scratch bucket"),
++                      ("HF_HOST_TOKEN", "a repo secret: passed to instances")):
++        if not os.environ.get(var):
++            parser.error(f"{var} is not set ({what})")
++    from huggingface_hub import HfApi
++
++    config = load_config(args.config)
++    scratch = Scratch(config["scratch_bucket"], HfApi(token=os.environ["HF_TOKEN"]))
++    code, message = tick(VastCLI(), scratch, args.state, args.queue, args.chain_state,
++                         config, datetime.now(timezone.utc), args.command, args.commit,
++                         os.environ["HF_HOST_TOKEN"], repo=os.environ["GITHUB_REPOSITORY"])
++    if message:
++        print(message)
++        if args.message_file:
++            args.message_file.write_text(message + "\n")
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/test_vast_tick.py b/tests/test_vast_tick.py
+new file mode 100644
+index 0000000..c256a2a
+--- /dev/null
++++ b/tests/test_vast_tick.py
+@@ -0,0 +1,505 @@
++"""tick.tick against a fake Vast and a fake scratch: the I/O around decide(), not decide().
++
++No test here reaches the real vastai CLI, the Hub or the network.
++"""
++
++import base64
++import json
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++import pytest
++import yaml
++
++from deluge.chain.step import DONE, MAX_API_ERRORS, NO_GPU, RESUMABLE
++from deluge.chain.step import initial_state as chain_initial_state
++from deluge.vast import tick as tick_module
++from deluge.vast.api import Instance, Offer, VastError
++from deluge.vast.bootstrap import ENTRYPOINT, decode_spec
++from deluge.vast.step import initial_state
++from deluge.vast.tick import tick
++
++NOW = datetime(2026, 12, 2, 12, 7, tzinfo=timezone.utc)
++COMMIT = "0123456789abcdef0123456789abcdef01234567"
++REPO = "heylain/Deluge"
++TOKEN = "hf_hostTokenThatMustNeverLeak0123456789"
++IMAGE = "pytorch/pytorch@sha256:" + "9" * 64
++ROOT = Path(__file__).resolve().parents[1]
++CONFIG = {"label": "deluge", "image": IMAGE, "disk_gb": 40, "max_dph": 0.60,
++          "scratch_bucket": "HeyLain/deluge-scratch", "upload_minutes": 30,
++          "offline_hours": 2, "slack_minutes": 30, "max_wrong_gpu": 3, "low_balance": 1.0}
++
++
++def iso(t):
++    return t.isoformat(timespec="seconds")
++
++
++def entry(name, hours=3.9, data="HeyLain/deluge-long4k:train.bin"):
++    return {"name": name, "model": "configs/model/screen.yaml",
++            "train": "configs/train/m1.yaml", "data": data, "gpu": "RTX 5070 Ti",
++            "num_gpus": 1, "micro_batch": 2, "hours": hours, "export": True}
++
++
++def offer(id, dph, machine_id):
++    return Offer(id=id, dph=dph, machine_id=machine_id, gpu_name="RTX 5070 Ti", num_gpus=1)
++
++
++def live_run(name, instance_id, machine_id=7, dph=0.35, session=1, at=NOW - timedelta(hours=1),
++             **overrides):
++    """A run holding instance `instance_id`, as an earlier tick left it."""
++    run = {"name": name, "run_id": f"{name}@{iso(NOW - timedelta(days=1))}",
++           "commit": COMMIT, "entry": {**entry(name), "model_impl": "deluge.model:build"},
++           "session": session, "first": session == 1, "instance_id": instance_id,
++           "machine_id": machine_id, "dph": dph, "launched_at": iso(at),
++           "limit_hours": 7.8, "last_tokens": 0, "crash_streak": 0, "wrong_gpu": 0,
++           "offline_since": None, "exclude_machines": [], "halted": False,
++           "history": [{"session": session, "instance_id": instance_id,
++                        "machine_id": machine_id, "dph": dph, "image": IMAGE,
++                        "launched_at": iso(at)}]}
++    run.update(overrides)
++    return run
++
++
++def instance_of(run, status="running"):
++    return Instance(id=run["instance_id"], status=status, label=f"deluge-{run['name']}",
++                    machine_id=run["machine_id"], dph=run["dph"])
++
++
++def report(run, exit_code, tokens):
++    """The session.json host.main uploads for the run's current session."""
++    return {"run_id": run["run_id"], "session": run["session"], "exit_code": exit_code,
++            "tokens_seen": tokens, "checkpoint": tokens > 0,
++            "vast": {"instance_id": run["instance_id"], "machine_id": run["machine_id"]}}
++
++
++class FakeVast:
++    """VastCLI's surface. A destroyed instance leaves the list unless its id is in `keep`."""
++
++    def __init__(self, balance=10.0, offers=(), instances=(), keep=(), create_error=None,
++                 destroy_error=None, read_error=None):
++        self.credit, self.offer_list = balance, list(offers)
++        self.live = {inst.id: inst for inst in instances}
++        self.keep = set(keep)
++        self.create_error, self.destroy_error, self.read_error = (
++            create_error, destroy_error, read_error)
++        self.calls, self.created, self.listings = [], [], 0
++        self.next_id = 7000
++
++    def balance(self):
++        if self.read_error:
++            raise self.read_error
++        return self.credit
++
++    def instances(self, label):
++        self.listings += 1
++        if self.read_error:
++            raise self.read_error
++        return [inst for inst in self.live.values() if inst.label.startswith(label + "-")]
++
++    def offers(self, gpu, num_gpus, config):
++        self.calls.append(("offers", gpu))
++        return sorted(self.offer_list, key=lambda o: o.dph)
++
++    def create(self, offer_id, image, disk_gb, label, env, entrypoint):
++        self.calls.append(("create", label))
++        if self.create_error:
++            raise self.create_error
++        self.next_id += 1
++        chosen = next(o for o in self.offer_list if o.id == offer_id)
++        self.created.append({"offer_id": offer_id, "image": image, "disk_gb": disk_gb,
++                             "label": label, "env": env, "entrypoint": entrypoint,
++                             "id": self.next_id})
++        self.live[self.next_id] = Instance(id=self.next_id, status="loading", label=label,
++                                           machine_id=chosen.machine_id, dph=chosen.dph)
++        return self.next_id
++
++    def destroy(self, instance_id):
++        self.calls.append(("destroy", instance_id))
++        if instance_id not in self.keep:
++            self.live.pop(instance_id, None)
++        if self.destroy_error:
++            raise self.destroy_error
++
++    def destroyed(self):
++        return [arg for call, arg in self.calls if call == "destroy"]
++
++
++class FakeScratch:
++    def __init__(self, sessions=None, error=None):
++        self.sessions, self.error, self.reads = dict(sessions or {}), error, []
++
++    def session(self, name):
++        self.reads.append(name)
++        if self.error:
++            raise self.error
++        return self.sessions.get(name)
++
++
++@pytest.fixture
++def files(tmp_path):
++    state = tmp_path / "state.json"
++    state.write_text(json.dumps(initial_state(), indent=2) + "\n")
++    queue = tmp_path / "runs.yaml"
++    queue.write_text("runs: []\n")
++    chain = tmp_path / "chain-state.json"
++    chain.write_text(json.dumps(chain_initial_state(), indent=2) + "\n")
++    return state, queue, chain
++
++
++def write_queue(files, *entries):
++    files[1].write_text(yaml.safe_dump({"runs": list(entries)}))
++
++
++def write_state(files, *runs, **overrides):
++    state = initial_state()
++    state["runs"] = {run["name"]: run for run in runs}
++    state.update(overrides)
++    files[0].write_text(json.dumps(state, indent=2) + "\n")
++
++
++def read_state(files):
++    return json.loads(files[0].read_text())
++
++
++def run_tick(files, vast, scratch=None, command="tick", now=NOW, sleeps=None):
++    state, queue, chain = files
++    sleep = sleeps.append if sleeps is not None else (lambda seconds: None)
++    return tick(vast, scratch or FakeScratch(), state, queue, chain, CONFIG, now, command,
++                COMMIT, TOKEN, repo=REPO, sleep=sleep)
++
++
++# ---- launches -------------------------------------------------------------------- #
++
++def test_launches_cheapest_allowed_offer_per_run(files):
++    write_queue(files, entry("a0"), entry("a1"), entry("a2"))
++    vast = FakeVast(offers=[offer(31, 0.70, 3), offer(21, 0.25, 2), offer(11, 0.30, 1)])
++    code, message = run_tick(files, vast)
++    # Cheapest first, one offer per run, and never one over max_dph: a2 waits.
++    assert [c["offer_id"] for c in vast.created] == [21, 11]
++    assert code == 0 and message.startswith("vast: launched a0")
++    first = vast.created[0]
++    assert (first["label"], first["image"], first["disk_gb"], first["entrypoint"]) == (
++        "deluge-a0", IMAGE, 40, ENTRYPOINT)
++    runs = read_state(files)["runs"]
++    assert (runs["a0"]["instance_id"], runs["a0"]["machine_id"], runs["a0"]["dph"]) == (
++        vast.created[0]["id"], 2, 0.25)
++    assert (runs["a1"]["instance_id"], runs["a1"]["machine_id"], runs["a1"]["dph"]) == (
++        vast.created[1]["id"], 1, 0.30)
++    assert runs["a0"]["launched_at"] == iso(NOW)
++    assert runs["a2"]["instance_id"] is None and runs["a2"]["history"] == []
++
++
++def test_refuses_all_launches_when_unaffordable(files, capsys):
++    # Live 7.8 h x $0.35 = $2.73. Each new run alone fits $6 (+ 7.8 h x $0.25 = $1.95);
++    # both together ($6.63) do not, so neither is launched.
++    held = live_run("held", 101)
++    write_state(files, held)
++    write_queue(files, entry("a0"), entry("a1"))
++    vast = FakeVast(balance=6.0, offers=[offer(21, 0.25, 2), offer(22, 0.25, 3)],
++                    instances=[instance_of(held)])
++    code, message = run_tick(files, vast)
++    assert code == 1 and vast.created == []
++    err = capsys.readouterr().err
++    assert "balance $6.00" in err and "$6.63 needed" in err
++    runs = read_state(files)["runs"]
++    assert runs["a0"]["instance_id"] is None and runs["a1"]["instance_id"] is None
++    assert runs["held"]["instance_id"] == 101
++
++
++def test_excluded_machine_never_rented(files):
++    # Row 10: session 1 found no 5070 Ti on machine 7, so machine 7 is excluded --
++    # even though it offers the cheapest GPU again.
++    run = live_run("a0", 101, machine_id=7)
++    write_state(files, run)
++    vast = FakeVast(offers=[offer(70, 0.20, 7), offer(71, 0.21, 7), offer(80, 0.30, 8)],
++                    instances=[instance_of(run, "exited")])
++    scratch = FakeScratch({"a0": report(run, NO_GPU, 0)})
++    code, _ = run_tick(files, vast, scratch)
++    assert code == 0 and [c["offer_id"] for c in vast.created] == [80]
++    state = read_state(files)["runs"]["a0"]
++    assert state["exclude_machines"] == [7] and state["machine_id"] == 8
++    assert vast.destroyed() == [101]
++
++
++def test_run_without_an_allowed_offer_waits(files, capsys):
++    write_queue(files, entry("a0"))
++    vast = FakeVast(offers=[offer(31, 0.61, 3)])
++    code, message = run_tick(files, vast)
++    assert code == 0 and vast.created == []
++    assert read_state(files)["runs"]["a0"]["instance_id"] is None
++    assert "no RTX 5070 Ti offer" in capsys.readouterr().out
++    # Recorded once as started; the next tick asks again and changes nothing.
++    assert run_tick(files, vast) == (0, None)
++
++
++def test_state_unchanged_means_no_message(files):
++    run = live_run("a0", 101)
++    write_state(files, run)
++    before = files[0].read_text()
++    vast = FakeVast(instances=[instance_of(run, "running")])
++    assert run_tick(files, vast) == (0, None)
++    assert files[0].read_text() == before and vast.calls == []
++
++
++def test_destroy_runs_even_when_launch_fails(files, capsys):
++    write_queue(files, entry("a0"))
++    stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
++    vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[stray],
++                    create_error=VastError("vastai create instance: HTTP 400: no such ask"))
++    code, message = run_tick(files, vast)
++    assert code == 1
++    assert [call for call, _ in vast.calls] == ["destroy", "offers", "create"]
++    assert 999 not in vast.live
++    assert "no such ask" in capsys.readouterr().err
++    run = read_state(files)["runs"]["a0"]
++    assert run["instance_id"] is None and run["session"] == 1 and run["history"] == []
++
++
++def test_a_fail_from_decide_never_skips_a_destroy(files):
++    # decide() can put a Fail before a Destroy (row 5); every Destroy still runs.
++    run = live_run("a0", 101)
++    write_state(files, run)
++    vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[instance_of(run, "stopped")])
++    code, _ = run_tick(files, vast)
++    assert code == 1 and vast.destroyed() == [101]
++    assert read_state(files)["runs"]["a0"]["exclude_machines"] == [7]
++
++
++def test_names_live_or_done_in_kaggle_chain_are_taken(files, capsys):
++    chain = chain_initial_state()
++    chain["done"] = [{"name": "smoke"}]
++    chain.update(status="running", run={"name": "rehearse-m1"})
++    files[2].write_text(json.dumps(chain))
++    write_queue(files, entry("smoke"), entry("rehearse-m1"), entry("fresh"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2), offer(22, 0.26, 3), offer(23, 0.27, 4)])
++    code, _ = run_tick(files, vast)
++    assert code == 1 and [c["label"] for c in vast.created] == ["deluge-fresh"]
++    err = capsys.readouterr().err
++    assert "smoke: the name is taken" in err and "rehearse-m1: the name is taken" in err
++    state = read_state(files)
++    assert set(state["runs"]) == {"fresh"}
++    assert sorted(state["refused"]) == ["rehearse-m1", "smoke"]
++
++
++def test_host_token_goes_in_env_not_in_spec(files, capsys):
++    write_queue(files, entry("a0"))
++    vast = FakeVast(offers=[offer(21, 0.25, 28078)])
++    _, message = run_tick(files, vast)
++    env = vast.created[0]["env"]
++    assert set(env) == {"DELUGE_BOOT_B64", "DELUGE_RUN_B64", "HF_TOKEN"}
++    assert env["HF_TOKEN"] == TOKEN
++    spec = decode_spec(env["DELUGE_RUN_B64"])
++    boot = base64.b64decode(env["DELUGE_BOOT_B64"]).decode()
++    assert TOKEN not in json.dumps(spec) and TOKEN not in boot
++    run = read_state(files)["runs"]["a0"]
++    assert spec == {
++        "run": {**entry("a0"), "model_impl": "deluge.model:build", "commit": COMMIT,
++                "run_id": run["run_id"]},
++        "session": 1, "first": True, "repo": REPO,
++        "scratch_bucket": "HeyLain/deluge-scratch", "data_repo": "HeyLain/deluge-long4k",
++        "machine_id": 28078, "upload_minutes": 30, "deadline_minutes": 7.8 * 60 - 20}
++    assert "timeout --kill-after=5m 468m" in boot      # limit_hours x 60
++    out = capsys.readouterr()
++    assert TOKEN not in out.out + out.err + message + files[0].read_text()
++
++
++def test_host_token_never_printed_from_a_create_error(files, capsys):
++    write_queue(files, entry("a0"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)],
++                    create_error=VastError(f"vastai create instance exited 1: -e HF_TOKEN={TOKEN}"))
++    code, message = run_tick(files, vast)
++    out = capsys.readouterr()
++    assert code == 1 and TOKEN not in out.out + out.err + (message or "")
++
++
++def test_synthetic_run_has_no_data_repo(files):
++    write_queue(files, entry("a0", data="synthetic"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)])
++    run_tick(files, vast)
++    assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["data_repo"] is None
++
++
++# ---- observing ------------------------------------------------------------------ #
++
++def test_reads_session_for_every_live_run(files):
++    # a0's bootstrap finished, yet its instance still reads `running` (Task 0, V11):
++    # only session.json says so.
++    a0, a1 = live_run("a0", 101), live_run("a1", 102, machine_id=8)
++    waiting = live_run("a2", None, machine_id=None, dph=None, at=NOW, launched_at=None,
++                       history=[])
++    write_state(files, a0, a1, waiting)
++    vast = FakeVast(offers=[offer(21, 0.25, 2)],
++                    instances=[instance_of(a0, "running"), instance_of(a1, "loading")])
++    scratch = FakeScratch({"a0": report(a0, DONE, 5000)})
++    code, message = run_tick(files, vast, scratch)
++    assert sorted(scratch.reads) == ["a0", "a1", "a2"]
++    state = read_state(files)
++    assert code == 0 and [r["name"] for r in state["done"]] == ["a0"]
++    assert vast.destroyed() == [101] and "a0" not in state["runs"]
++    assert "done a0" in message and "destroyed a0 (101)" in message
++
++
++def test_history_records_each_launch(files):
++    write_queue(files, entry("a0"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)])
++    run_tick(files, vast)
++    first = read_state(files)["runs"]["a0"]
++    assert first["history"] == [{"session": 1, "instance_id": 7001, "machine_id": 2,
++                                 "dph": 0.25, "image": IMAGE, "launched_at": iso(NOW)}]
++    # Session 1 ends resumable with progress, and its instance has gone: relaunch.
++    vast.live.clear()
++    vast.offer_list = [offer(22, 0.28, 4)]
++    later = NOW + timedelta(hours=8)
++    scratch = FakeScratch({"a0": report(first, RESUMABLE, 4096)})
++    code, message = run_tick(files, vast, scratch, now=later)
++    run = read_state(files)["runs"]["a0"]
++    assert code == 0 and run["session"] == 2 and run["instance_id"] == 7002
++    assert run["history"] == first["history"] + [
++        {"session": 2, "instance_id": 7002, "machine_id": 4, "dph": 0.28, "image": IMAGE,
++         "launched_at": iso(later)}]
++    assert message.startswith("vast: launched a0 (session 2)")
++
++
++# ---- destroys ------------------------------------------------------------------- #
++
++def test_unconfirmed_destroy_fails_loudly(files, capsys):
++    stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
++    vast = FakeVast(instances=[stray], keep={999})
++    sleeps = []
++    code, message = run_tick(files, vast, sleeps=sleeps)
++    assert code == 1 and vast.destroyed() == [999]
++    assert "destroy not confirmed" in capsys.readouterr().err
++    # The read, then three listings 20 s apart.
++    assert vast.listings == 4 and sleeps == [20, 20]
++    assert message is None          # nothing in the state changed: row 12 retries it
++
++
++def test_destroy_confirmed_on_a_later_listing(files):
++    stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
++    vast = FakeVast(instances=[stray], keep={999})
++    sleeps = []
++
++    def sleep(seconds):
++        sleeps.append(seconds)
++        vast.live.pop(999, None)        # the destroy lands while the tick waits
++
++    state, queue, chain = files
++    code, _ = tick(vast, FakeScratch(), state, queue, chain, CONFIG, NOW, "tick", COMMIT,
++                   TOKEN, repo=REPO, sleep=sleep)
++    assert code == 0 and sleeps == [20] and vast.listings == 3
++
++
++def test_destroy_error_on_vanished_instance_is_fine(files, capsys):
++    # The instance destroyed itself between the read and the destroy, so the call
++    # errors; it is absent from the list, and that is what counts.
++    run = live_run("a0", 101)
++    write_state(files, run)
++    vast = FakeVast(instances=[instance_of(run, "running")],
++                    destroy_error=VastError("vastai destroy instance: HTTP 404: no such instance"))
++    code, message = run_tick(files, vast, FakeScratch({"a0": report(run, DONE, 5000)}))
++    assert code == 0 and vast.destroyed() == [101]
++    assert [r["name"] for r in read_state(files)["done"]] == ["a0"]
++    assert "destroy not confirmed" not in capsys.readouterr().err
++
++
++# ---- API errors (Ruling 19) ----------------------------------------------------- #
++
++@pytest.mark.parametrize("vast_error, scratch_error", [
++    (VastError("vastai show user: HTTP 503: down"), None),
++    (AttributeError("'str' object has no attribute 'get'"), None),
++    (None, OSError("hub unreachable")),
++])
++def test_read_errors_count_then_fail(files, capsys, vast_error, scratch_error):
++    run = live_run("a0", 101)
++    write_state(files, run)
++    write_queue(files, entry("a1"))
++    vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[instance_of(run, "exited")],
++                    read_error=vast_error)
++    scratch = FakeScratch(error=scratch_error)
++    codes = [run_tick(files, vast, scratch)[0] for _ in range(MAX_API_ERRORS)]
++    assert codes == [0] * (MAX_API_ERRORS - 1) + [1]
++    state = read_state(files)
++    assert state["api_errors"] == MAX_API_ERRORS
++    assert set(state["runs"]) == {"a0"} and state["runs"]["a0"] == run    # nothing else
++    assert [c for c in vast.calls if c[0] != "offers"] == []
++    assert str(vast_error or scratch_error) in capsys.readouterr().err
++    # Reads that succeed reset the count.
++    vast.read_error = scratch.error = None
++    run_tick(files, vast, scratch)
++    assert read_state(files)["api_errors"] == 0
++
++
++def test_an_api_error_names_its_count_in_the_message(files):
++    _, message = run_tick(files, FakeVast(read_error=VastError("HTTP 503")))
++    assert message == f"vast: Vast API error 1/{MAX_API_ERRORS}"
++
++
++# ---- the queue ------------------------------------------------------------------ #
++
++def test_a_broken_queue_does_not_stall_live_runs(files, capsys):
++    run = live_run("a0", 101)
++    write_state(files, run)
++    files[1].write_text("runs:\n  - name: Bad_Name\n")
++    vast = FakeVast(instances=[instance_of(run, "running")])
++    code, _ = run_tick(files, vast, FakeScratch({"a0": report(run, DONE, 5000)}))
++    assert code == 1 and "queue" in capsys.readouterr().err
++    assert [r["name"] for r in read_state(files)["done"]] == ["a0"]
++
++
++def test_a_halted_watcher_does_not_read_the_queue(files):
++    write_state(files, status="halted")
++    files[1].write_text("runs:\n  - name: Bad_Name\n")
++    assert run_tick(files, FakeVast()) == (0, None)
++
++
++def test_committed_state_file_has_the_state_schema():
++    # Live, like the chain's: only its shape is fixed. api_errors and refused
++    # appear only once a tick has needed them.
++    committed = json.loads((ROOT / ".github/vast/state.json").read_text())
++    assert set(initial_state()) <= set(committed) <= set(initial_state()) | {
++        "api_errors", "refused"}
++
++
++# ---- the CLI ---------------------------------------------------------------------- #
++
++def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, capsys):
++    import huggingface_hub
++
++    state, queue, chain = files
++    write_queue(files, entry("a0"))
++    config = tmp_path / "vast.yaml"
++    config.write_text((ROOT / "configs/vast/vast.yaml").read_text())
++    vast = FakeVast(offers=[offer(21, 0.25, 2)])
++    hub_tokens = []
++
++    class FakeHfApi:
++        def __init__(self, token=None):
++            hub_tokens.append(token)
++
++    monkeypatch.setattr(tick_module, "VastCLI", lambda: vast)
++    monkeypatch.setattr(huggingface_hub, "HfApi", FakeHfApi)
++    monkeypatch.setattr(tick_module, "Scratch", lambda bucket, api: FakeScratch())
++    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
++    monkeypatch.setenv("HF_TOKEN", "hf_readerToken")
++    monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    message_file = tmp_path / "message"
++    code = tick_module.main(["--state", str(state), "--queue", str(queue),
++                             "--config", str(config), "--chain-state", str(chain),
++                             "--commit", COMMIT, "--message-file", str(message_file)])
++    assert code == 0 and hub_tokens == ["hf_readerToken"]
++    assert vast.created[0]["env"]["HF_TOKEN"] == TOKEN
++    assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["repo"] == REPO
++    assert message_file.read_text().startswith("vast: launched a0")
++    out = capsys.readouterr()
++    assert TOKEN not in out.out + out.err and "hf_readerToken" not in out.out + out.err
++
++
++@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"])
++def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, missing):
++    for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"):
++        monkeypatch.setenv(var, REPO if var == "GITHUB_REPOSITORY" else TOKEN)
++    monkeypatch.delenv(missing)
++    with pytest.raises(SystemExit):
++        tick_module.main(["--state", str(files[0])])
++    err = capsys.readouterr().err
++    assert missing in err and TOKEN not in err
+diff --git a/tests/test_vast_workflow.py b/tests/test_vast_workflow.py
+new file mode 100644
+index 0000000..f04ee11
+--- /dev/null
++++ b/tests/test_vast_workflow.py
+@@ -0,0 +1,106 @@
++"""The vast workflow's safety properties, read from the YAML itself."""
++
++import re
++from pathlib import Path
++
++import yaml
++
++WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/vast.yml"
++SECRETS = {"VAST_API_KEY", "HF_TOKEN", "HF_HOST_TOKEN"}
++
++
++def load():
++    workflow = yaml.safe_load(WORKFLOW.read_text())
++    # PyYAML reads the bare key `on` as boolean True.
++    return workflow, workflow.get("on", workflow.get(True))
++
++
++def steps():
++    return load()[0]["jobs"]["tick"]["steps"]
++
++
++def step(name):
++    return next(s for s in steps() if s.get("name") == name or s.get("id") == name)
++
++
++def scalars(node, path=()):
++    """Every (path, value) of the YAML's strings, keyed by mapping key or list index."""
++    if isinstance(node, dict):
++        for key, value in node.items():
++            yield from scalars(value, path + (key,))
++    elif isinstance(node, list):
++        for index, value in enumerate(node):
++            yield from scalars(value, path + (index,))
++    elif isinstance(node, str):
++        yield path, node
++
++
++def test_triggers_schedule_and_dispatch_only():
++    _, triggers = load()
++    assert set(triggers) == {"schedule", "workflow_dispatch"}   # no fork reaches the keys
++    assert triggers["schedule"] == [{"cron": "7,37 * * * *"}]
++    command = triggers["workflow_dispatch"]["inputs"]["command"]
++    assert command["options"] == ["tick", "resume", "halt"] and command["default"] == "tick"
++
++
++def test_never_overlaps():
++    workflow, _ = load()
++    assert workflow["concurrency"] == {"group": "vast", "cancel-in-progress": False}
++
++
++def test_commits_only_vast_state():
++    workflow, _ = load()
++    assert workflow["permissions"] == {"contents": "write"}
++    commit = step("Commit state")
++    assert re.findall(r"git add .*", commit["run"]) == ["git add .github/vast/state.json"]
++    assert all("git add" not in s.get("run", "") for s in steps()
++               if s.get("name") != "Commit state")
++    # The chain's retry: a human push can land between checkout and here.
++    assert "git pull --rebase" in commit["run"] and "for attempt in" in commit["run"]
++    assert "exit 1" in commit["run"]
++    assert commit["if"] == "always()"       # a halt is recorded before it emails
++
++
++def test_acts_on_latest_master():
++    workflow, _ = load()
++    job = workflow["jobs"]["tick"]
++    assert job["if"] == "github.ref == 'refs/heads/master'"
++    checkout = job["steps"][0]
++    assert checkout["uses"].startswith("actions/checkout@")
++    assert checkout["with"]["ref"] == "master" and checkout["with"]["fetch-depth"] == 0
++    tick = step("tick")
++    assert "python -m deluge.vast.tick" in tick["run"]
++    assert '--commit "$(git rev-parse HEAD)"' in tick["run"]    # the full sha the bootstrap needs
++
++
++def test_secrets_are_only_vast_and_hf():
++    text = WORKFLOW.read_text()
++    assert set(re.findall(r"secrets\.(\w+)", text)) == SECRETS
++    assert "KAGGLE_KEY" not in text and "KAGGLE" not in text
++    # Only the tick step sees them, as env values.
++    for s in steps():
++        env = s.get("env") or {}
++        held = {name for name, value in env.items() if "secrets." in str(value)}
++        assert held == (SECRETS if s.get("id") == "tick" else set())
++
++
++def test_vast_key_only_in_env():
++    workflow, _ = load()
++    places = [path for path, value in scalars(workflow) if "VAST_API_KEY" in value]
++    assert len(places) == 1, places
++    assert places[0][:3] == ("jobs", "tick", "steps")
++    assert places[0][4:] == ("env", "VAST_API_KEY")
++    assert step("tick")["env"]["VAST_API_KEY"] == "${{ secrets.VAST_API_KEY }}"
++    assert all("VAST_API_KEY" not in s.get("run", "") for s in steps())
++
++
++def test_installs_the_pinned_clis():
++    install = next(s for s in steps() if "pip install" in s.get("run", ""))
++    assert install["run"].strip() == (
++        'pip install -e . "vastai==1.12.0" "huggingface_hub==1.33.0"')
++
++
++def test_fails_the_job_on_a_nonzero_tick():
++    fail = steps()[-1]
++    assert fail["if"] == "steps.tick.outputs.code != '0'" and fail["run"].strip() == "exit 1"
++    assert 'echo "code=$?" >> "$GITHUB_OUTPUT"' in step("tick")["run"]

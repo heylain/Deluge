@@ -1,0 +1,6 @@
+[train] 110.1M params (110.1M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793838929.229, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 7.9405 lr 5.40e-04 51189.9 tok/s
+[train] {'t': 1793839017.501, 'event': 'stop', 'step': 17, 'reason': 'deadline', 'complete': False, 'checkpoint': 'runs/probe-A1_conv_baseline-2/step-000000017.pt', 'elapsed_seconds': 88.3}
+[train] deadline at step 17 (0.004B tokens), checkpoint runs/probe-A1_conv_baseline-2/step-000000017.pt

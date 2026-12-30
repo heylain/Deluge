@@ -1,0 +1,258 @@
+# Review package: ee6e2b9..44fb953
+
+## Commits
+44fb953 model: the CfC and the LRU share one definition of decay, gate and readout
+
+## Files changed
+ deluge/model/mixers/cfc.py | 49 +++++++++++++++++++++++++++++++++++++---------
+ deluge/model/mixers/lru.py | 38 +++++++----------------------------
+ tests/test_mixers.py       | 11 +++++++++++
+ 3 files changed, 58 insertions(+), 40 deletions(-)
+
+## Diff
+diff --git a/deluge/model/mixers/cfc.py b/deluge/model/mixers/cfc.py
+index 1e73ac8..fb486c6 100644
+--- a/deluge/model/mixers/cfc.py
++++ b/deluge/model/mixers/cfc.py
+@@ -3,27 +3,32 @@
+     v     = SiLU(DWConv_k4(W_v x))
+     lam   = softplus(W_f x + b_f)              per head, broadcast over its channels
+     log a = -Delta * lam,   b = sqrt(1 - a^2)
+     h     = scan(log a, b * v) from h0
+     y     = W_out(RMSNorm(h) * SiLU(W_g x + b_g))
+ 
+ lambda, b and the scan run in fp32 (spec 3's numerics); the projections run
+ in whatever autocast says. b_g is M1 design D7: on zero-mean pre-normed input
+ SiLU(W_g x) averages 0.07 whatever W_g is, so only a bias can start the gate
+ near 1.
++
++The decay, gate and readout CfC shares with the LRU (lru.py) are defined once,
++in GatedScanBase and gated_scan_readout below.
+ """
+ 
++from typing import Union
++
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+-from ...config import CfCMixer
++from ...config import CfCMixer, LRUMixer
+ from ...kernels.head_scan import head_chunked_scan
+ from ...kernels.reference.scan import input_scale
+ from ..init import GATE_BIAS, STD, decay_bias, identity_conv_, normal_
+ from ..norm import RMSNorm
+ from ..state import MixerState
+ from .base import causal_depthwise_conv, no_gap
+ 
+ # The scan's tile, not architecture: it is not cfg.chunk (the summary chunk),
+ # and changing it changes only float rounding, memory and speed (design 5).
+ SCAN_CHUNK = 64
+@@ -34,53 +39,79 @@ def gated_scan_readout(mixer: nn.Module, x: torch.Tensor, v: torch.Tensor,
+     """The part CfC and the LRU share: scan b * v from h0, then the gated
+     readout. Returns (y, h after the last token)."""
+     b = input_scale(log_a)                                        # [B, T, H] fp32
+     per_head = v.shape[-1] // log_a.shape[-1]
+     bv = b.repeat_interleave(per_head, dim=-1) * v.float()
+     states, h_last = head_chunked_scan(log_a, bv, h0, SCAN_CHUNK)
+     y = mixer.W_out(mixer.norm_h(states) * F.silu(mixer.W_g(x)))
+     return y, h_last
+ 
+ 
+-class CfC(nn.Module):
+-    def __init__(self, d_model: int, cfg: CfCMixer, out_std: float = STD):
++class GatedScanBase(nn.Module):
++    """What CfC and the LRU share, defined once: W_v, W_f (bias is b_f), W_g
++    (bias is b_g), W_out, h0 and norm_h, their M1 init, and decay(). The forward
++    half is gated_scan_readout, above.
++
++    A1 reads CfC minus LRU as what the short conv is worth (M1 design 4.2). That
++    holds only if both arms start from the same decay, gate and readout, so they
++    are one definition here, not two copies kept in step by hand. CfC adds the
++    conv and its buffer; the LRU adds only its forward. Neither subclasses the
++    other: the LRU is not a CfC, so isinstance(lru, CfC) stays False.
++
++    It has no forward and is not built on its own. A subclass creates its extra
++    parameters, then ends its __init__ with self.reset_parameters().
++    """
++
++    def __init__(self, d_model: int, cfg: Union[CfCMixer, LRUMixer], out_std: float):
+         super().__init__()
+         self.cfg, self.out_std = cfg, out_std
+-        di, k = cfg.d_inner, cfg.conv_kernel
++        di = cfg.d_inner
+         self.n_decay_heads = cfg.n_decay_heads
++        # In this order: each nn.Linear draws from the seeded generator as it is
++        # built, so the order is part of what a seed reproduces.
+         self.W_v = nn.Linear(d_model, di, bias=False)
+-        self.conv = nn.Parameter(torch.zeros(di, 1, k))          # depthwise
+         self.W_f = nn.Linear(d_model, cfg.n_decay_heads)          # bias is b_f
+         self.W_g = nn.Linear(d_model, di)                         # bias is b_g
+         self.W_out = nn.Linear(di, d_model, bias=False)
+         self.h0 = nn.Parameter(torch.zeros(di))
+-        self.conv_buf0 = nn.Parameter(torch.zeros(k - 1, di))
+         self.norm_h = RMSNorm(di)
+-        self.reset_parameters()
+ 
+     def reset_parameters(self) -> None:
+         normal_(self.W_v, STD)
+         normal_(self.W_out, self.out_std)
+-        identity_conv_(self.conv)
+         with torch.no_grad():
+             self.W_f.weight.zero_()
+             self.W_f.bias.copy_(decay_bias(self.cfg.a_min, self.cfg.a_max,
+                                            self.cfg.n_decay_heads))
+             self.W_g.weight.zero_()
+             self.W_g.bias.fill_(GATE_BIAS)
+             self.h0.zero_()
+-            self.conv_buf0.zero_()
+ 
+     def decay(self, x: torch.Tensor) -> torch.Tensor:
+         """lambda [batch, time, heads], fp32."""
+         return F.softplus(self.W_f(x).float())
+ 
++
++class CfC(GatedScanBase):
++    def __init__(self, d_model: int, cfg: CfCMixer, out_std: float = STD):
++        super().__init__(d_model, cfg, out_std)
++        di, k = cfg.d_inner, cfg.conv_kernel
++        self.conv = nn.Parameter(torch.zeros(di, 1, k))          # depthwise
++        self.conv_buf0 = nn.Parameter(torch.zeros(k - 1, di))
++        self.reset_parameters()
++
++    def reset_parameters(self) -> None:
++        super().reset_parameters()
++        identity_conv_(self.conv)
++        with torch.no_grad():
++            self.conv_buf0.zero_()
++
+     def forward(self, x, state=None, delta=None):
+         batch = x.shape[0]
+         if state is None:
+             h0 = self.h0.expand(batch, -1)
+             buffer = self.conv_buf0.expand(batch, -1, -1)
+         else:
+             h0, buffer = state.h, state.conv_buf
+         conv, buffer = causal_depthwise_conv(self.W_v(x), self.conv, buffer)
+         lam = self.decay(x)
+         log_a = -lam if delta is None else -delta.unsqueeze(-1).float() * lam
+diff --git a/deluge/model/mixers/lru.py b/deluge/model/mixers/lru.py
+index 60c7a38..3cbb3d8 100644
+--- a/deluge/model/mixers/lru.py
++++ b/deluge/model/mixers/lru.py
+@@ -1,55 +1,31 @@
+ """B4: plain LRU -- CfC-mix without the short conv and without Delta.
+ 
+     v = SiLU(W_v x), then CfC's decay, scan and gated readout, b_g included.
+ 
+ At A1 Delta is always 1, so CfC minus this arm is what the conv is worth
+-(M1 design 4.2); Delta's worth is A3's question.
++(M1 design 4.2); Delta's worth is A3's question. The parameters, their init and
++decay are not copies of CfC's: both arms inherit them from cfc.GatedScanBase, so
++the contrast cannot be an init difference.
+ """
+ 
+-import torch
+-import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ from ...config import LRUMixer
+-from ..init import GATE_BIAS, STD, decay_bias, normal_
+-from ..norm import RMSNorm
++from ..init import STD
+ from ..state import MixerState
+ from .base import no_gap
+-from .cfc import gated_scan_readout
++from .cfc import GatedScanBase, gated_scan_readout
+ 
+ 
+-class LRU(nn.Module):
++class LRU(GatedScanBase):
+     def __init__(self, d_model: int, cfg: LRUMixer, out_std: float = STD):
+-        super().__init__()
+-        self.cfg, self.out_std = cfg, out_std
+-        di = cfg.d_inner
+-        self.n_decay_heads = cfg.n_decay_heads
+-        self.W_v = nn.Linear(d_model, di, bias=False)
+-        self.W_f = nn.Linear(d_model, cfg.n_decay_heads)
+-        self.W_g = nn.Linear(d_model, di)
+-        self.W_out = nn.Linear(di, d_model, bias=False)
+-        self.h0 = nn.Parameter(torch.zeros(di))
+-        self.norm_h = RMSNorm(di)
++        super().__init__(d_model, cfg, out_std)
+         self.reset_parameters()
+ 
+-    def reset_parameters(self) -> None:
+-        normal_(self.W_v, STD)
+-        normal_(self.W_out, self.out_std)
+-        with torch.no_grad():
+-            self.W_f.weight.zero_()
+-            self.W_f.bias.copy_(decay_bias(self.cfg.a_min, self.cfg.a_max,
+-                                           self.cfg.n_decay_heads))
+-            self.W_g.weight.zero_()
+-            self.W_g.bias.fill_(GATE_BIAS)
+-            self.h0.zero_()
+-
+-    def decay(self, x: torch.Tensor) -> torch.Tensor:
+-        return F.softplus(self.W_f(x).float())
+-
+     def forward(self, x, state=None, delta=None):
+         if delta is not None:
+             raise ValueError("the LRU baseline takes no Delta (spec 10, B4)")
+         h0 = self.h0.expand(x.shape[0], -1) if state is None else state.h
+         y, h_last = gated_scan_readout(self, x, F.silu(self.W_v(x)),
+                                        -self.decay(x), h0)
+         return y, MixerState(h=h_last, conv_buf=None, gap=no_gap(x))
+diff --git a/tests/test_mixers.py b/tests/test_mixers.py
+index 8bff1eb..14f31a8 100644
+--- a/tests/test_mixers.py
++++ b/tests/test_mixers.py
+@@ -149,20 +149,31 @@ def test_the_lru_starts_on_the_same_grid():
+ 
+ 
+ @pytest.mark.parametrize("kind", ["cfc", "lru"])
+ def test_the_gate_starts_at_silu_of_its_bias(kind):
+     module = MIXERS[kind]()
+     gate = F.silu(module.W_g(torch.randn(3, 5, D)))
+     torch.testing.assert_close(gate, torch.full_like(gate, F.silu(torch.tensor(GATE_BIAS)).item()))
+     assert F.silu(torch.tensor(GATE_BIAS)).item() == pytest.approx(0.9995, abs=1e-4)
+ 
+ 
++@pytest.mark.parametrize("kind", ["cfc", "lru"])
++def test_both_arms_start_with_w_f_w_g_and_h0_at_zero(kind):
++    # The designed decays are exact at step 0 only if W_f = 0, the gate is
++    # SiLU(b_g) only if W_g = 0, and the state starts empty only if h0 = 0. A1
++    # reads CfC - LRU as the conv's worth, so the arms may not differ in these.
++    module = MIXERS[kind]()
++    for name, tensor in [("W_f.weight", module.W_f.weight),
++                         ("W_g.weight", module.W_g.weight), ("h0", module.h0)]:
++        assert torch.equal(tensor, torch.zeros_like(tensor)), f"{kind}.{name} is not zero"
++
++
+ @pytest.mark.parametrize("kind", ["cfc", "gated_conv"])
+ def test_both_convs_start_as_the_identity(kind):
+     module = MIXERS[kind]()
+     taps = module.conv[:, 0, :]
+     assert torch.equal(taps[:, -1], torch.ones(24))
+     assert torch.equal(taps[:, :-1], torch.zeros(24, taps.shape[1] - 1))
+     u = torch.randn(2, 7, 24)
+     buffer = torch.zeros(2, taps.shape[1] - 1, 24)
+     torch.testing.assert_close(causal_depthwise_conv(u, module.conv, buffer)[0], u)
+ 
+
+## Full commit messages
+44fb953
+model: the CfC and the LRU share one definition of decay, gate and readout
+
+A1 reads CfC minus LRU as what the short conv is worth (M1 design 4.2),
+which holds only if both arms start from the same decay, gate and
+readout. They had two copies of the six shared parameters, their init
+and decay, and the tests pinned some of it in one arm only. GatedScanBase
+(cfc.py) now owns them once: CfC adds the conv, the LRU adds its
+forward, neither subclasses the other. Names, state_dict keys, seeded
+init and outputs are unchanged; a new test pins W_f, W_g and h0 at zero
+on both arms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

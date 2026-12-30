@@ -1,0 +1,324 @@
+# Review package: 56a7b2d..HEAD
+
+## Commits
+7a071e5 local: the queue, and run names global across chain, Vast and local
+
+## Files changed
+ configs/local/runs.yaml   | 15 ++++++++
+ deluge/local/__init__.py  | 13 +++++++
+ deluge/local/queue.py     | 95 +++++++++++++++++++++++++++++++++++++++++++++++
+ deluge/vast/tick.py       | 17 ++++++++-
+ tests/test_local_queue.py | 77 ++++++++++++++++++++++++++++++++++++++
+ tests/test_vast_tick.py   | 11 ++++++
+ 6 files changed, 226 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/configs/local/runs.yaml b/configs/local/runs.yaml
+new file mode 100644
+index 0000000..9151e3e
+--- /dev/null
++++ b/configs/local/runs.yaml
+@@ -0,0 +1,15 @@
++# The local queue: runs on the owner's own GPU, one at a time, by the runner in
++# deluge/local/. A name already done or live in any system (this queue, the
++# Vast queue or the Kaggle chain's) is never run again -- rename to rerun.
++#
++#   name:        [a-z0-9-], lowercase letters, digits and single hyphens
++#   model/train: config paths from the repo root
++#   model_impl:  factory, default deluge.model:build
++#   data:        <owner>/<repo>:train.bin (a Hugging Face dataset repo; the
++#                runner always trains on its train.bin). Never `synthetic`:
++#                a local run needs a held-out set to finish
++#   gpu:         the GPU model the run is pinned to, e.g. "RTX 5070 Ti"
++#   micro_batch: sequences per forward pass; must divide 64 (global batch
++#                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
++#   export:      true | false: whether the run is exported once it is done
++runs: []
+diff --git a/deluge/local/__init__.py b/deluge/local/__init__.py
+new file mode 100644
+index 0000000..8ff9902
+--- /dev/null
++++ b/deluge/local/__init__.py
+@@ -0,0 +1,13 @@
++"""The local runner: batch 2 on the owner's own GPU.
++
++Import-light on purpose (no torch, no huggingface_hub): CI imports this package.
++"""
++
++from pathlib import Path
++
++STATE = Path(".github/local/state.json")
++QUEUE = Path("configs/local/runs.yaml")
++CHAIN_STATE = Path(".github/chain/state.json")
++VAST_STATE = Path(".github/vast/state.json")
++# clone/, venv/, data/, runs/<name>/ and worktrees/<name>/ live here.
++DEFAULT_HOME = Path.home() / ".local/share/deluge-local"
+diff --git a/deluge/local/queue.py b/deluge/local/queue.py
+new file mode 100644
+index 0000000..003aebb
+--- /dev/null
++++ b/deluge/local/queue.py
+@@ -0,0 +1,95 @@
++"""The local queue, configs/local/runs.yaml: runs on the owner's own GPU.
++
++Checked as hard as the Vast queue: a bad entry should fail the suite, not an
++unattended night. The checks are file-local; an entry's train config is not
++loaded here.
++"""
++
++import json
++from pathlib import Path
++from typing import Any, Dict, List, Set, Union
++
++import yaml
++
++from ..chain.queue import DATA_RE, MAX_NAME, NAME_RE
++from ..config import ConfigError
++from ..vast.queue import BATCH_SEQUENCES, DATA_FILE
++
++REQUIRED = ("name", "model", "train", "data", "gpu", "micro_batch", "export")
++DEFAULTS = {"model_impl": "deluge.model:build"}
++
++
++def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
++    raw = yaml.safe_load(Path(path).read_text()) or {}
++    runs = raw.get("runs") or []
++    if not isinstance(runs, list):
++        raise ConfigError(f"{path}: `runs` must be a list")
++
++    seen, queue = set(), []
++    for index, entry in enumerate(runs):
++        where = f"{path}: runs[{index}]"
++        if not isinstance(entry, dict):
++            raise ConfigError(f"{where} must be a mapping")
++        missing = [key for key in REQUIRED if key not in entry]
++        if missing:
++            raise ConfigError(f"{where} is missing {', '.join(missing)}")
++        unknown = sorted(set(entry) - set(REQUIRED) - set(DEFAULTS))
++        if unknown:
++            raise ConfigError(f"{where} has unknown field(s) {', '.join(unknown)}")
++
++        name = entry["name"]
++        if not isinstance(name, str) or not NAME_RE.match(name):
++            raise ConfigError(
++                f"{where}: name {name!r} must be lowercase letters, digits and "
++                f"single hyphens")
++        if len(name) > MAX_NAME:
++            raise ConfigError(f"{where}: name {name!r} is over {MAX_NAME} characters")
++        if name in seen:
++            raise ConfigError(f"{where}: name {name!r} appears more than once")
++        seen.add(name)
++        data = entry["data"]
++        if data == "synthetic":
++            raise ConfigError(
++                f"{where}: data `synthetic` has no held-out set, so a local run "
++                f"could never finish; use `<owner>/<repo>:{DATA_FILE}`")
++        if not (isinstance(data, str) and DATA_RE.match(data)):
++            raise ConfigError(f"{where}: data {data!r} must be `<owner>/<repo>:{DATA_FILE}`")
++        if data.split(":", 1)[1] != DATA_FILE:
++            raise ConfigError(
++                f"{where}: data {data!r} must name {DATA_FILE}: the runner always "
++                f"trains on {DATA_FILE}, so any other file would be ignored")
++        gpu = entry["gpu"]
++        if not isinstance(gpu, str) or not gpu.strip():
++            raise ConfigError(f"{where}: gpu {gpu!r} must be a non-empty string")
++        micro = entry["micro_batch"]
++        if (not isinstance(micro, int) or isinstance(micro, bool) or micro < 1
++                or BATCH_SEQUENCES % micro):
++            raise ConfigError(
++                f"{where}: micro_batch {micro!r} must be a positive integer "
++                f"dividing {BATCH_SEQUENCES}")
++        if not isinstance(entry["export"], bool):
++            raise ConfigError(f"{where}: export must be true or false, got "
++                              f"{entry['export']!r}")
++        queue.append({**DEFAULTS, **entry})
++    return queue
++
++
++def _read(path: Path) -> dict:
++    path = Path(path)
++    return json.loads(path.read_text()) if path.exists() else {}
++
++
++def taken_names(chain_state: Path, vast_state: Path) -> Set[str]:
++    """Every name done or live in the chain or Vast: never run locally.
++
++    A missing file reads as none.
++    """
++    names: Set[str] = set()
++    chain = _read(chain_state)
++    names.update(record["name"] for record in chain.get("done") or [])
++    if chain.get("run"):
++        names.add(chain["run"]["name"])
++    vast = _read(vast_state)
++    names.update(record["name"] for record in vast.get("done") or [])
++    names.update((vast.get("runs") or {}).keys())
++    return names
+diff --git a/deluge/vast/tick.py b/deluge/vast/tick.py
+index bb3d49d..703f3f2 100644
+--- a/deluge/vast/tick.py
++++ b/deluge/vast/tick.py
+@@ -28,39 +28,52 @@ from ..chain.step import MAX_API_ERRORS
+ from .api import Offer, VastCLI
+ from .bootstrap import ENTRYPOINT, encode_spec, render_bootstrap
+ from .queue import load_config, load_queue
+ from .scratch import Scratch
+ from .step import COMMANDS, Destroy, Fail, Launch, _iso, affordable, decide
+ 
+ STATE = Path(".github/vast/state.json")
+ QUEUE = Path("configs/vast/runs.yaml")
+ CONFIG = Path("configs/vast/vast.yaml")
+ CHAIN_STATE = Path(".github/chain/state.json")
++LOCAL_STATE = Path(".github/local/state.json")
+ # `destroy` prints nothing either way (Task 0, V3): the list says when it is done.
+ CONFIRM_LISTINGS = 3
+ CONFIRM_WAIT_SECONDS = 20
+ # The trainer stops this long before the bootstrap's hard limit, to save and upload.
+ DEADLINE_MARGIN_MINUTES = 20
+ # Every value of these is redacted from what the tick prints and commits (Ruling 35):
+ # the repo, its commit messages and its workflow logs are public.
+ SECRETS = ("HF_HOST_TOKEN", "HF_DATA_TOKEN", "HF_TOKEN", "VAST_API_KEY")
+ # A run with no allowed offer for this long is reported, once per wait (Ruling 34):
+ # a typo in `gpu` matches nothing and would otherwise wait in silence.
+ MAX_OFFER_WAIT_HOURS = 6
+ 
+ 
+-def taken_names(chain_state_path: Path) -> Set[str]:
+-    """Every name done in the Kaggle chain, or live there: never launched here."""
++def taken_names(chain_state_path: Path,
++                local_state_path: Path = LOCAL_STATE) -> Set[str]:
++    """Every name done or live in the Kaggle chain or the local runner: never launched here.
++
++    The local runner's live run, its pending hand-offs and its done runs all count;
++    a missing local state file adds nothing.
++    """
+     chain = json.loads(Path(chain_state_path).read_text())
+     names = {record["name"] for record in chain["done"]}
+     if chain["run"] is not None:
+         names.add(chain["run"]["name"])
++    local_path = Path(local_state_path)
++    if local_path.exists():
++        local = json.loads(local_path.read_text())
++        names.update(record["name"] for record in local.get("done") or [])
++        names.update(record["name"] for record in local.get("pending") or [])
++        if local.get("run"):
++            names.add(local["run"]["name"])
+     return names
+ 
+ 
+ def api_error(state: dict, reason: str) -> Tuple[dict, Optional[Fail]]:
+     """A read failed. Change nothing else; fail once at the threshold.
+ 
+     As deluge.chain.step.api_error, with a missing count read as 0.
+     """
+     s = copy.deepcopy(state)
+     s["api_errors"] = s.get("api_errors", 0) + 1
+diff --git a/tests/test_local_queue.py b/tests/test_local_queue.py
+new file mode 100644
+index 0000000..cd458dc
+--- /dev/null
++++ b/tests/test_local_queue.py
+@@ -0,0 +1,77 @@
++"""The local queue: a typo here should fail the suite, not a night of training."""
++
++import json
++from pathlib import Path
++
++import pytest
++import yaml
++
++from deluge.config import ConfigError, load_model_config
++from deluge.local import QUEUE
++from deluge.local.queue import load_queue, taken_names
++from deluge.train.config import load_train_config
++
++ROOT = Path(__file__).resolve().parents[1]
++
++ENTRY = {
++    "name": "m1-a0-cfc-s3",
++    "model": "configs/ablations/A0_scan_only.yaml",
++    "train": "configs/train/screen.yaml",
++    "data": "HeyLain/deluge-long4k:train.bin",
++    "gpu": "RTX 5070 Ti",
++    "micro_batch": 2,
++    "export": True,
++}
++
++
++def write_queue(tmp_path, entries):
++    path = tmp_path / "runs.yaml"
++    path.write_text(yaml.safe_dump({"runs": entries}))
++    return path
++
++
++def test_a_valid_entry_is_filled_in(tmp_path):
++    (entry,) = load_queue(write_queue(tmp_path, [ENTRY]))
++    assert entry["model_impl"] == "deluge.model:build"
++    assert entry["name"] == "m1-a0-cfc-s3"
++
++
++def without(key):
++    return {k: v for k, v in ENTRY.items() if k != key}
++
++
++@pytest.mark.parametrize("entries", [
++    [without("gpu")],
++    [{**ENTRY, "hours": 4}],
++    [{**ENTRY, "name": "Bad_Name"}],
++    [ENTRY, {**ENTRY}],
++    [ENTRY, {**ENTRY, "name": "other"}, {**ENTRY, "name": "other"}],
++    [{**ENTRY, "data": "synthetic"}],
++    [{**ENTRY, "data": "HeyLain/deluge-long4k:val.bin"}],
++    [{**ENTRY, "gpu": ""}],
++    [{**ENTRY, "micro_batch": 3}],
++    [{**ENTRY, "export": "yes"}],
++])
++def test_rejects_bad_entries(tmp_path, entries):
++    with pytest.raises(ConfigError, match=r"runs\[\d+\]"):
++        load_queue(write_queue(tmp_path, entries))
++
++
++def test_duplicate_names_name_the_second_entry(tmp_path):
++    with pytest.raises(ConfigError, match=r"runs\[1\]"):
++        load_queue(write_queue(tmp_path, [ENTRY, ENTRY]))
++
++
++def test_taken_names_reads_done_and_live(tmp_path):
++    chain = tmp_path / "chain.json"
++    vast = tmp_path / "vast.json"
++    chain.write_text(json.dumps({"run": {"name": "c"}, "done": [{"name": "d"}]}))
++    vast.write_text(json.dumps({"runs": {"v": {}}, "done": [{"name": "w"}]}))
++    assert taken_names(chain, vast) == {"c", "d", "v", "w"}
++    assert taken_names(tmp_path / "no-chain", tmp_path / "no-vast") == set()
++
++
++def test_shipped_files_load():
++    for run in load_queue(ROOT / QUEUE):
++        load_model_config(ROOT / run["model"])
++        load_train_config(ROOT / run["train"])
+diff --git a/tests/test_vast_tick.py b/tests/test_vast_tick.py
+index 1e679b7..c12d785 100644
+--- a/tests/test_vast_tick.py
++++ b/tests/test_vast_tick.py
+@@ -676,10 +676,21 @@ def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatc
+ @pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN",
+                                      "HF_DATA_TOKEN"])
+ def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, missing):
+     for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN", "HF_DATA_TOKEN"):
+         monkeypatch.setenv(var, REPO if var == "GITHUB_REPOSITORY" else TOKEN)
+     monkeypatch.delenv(missing)
+     with pytest.raises(SystemExit):
+         tick_module.main(["--state", str(files[0])])
+     err = capsys.readouterr().err
+     assert missing in err and TOKEN not in err
++
++
++def test_taken_names_includes_local_runs(tmp_path):
++    chain = tmp_path / "chain.json"
++    chain.write_text(json.dumps({"run": {"name": "c1"}, "done": [{"name": "c2"}]}))
++    missing = tmp_path / "no-local.json"
++    assert tick_module.taken_names(chain, missing) == {"c1", "c2"}
++    local = tmp_path / "local.json"
++    local.write_text(json.dumps({"run": {"name": "l1"}, "pending": [{"name": "l2"}],
++                                 "done": [{"name": "l3"}]}))
++    assert tick_module.taken_names(chain, local) == {"c1", "c2", "l1", "l2", "l3"}

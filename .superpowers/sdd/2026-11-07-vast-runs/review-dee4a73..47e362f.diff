@@ -1,0 +1,798 @@
+# Review package: dee4a73..47e362f
+
+## Commits
+47e362f docs: the plan names both instance tokens wherever it named one
+dfac7bc vast: an instance gets two tokens, one for the bucket and one that only reads the dataset
+
+## Files changed
+ .github/workflows/vast.yml                     |  4 ++-
+ deluge/vast/bootstrap.py                       |  5 +--
+ deluge/vast/host.py                            |  7 +++--
+ deluge/vast/tick.py                            | 26 ++++++++++------
+ docs/superpowers/plans/2026-11-07-vast-runs.md | 43 ++++++++++++++------------
+ docs/vast.md                                   | 35 ++++++++++++++-------
+ tests/test_vast_host.py                        | 17 +++++++++-
+ tests/test_vast_tick.py                        | 33 +++++++++++++-------
+ tests/test_vast_workflow.py                    |  2 +-
+ 9 files changed, 113 insertions(+), 59 deletions(-)
+
+## Diff
+diff --git a/.github/workflows/vast.yml b/.github/workflows/vast.yml
+index e27e953..ccbcb73 100644
+--- a/.github/workflows/vast.yml
++++ b/.github/workflows/vast.yml
+@@ -45,25 +45,27 @@ jobs:
+         with:
+           python-version: "3.12"
+       # Pinned: deluge/vast/api.py parses this vastai's output (docs/vast-spike.md),
+       # and deluge/vast/scratch.py calls this huggingface_hub's bucket API.
+       - run: pip install -e . "vastai==1.12.0" "huggingface_hub==1.33.0"
+       - id: tick
+         name: Tick
+         # The secrets are env values only, never on a command line: the vastai CLI
+         # reads its key from the environment. The key is the restricted one
+         # (instance_read, instance_write, user_read, misc). HF_TOKEN reads the
+-        # scratch bucket; HF_HOST_TOKEN is what instances get.
++        # scratch bucket; HF_HOST_TOKEN (bucket read/write) and HF_DATA_TOKEN
++        # (dataset read-only) are the two tokens instances get.
+         env:
+           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+           HF_HOST_TOKEN: ${{ secrets.HF_HOST_TOKEN }}
++          HF_DATA_TOKEN: ${{ secrets.HF_DATA_TOKEN }}
+           COMMAND: ${{ inputs.command || 'tick' }}
+         run: |
+           set +e
+           python -m deluge.vast.tick --command "$COMMAND" \
+             --commit "$(git rev-parse HEAD)" --message-file "$RUNNER_TEMP/message"
+           echo "code=$?" >> "$GITHUB_OUTPUT"
+       # Commit even when the tick failed: a halt is recorded before it emails.
+       - name: Commit state
+         if: always()
+         run: |
+diff --git a/deluge/vast/bootstrap.py b/deluge/vast/bootstrap.py
+index db8bb8e..64423dd 100644
+--- a/deluge/vast/bootstrap.py
++++ b/deluge/vast/bootstrap.py
+@@ -1,30 +1,31 @@
+ """What a Vast instance runs: a fixed entrypoint, the bootstrap script, and the run spec.
+ 
+ The tick creates each instance in args mode with `bash -c ENTRYPOINT` and the
+-env `{DELUGE_BOOT_B64, DELUGE_RUN_B64, HF_TOKEN}`. ENTRYPOINT decodes
++env `{DELUGE_BOOT_B64, DELUGE_RUN_B64, HF_TOKEN, HF_DATA_TOKEN}`. ENTRYPOINT decodes
+ DELUGE_BOOT_B64 (render_bootstrap's script) and execs it as PID 1. The script
+ installs the repo at the pinned commit and runs `python3 -m deluge.vast.host`,
+ which decodes DELUGE_RUN_B64 (encode_spec's). Every Vast behaviour the script
+ relies on was observed in Task 0 (docs/vast-spike.md):
+ 
+ - The image has bash, timeout, tar, base64 and python3, and no git, curl or
+   wget (V1). The repo comes as a GitHub tarball, installed past PEP 668 (V6).
+ - Every exit destroys the instance from an EXIT trap set before anything else
+   (V5). Never a stop, which keeps billing disk.
+ - Vast restarts an exited container (V11). A start that finds the marker is a
+   restart: it does no work and goes straight to the destroy.
+ - A stop's SIGTERM reaches PID 1 (V13), and bash runs a trap only once its
+   foreground child returns (V5), so the work runs in the background.
+ 
+ Nothing here prints a secret: no `set -x`, and no listing of the environment.
+-HF_TOKEN is its own env var and is never in the spec.
++HF_TOKEN (the bucket) and HF_DATA_TOKEN (the dataset, read-only) are their own
++env vars and are never in the spec.
+ """
+ 
+ import base64
+ import json
+ import re
+ import shlex
+ 
+ ENTRYPOINT = ('printf %s "$DELUGE_BOOT_B64" | base64 -d > /tmp/deluge-boot.sh '
+               '&& exec bash /tmp/deluge-boot.sh')
+ 
+diff --git a/deluge/vast/host.py b/deluge/vast/host.py
+index 4042a09..8602aee 100644
+--- a/deluge/vast/host.py
++++ b/deluge/vast/host.py
+@@ -83,22 +83,25 @@ def cuda_device_names() -> List[str]:
+         return []
+     return [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+ 
+ 
+ def gpu_matches(name: str, gpu: str) -> bool:
+     """torch's `NVIDIA GeForce RTX 5070 Ti` is Vast's `RTX 5070 Ti`, not `RTX 5070`."""
+     return name == gpu or name.endswith(" " + gpu)
+ 
+ 
+ def hf_download(repo: str, filename: str, dest: Path) -> None:
+-    from huggingface_hub import hf_hub_download   # reads HF_TOKEN from the environment
+-    hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest)
++    from huggingface_hub import hf_hub_download
++    # The read-only dataset token, never HF_TOKEN (the bucket's, which can write).
++    # A KeyError, before any download, if it is missing.
++    hf_hub_download(repo_id=repo, repo_type="dataset", filename=filename, local_dir=dest,
++                    token=os.environ["HF_DATA_TOKEN"])
+ 
+ 
+ def sha256(path: Path) -> str:
+     digest = hashlib.sha256()
+     with open(path, "rb") as handle:
+         for block in iter(lambda: handle.read(1 << 20), b""):
+             digest.update(block)
+     return digest.hexdigest()
+ 
+ 
+diff --git a/deluge/vast/tick.py b/deluge/vast/tick.py
+index 34e2805..bb3d49d 100644
+--- a/deluge/vast/tick.py
++++ b/deluge/vast/tick.py
+@@ -35,21 +35,21 @@ STATE = Path(".github/vast/state.json")
+ QUEUE = Path("configs/vast/runs.yaml")
+ CONFIG = Path("configs/vast/vast.yaml")
+ CHAIN_STATE = Path(".github/chain/state.json")
+ # `destroy` prints nothing either way (Task 0, V3): the list says when it is done.
+ CONFIRM_LISTINGS = 3
+ CONFIRM_WAIT_SECONDS = 20
+ # The trainer stops this long before the bootstrap's hard limit, to save and upload.
+ DEADLINE_MARGIN_MINUTES = 20
+ # Every value of these is redacted from what the tick prints and commits (Ruling 35):
+ # the repo, its commit messages and its workflow logs are public.
+-SECRETS = ("HF_HOST_TOKEN", "HF_TOKEN", "VAST_API_KEY")
++SECRETS = ("HF_HOST_TOKEN", "HF_DATA_TOKEN", "HF_TOKEN", "VAST_API_KEY")
+ # A run with no allowed offer for this long is reported, once per wait (Ruling 34):
+ # a typo in `gpu` matches nothing and would otherwise wait in silence.
+ MAX_OFFER_WAIT_HOURS = 6
+ 
+ 
+ def taken_names(chain_state_path: Path) -> Set[str]:
+     """Every name done in the Kaggle chain, or live there: never launched here."""
+     chain = json.loads(Path(chain_state_path).read_text())
+     names = {record["name"] for record in chain["done"]}
+     if chain["run"] is not None:
+@@ -65,55 +65,56 @@ def api_error(state: dict, reason: str) -> Tuple[dict, Optional[Fail]]:
+     s = copy.deepcopy(state)
+     s["api_errors"] = s.get("api_errors", 0) + 1
+     if s["api_errors"] == MAX_API_ERRORS:
+         return s, Fail(f"Vast or scratch reads failing for {MAX_API_ERRORS} ticks in a "
+                        f"row: {reason}")
+     return s, None
+ 
+ 
+ def tick(api: VastCLI, scratch: Scratch, state_path: Path, queue_path: Path,
+          chain_state_path: Path, config: dict, now: datetime, command: str,
+-         commit: Optional[str], host_token: str, *, repo: str,
++         commit: Optional[str], host_token: str, *, data_token: str, repo: str,
+          sleep: Callable[[float], None] = time.sleep) -> Tuple[int, Optional[str]]:
+     state_path = Path(state_path)
+     state = json.loads(state_path.read_text())
+-    work = _Tick(api, scratch, config, now, host_token, repo, sleep)
++    work = _Tick(api, scratch, config, now, host_token, data_token, repo, sleep)
+     new = work.run(state, queue_path, chain_state_path, command, commit)
+ 
+     message = None
+     if new != state:
+         state_path.write_text(json.dumps(new, indent=2) + "\n")
+         message = work.redact(describe(state, new, work.launched, work.destroyed,
+                                        work.fails))
+     for fail in work.fails:
+         work.say(f"[vast] needs attention: {fail.reason}", err=True)
+     return (1 if work.fails else 0), message
+ 
+ 
+ class _Tick:
+     """One tick's I/O, and what it did: the runs launched, the instances destroyed, the Fails."""
+ 
+     def __init__(self, api, scratch, config: dict, now: datetime, host_token: str,
+-                 repo: str, sleep: Callable[[float], None]):
++                 data_token: str, repo: str, sleep: Callable[[float], None]):
+         self.api, self.scratch, self.config, self.now = api, scratch, config, now
+-        self.host_token, self.repo, self.sleep = host_token, repo, sleep
++        self.host_token, self.data_token = host_token, data_token
++        self.repo, self.sleep = repo, sleep
+         self.launched: List[str] = []
+         self.destroyed: List[str] = []
+         self.fails: List[Fail] = []
+ 
+     def redact(self, text: str) -> str:
+-        """Every secret's value as ***: the host token given, and each of SECRETS.
++        """Every secret's value as ***: the two instance tokens given, and each of SECRETS.
+ 
+         Read from the environment at each call, as VastCLI._redact reads its key,
+         so no caller can leave one out. Longest first, in case one holds another.
+         """
+-        values = {self.host_token, *(os.environ.get(var) for var in SECRETS)}
++        values = {self.host_token, self.data_token, *(os.environ.get(var) for var in SECRETS)}
+         for value in sorted(filter(None, values), key=len, reverse=True):
+             text = text.replace(value, "***")
+         return text
+ 
+     def say(self, text: str, err: bool = False) -> None:
+         """Print one line of the tick's log, redacted."""
+         print(self.redact(text), file=sys.stderr if err else sys.stdout)
+ 
+     def run(self, state: dict, queue_path: Path, chain_state_path: Path, command: str,
+             commit: Optional[str]) -> dict:
+@@ -269,21 +270,23 @@ class _Tick:
+                                f"{waited.total_seconds() / 3600:.1f} h: {why}. It keeps "
+                                f"waiting; this is said once per wait"))
+ 
+     def _create(self, run: dict, offer: Offer) -> None:
+         limit_minutes = round(run["limit_hours"] * 60)
+         spec = self._spec(run, offer, limit_minutes - DEADLINE_MARGIN_MINUTES)
+         try:
+             boot = render_bootstrap(spec, limit_minutes)
+             env = {"DELUGE_BOOT_B64": base64.b64encode(boot.encode()).decode("ascii"),
+                    "DELUGE_RUN_B64": encode_spec(spec),
+-                   "HF_TOKEN": self.host_token}
++                   # HF_TOKEN is huggingface_hub's default auth: the bucket token. The
++                   # host reads the dataset with HF_DATA_TOKEN, passed explicitly.
++                   "HF_TOKEN": self.host_token, "HF_DATA_TOKEN": self.data_token}
+             instance_id = self.api.create(offer.id, self.config["image"],
+                                           self.config["disk_gb"],
+                                           f"{self.config['label']}-{run['name']}", env,
+                                           ENTRYPOINT)
+         except Exception as error:      # noqa: BLE001 - Ruling 21
+             # The run still awaits an instance, so the next tick asks again. One
+             # Vast made anyway is unknown to the state: row 12 destroys it.
+             self.fails.append(Fail(f"{run['name']}: create on offer {offer.id} failed: "
+                                    f"{error}"))
+             return
+@@ -345,29 +348,32 @@ def main(argv=None) -> int:
+     parser.add_argument("--chain-state", type=Path, default=CHAIN_STATE)
+     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA"),
+                         help="the full sha a newly started run is pinned to")
+     parser.add_argument("--message-file", type=Path,
+                         help="written with the commit message when the state changed")
+     args = parser.parse_args(argv)
+ 
+     # Names only: a value is never printed.
+     for var, what in (("GITHUB_REPOSITORY", "set by GitHub Actions"),
+                       ("HF_TOKEN", "a repo secret: reads the scratch bucket"),
+-                      ("HF_HOST_TOKEN", "a repo secret: passed to instances")):
++                      ("HF_HOST_TOKEN", "a repo secret: passed to instances"),
++                      ("HF_DATA_TOKEN", "a repo secret: passed to instances, "
++                                        "reads the dataset")):
+         if not os.environ.get(var):
+             parser.error(f"{var} is not set ({what})")
+     from huggingface_hub import HfApi
+ 
+     config = load_config(args.config)
+     scratch = Scratch(config["scratch_bucket"], HfApi(token=os.environ["HF_TOKEN"]))
+     code, message = tick(VastCLI(), scratch, args.state, args.queue, args.chain_state,
+                          config, datetime.now(timezone.utc), args.command, args.commit,
+-                         os.environ["HF_HOST_TOKEN"], repo=os.environ["GITHUB_REPOSITORY"])
++                         os.environ["HF_HOST_TOKEN"], data_token=os.environ["HF_DATA_TOKEN"],
++                         repo=os.environ["GITHUB_REPOSITORY"])
+     if message:
+         print(message)
+         if args.message_file:
+             args.message_file.write_text(message + "\n")
+     return code
+ 
+ 
+ if __name__ == "__main__":
+     sys.exit(main())
+diff --git a/docs/superpowers/plans/2026-11-07-vast-runs.md b/docs/superpowers/plans/2026-11-07-vast-runs.md
+index a0fe432..e2796f3 100644
+--- a/docs/superpowers/plans/2026-11-07-vast-runs.md
++++ b/docs/superpowers/plans/2026-11-07-vast-runs.md
+@@ -36,24 +36,25 @@ Phase 2, moving runs between platforms, is out of scope.
+   `HeyLain/deluge-runs/<name>/`, and `scripts/m1_verdict.py` reads only these.
+ - **The Kaggle chain's behaviour is unchanged.** `deluge/chain/{step,
+   orchestrate,kaggle,session}.py` decisions, `chain.yml` and
+   `.github/chain/state.json`'s shape all stay as they are. The only addition
+   Kaggle runs see is extra logged fields (Task 1).
+ - **Every instance exit path ends in destroy, never stop.** Vast bills disk on
+   stopped instances, and a zero balance stops instances rather than destroying
+   them. Vast restarts a container after it exits (Task 0, V11); a restarted
+   container does no work and destroys itself.
+ - **No Kaggle key and no Vast account key on any instance.** Instances get
+-  `HF_HOST_TOKEN` (write the scratch bucket `HeyLain/deluge-scratch`, read
+-  `HeyLain/deluge-long4k`) and Vast's own injected `CONTAINER_API_KEY` /
+-  `CONTAINER_ID`. Task 0's V8 showed a fine-grained token can be scoped to one
+-  bucket.
++  two tokens: `HF_HOST_TOKEN` (read and write the scratch bucket
++  `HeyLain/deluge-scratch` only) and `HF_DATA_TOKEN` (read the dataset
++  `HeyLain/deluge-long4k` only; Task 11b), and Vast's own injected
++  `CONTAINER_API_KEY` / `CONTAINER_ID`. Task 0's V8 showed a fine-grained token
++  can be scoped to one bucket.
+ - **On-demand instances only, one GPU per run in phase 1, fp16.**
+   `global_batch_tokens` stays 262,144. `micro_batch` comes from the queue
+   entry (2 on a 5070 Ti) via `deluge.train --micro-batch`.
+ - **Run names are global:** a name in either state file's `done`, or live in
+   either system, is never launched again.
+ - **Worst-case spend guard:** launch only if Σ over live and new runs of
+   `limit_hours × dph` ≤ the Vast balance, where `limit_hours` = 2 × the
+   entry's `hours`.
+ - **Time limits:** the trainer gets `deadline_minutes` = limit − 20 min; the
+   bootstrap's `timeout` hard-kills at the limit.
+@@ -931,21 +932,21 @@ down.
+ 
+ ### Task 7: The tick and its workflow
+ 
+ **Files:**
+ - Create: `deluge/vast/tick.py`, `.github/workflows/vast.yml`,
+   `.github/vast/state.json` (`initial_state()`)
+ - Test: `tests/test_vast_tick.py`, `tests/test_vast_workflow.py`
+ 
+ **Interfaces:**
+ - Consumes: Tasks 2–6.
+-- Produces: `tick(api: VastCLI, scratch: Scratch, state_path, queue_path, chain_state_path, config, now, command, commit, host_token) -> Tuple[int, Optional[str]]`
++- Produces: `tick(api: VastCLI, scratch: Scratch, state_path, queue_path, chain_state_path, config, now, command, commit, host_token, *, data_token) -> Tuple[int, Optional[str]]`
+   (exit code, commit message), and the
+   `python -m deluge.vast.tick --command {tick,resume,halt}` CLI.
+ 
+ **What the tick does:**
+ 1. Load the state. Load the queue, only when there are idle entries, so a
+    typo can't stall live runs.
+ 2. Read `api.balance()`, `api.instances(label)`, and `scratch.session(name)`
+    for **every** live run: a finished or crashed instance can still read
+    `running` (Task 0, V11).
+ 3. Call `decide`, with the balance.
+@@ -958,21 +959,21 @@ down.
+      wait (`wait_reported`), saying whether Vast lists no offers of that GPU
+      at all (a typo in `gpu`?) or how many are over `max_dph` or on excluded
+      machines. A successful `create` clears both;
+    - check `affordable` for all new launches together;
+    - if that fails, launch none and return 1 with `Fail("balance …
+      needed …")`;
+    - otherwise `create` each instance with:
+      - the label `<label>-<name>`, `config.image`, `config.disk_gb` and
+        `bootstrap.ENTRYPOINT`;
+      - env of exactly
+-       `{DELUGE_BOOT_B64: base64(render_bootstrap(spec, limit_hours × 60)), DELUGE_RUN_B64: encode_spec(spec), HF_TOKEN: host_token}`;
++       `{DELUGE_BOOT_B64: base64(render_bootstrap(spec, limit_hours × 60)), DELUGE_RUN_B64: encode_spec(spec), HF_TOKEN: host_token, HF_DATA_TOKEN: data_token}`;
+      - a spec that carries the offer's `machine_id` and
+        `repo` = `$GITHUB_REPOSITORY` (`heylain/Deluge`, public, so the
+        tarball needs no token), with `deadline_minutes` =
+        `limit_hours × 60 − 20`.
+    - Record `instance_id`, `machine_id`, `dph` (the offer's `dph_total`) and
+      `launched_at`. Append
+      `{session, instance_id, offer_id, machine_id, dph, image, launched_at}`
+      to the run's `history`.
+ 5. Run every `Destroy`, then confirm. `destroy` prints nothing either way
+    (Task 0, V3), so list the instances again, up to 3 times, 20 s apart:
+@@ -992,35 +993,37 @@ mirroring the chain.
+   `[tick, resume, halt]`;
+ - concurrency group `vast`, not cancelling in progress;
+ - `contents: write`, with `ref: master` and `fetch-depth: 0`;
+ - install with `pip install -e . "vastai==1.12.0" "huggingface_hub==1.33.0"`;
+ - the secrets:
+   - `VAST_API_KEY`, set only as an `env:` value and never on a command line,
+     since the CLI reads it from the environment. It is a restricted key
+     (`instance_read`, `instance_write`, `user_read`, `misc`; Task 10 says how
+     to make it);
+   - `HF_TOKEN`, which reads `session.json` from the scratch bucket;
+-  - `HF_HOST_TOKEN`, which is passed to instances;
++  - `HF_HOST_TOKEN`, which is passed to instances as `HF_TOKEN` (read and write
++    on the scratch bucket);
++  - `HF_DATA_TOKEN`, which is passed to instances (read on the dataset);
+ - commit only `.github/vast/state.json`, with the chain's pull-rebase retry
+   loop;
+ - fail the job (which emails the user) on a non-zero tick.
+ 
+ - [ ] **Step 1: Failing tests (tick)**, with fakes for the API and scratch:
+   - `test_launches_cheapest_allowed_offer_per_run`
+   - `test_refuses_all_launches_when_unaffordable`
+   - `test_excluded_machine_never_rented`
+   - `test_state_unchanged_means_no_message`
+   - `test_destroy_runs_even_when_launch_fails`
+   - `test_names_live_or_done_in_kaggle_chain_are_taken`
+   - `test_host_token_goes_in_env_not_in_spec`: the create's env keys are
+-    exactly `DELUGE_BOOT_B64`, `DELUGE_RUN_B64` and `HF_TOKEN`. The token is
+-    in neither the decoded spec nor the decoded bootstrap.
++    exactly `DELUGE_BOOT_B64`, `DELUGE_RUN_B64`, `HF_TOKEN` and `HF_DATA_TOKEN`.
++    Neither token is in the decoded spec or the decoded bootstrap.
+   - `test_reads_session_for_every_live_run`, including one whose instance
+     reads `running`.
+   - `test_history_records_each_launch`
+   - `test_unconfirmed_destroy_fails_loudly`
+   - `test_destroy_error_on_vanished_instance_is_fine`
+ - [ ] **Step 2: Failing tests (workflow)**, written the same way as
+   `tests/test_chain_workflow.py`:
+   - `test_triggers_schedule_and_dispatch_only`
+   - `test_never_overlaps`
+   - `test_commits_only_vast_state`
+@@ -1147,23 +1150,24 @@ mirroring the chain.
+ **Files:**
+ - Create: `docs/vast.md`
+ - Modify: `docs/kaggle.md` (one line pointing to `docs/vast.md`, in the
+   budgeting section; the 5070 Ti column is added after batch 1)
+ 
+ `docs/vast.md` contains:
+ 1. **The user's one-time setup:**
+    - the Vast account and credit, and a restricted API key (`instance_read`,
+      `instance_write`, `user_read`, `misc`): `gh secret set VAST_API_KEY`;
+    - running `mirror-data.yml`;
+-   - creating the fine-grained HF token (write the scratch bucket
+-     `HeyLain/deluge-scratch`, read `HeyLain/deluge-long4k`, nothing
+-     account-wide; Task 0's V8): `gh secret set HF_HOST_TOKEN`.
++   - creating two fine-grained HF tokens, nothing account-wide (Task 0's V8;
++     Task 11b): `HF_HOST_TOKEN` (read and write the scratch bucket
++     `HeyLain/deluge-scratch` only) and `HF_DATA_TOKEN` (read
++     `HeyLain/deluge-long4k` only), each with `gh secret set`.
+ 2. **Queueing a batch:** the `runs.yaml` entry fields, `hours` from measured
+    tok/s, and how to compute the worst-case spend the guard will demand.
+ 3. **Watching:** state commits; `gh workflow run vast.yml -f command=tick`.
+ 4. **Stopping everything:** `gh workflow run vast.yml -f command=halt`. The
+    last resort is `vastai destroy instance <id> -y` (without `-y` it destroys
+    nothing), or the Vast console.
+ 5. **What a run costs**, as a table: the measured tok/s per GPU and model,
+    and $/h.
+ 6. **The hardware rule**, linked to the M1 amendment.
+ 
+@@ -1182,28 +1186,29 @@ mirroring the chain.
+ - [ ] **Step 3: Merge.**
+   ```bash
+   git checkout master && git pull --rebase && git merge --no-ff vast && git push
+   ```
+   The user's yes is needed first: pushing turns on the `vast.yml` schedule.
+   It is harmless with an empty queue, and fails loudly without the secrets.
+ - [ ] **Step 4: User setup** (`docs/vast.md` §1):
+   - the user adds `VAST_API_KEY`;
+   - the controller dispatches `mirror-data.yml` and checks its log for the
+     sha matches;
+-  - the user creates `HF_HOST_TOKEN` and saves it to
+-    `~/.config/deluge/hf_host_token` (mode 600), as in Task 0's V8:
+-    - the controller checks its scope with `whoami`, printing the scope and
+-      never the token. It must list the scratch bucket (read, write) and
+-      `HeyLain/deluge-long4k` (read), with nothing account-wide;
++  - the user creates two tokens, `HF_HOST_TOKEN` (the scratch bucket, read and
++    write) and `HF_DATA_TOKEN` (the dataset, read), each saved to
++    `~/.config/deluge/<name in lower case>` (mode 600), as in Task 0's V8:
++    - the controller checks each scope with `whoami`, printing the scope and
++      never the token. Each must list only its one repo with those
++      permissions, with nothing account-wide (Task 11b);
+     - the user then runs
+-      `gh secret set HF_HOST_TOKEN < ~/.config/deluge/hf_host_token` and
+-      deletes the file;
++      `gh secret set <NAME> < ~/.config/deluge/<name in lower case>` for each
++      and deletes the files;
+   - a dispatched `vast.yml` tick with an empty queue must exit 0 and read the
+     balance.
+ 
+ ---
+ 
+ ### Task 11b: Two instance tokens (added 2026-12-03, the user's choice)
+ 
+ Found at Task 11 step 4: the Hub's fine-grained token form applies ONE set of
+ repository permissions to every repo selected, so one token cannot both write
+ the scratch bucket and only read the dataset. A host holding write on
+diff --git a/docs/vast.md b/docs/vast.md
+index e5297c4..31fb889 100644
+--- a/docs/vast.md
++++ b/docs/vast.md
+@@ -37,35 +37,46 @@ only from `master` (a tick dispatched from another branch does nothing), and
+    for the chain and export):
+    ```bash
+    gh workflow run mirror-data.yml
+    gh run watch
+    ```
+    It copies `heylaine/deluge-long4k` to the private dataset
+    `HeyLain/deluge-long4k`, checks sizes and checksums, and creates the
+    private scratch bucket `HeyLain/deluge-scratch`. Dispatch only; the three
+    inputs (`kaggle`, `hf`, `scratch`) have those defaults. Do it before step 4:
+    the Hub's token page can only pick the dataset once it exists.
+-4. **The instances' token, `HF_HOST_TOKEN`.** This is the only secret an
+-   instance receives, so scope it narrowly. On the Hub's token page make a
+-   **fine-grained** token with, under repository permissions:
+-   - `HeyLain/deluge-scratch` (the bucket): read and write;
+-   - `HeyLain/deluge-long4k` (the dataset): read;
+-   - nothing account-wide.
+-
+-   A token scoped like this was refused outside its scope in the spike (V8 in
+-   `docs/vast-spike.md`); a single token holding both a bucket and a dataset
+-   is the one thing the spike did not test, so check the real token before
+-   trusting it: `whoami` should list exactly those two entries and empty
+-   global permissions. Then:
++4. **The instances' two tokens, `HF_HOST_TOKEN` and `HF_DATA_TOKEN`.** These
++   are the only Hugging Face secrets an instance receives, so scope each
++   narrowly. The Hub's token form applies one set of repository permissions to
++   every repo selected, so one token cannot both write the bucket and only
++   read the dataset: a host that could write the dataset repo could replace
++   the training data together with its `checksums.json`. Make two
++   **fine-grained** tokens on the Hub's token page, each with nothing
++   account-wide:
++   - `HF_HOST_TOKEN`: repository permissions on `HeyLain/deluge-scratch` (the
++     bucket) only, read and write. The instance gets it as `HF_TOKEN`, and
++     uploads checkpoints with it;
++   - `HF_DATA_TOKEN`: repository permissions on `HeyLain/deluge-long4k` (the
++     dataset) only, "Read contents of selected repos" and nothing else. The
++     instance downloads the dataset with it, and never falls back to
++     `HF_TOKEN`.
++
++   Check each token before trusting it: `whoami`'s scoped list must hold
++   exactly its one repo with the permissions above (plus the `user` entry with
++   no permissions, which the Hub always lists) and empty global permissions.
++   Print only the scopes, never the token. Then, for each:
+    ```bash
+    gh secret set HF_HOST_TOKEN
++   gh secret set HF_DATA_TOKEN
+    ```
++   (`gh secret set` asks for the value on the terminal, so it is never on a
++   command line.)
+ 5. **Already in place** from the Kaggle side: `HF_TOKEN` (the watcher and the
+    exporter read the scratch bucket with it) and the export setup in
+    `docs/kaggle.md` ("Results and checkpoints").
+ 
+ ## Queueing a batch
+ 
+ Append entries to `configs/vast/runs.yaml` and push to `master`. The next tick
+ (within 30 min; or dispatch one, below) pins each new run to the commit it
+ sees and starts it. Code pushed later affects only later runs. The file's
+ header documents every field:
+diff --git a/tests/test_vast_host.py b/tests/test_vast_host.py
+index 6478b78..557d141 100644
+--- a/tests/test_vast_host.py
++++ b/tests/test_vast_host.py
+@@ -438,17 +438,32 @@ def test_final_upload_waits_for_a_periodic_one(tmp_path, hub, monkeypatch):
+ def test_synthetic_data_skips_the_download(tmp_path, hub):
+     scratch, commands = FakeScratch(), FakeCommands(trains())
+     run_host(tmp_path, make_spec(data="synthetic"), scratch, commands)
+     assert hub.downloads == []
+     data = Path(train_cmd(commands)[train_cmd(commands).index("--data") + 1])
+     assert data.parent == tmp_path / "work" and data.stat().st_size > 0
+     assert scratch.uploads == [["step-000000010.pt", "log.jsonl"], ["session.json"]]
+ 
+ 
+ def test_data_comes_from_the_dataset_repo(tmp_path, monkeypatch):
++    monkeypatch.setenv("HF_DATA_TOKEN", "hf_dataToken")
++    monkeypatch.setenv("HF_TOKEN", "hf_bucketToken")
+     calls = []
+     fake = types.ModuleType("huggingface_hub")
+     fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
+     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+     host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
+     assert calls == [{"repo_id": "HeyLain/deluge-long4k", "repo_type": "dataset",
+-                      "filename": "train.bin", "local_dir": tmp_path}]
++                      "filename": "train.bin", "local_dir": tmp_path,
++                      "token": "hf_dataToken"}]
++
++
++def test_data_never_falls_back_to_the_bucket_token(tmp_path, monkeypatch):
++    calls = []
++    fake = types.ModuleType("huggingface_hub")
++    fake.hf_hub_download = lambda **kwargs: calls.append(kwargs)
++    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
++    monkeypatch.delenv("HF_DATA_TOKEN", raising=False)
++    monkeypatch.setenv("HF_TOKEN", "hf_bucketToken")
++    with pytest.raises(KeyError):
++        host.hf_download("HeyLain/deluge-long4k", "train.bin", tmp_path)
++    assert calls == []
+diff --git a/tests/test_vast_tick.py b/tests/test_vast_tick.py
+index a6e4fe3..1e679b7 100644
+--- a/tests/test_vast_tick.py
++++ b/tests/test_vast_tick.py
+@@ -16,20 +16,21 @@ from deluge.chain.step import initial_state as chain_initial_state
+ from deluge.vast import tick as tick_module
+ from deluge.vast.api import Instance, Offer, VastError
+ from deluge.vast.bootstrap import ENTRYPOINT, decode_spec
+ from deluge.vast.step import initial_state
+ from deluge.vast.tick import tick
+ 
+ NOW = datetime(2026, 12, 2, 12, 7, tzinfo=timezone.utc)
+ COMMIT = "0123456789abcdef0123456789abcdef01234567"
+ REPO = "heylain/Deluge"
+ TOKEN = "hf_hostTokenThatMustNeverLeak0123456789"
++DATA_TOKEN = "hf_dataTokenThatMustNeverLeak9876543210"
+ IMAGE = "pytorch/pytorch@sha256:" + "9" * 64
+ ROOT = Path(__file__).resolve().parents[1]
+ CONFIG = {"label": "deluge", "image": IMAGE, "disk_gb": 40, "max_dph": 0.60,
+           "scratch_bucket": "HeyLain/deluge-scratch", "upload_minutes": 30,
+           "offline_hours": 2, "slack_minutes": 30, "max_wrong_gpu": 3, "low_balance": 1.0}
+ 
+ 
+ def iso(t):
+     return t.isoformat(timespec="seconds")
+ 
+@@ -159,21 +160,21 @@ def write_state(files, *runs, **overrides):
+ 
+ 
+ def read_state(files):
+     return json.loads(files[0].read_text())
+ 
+ 
+ def run_tick(files, vast, scratch=None, command="tick", now=NOW, sleeps=None):
+     state, queue, chain = files
+     sleep = sleeps.append if sleeps is not None else (lambda seconds: None)
+     return tick(vast, scratch or FakeScratch(), state, queue, chain, CONFIG, now, command,
+-                COMMIT, TOKEN, repo=REPO, sleep=sleep)
++                COMMIT, TOKEN, data_token=DATA_TOKEN, repo=REPO, sleep=sleep)
+ 
+ 
+ # ---- launches -------------------------------------------------------------------- #
+ 
+ def test_launches_cheapest_allowed_offer_per_run(files):
+     write_queue(files, entry("a0"), entry("a1"), entry("a2"))
+     vast = FakeVast(offers=[offer(31, 0.70, 3), offer(21, 0.25, 2), offer(11, 0.30, 1)])
+     code, message = run_tick(files, vast)
+     # Cheapest first, one offer per run, and never one over max_dph: a2 waits.
+     assert [c["offer_id"] for c in vast.created] == [21, 11]
+@@ -357,44 +358,48 @@ def test_names_live_or_done_in_kaggle_chain_are_taken(files, capsys):
+     state = read_state(files)
+     assert set(state["runs"]) == {"fresh"}
+     assert sorted(state["refused"]) == ["rehearse-m1", "smoke"]
+ 
+ 
+ def test_host_token_goes_in_env_not_in_spec(files, capsys):
+     write_queue(files, entry("a0"))
+     vast = FakeVast(offers=[offer(21, 0.25, 28078)])
+     _, message = run_tick(files, vast)
+     env = vast.created[0]["env"]
+-    assert set(env) == {"DELUGE_BOOT_B64", "DELUGE_RUN_B64", "HF_TOKEN"}
++    assert set(env) == {"DELUGE_BOOT_B64", "DELUGE_RUN_B64", "HF_TOKEN", "HF_DATA_TOKEN"}
+     assert env["HF_TOKEN"] == TOKEN
++    assert env["HF_DATA_TOKEN"] == DATA_TOKEN
+     spec = decode_spec(env["DELUGE_RUN_B64"])
+     boot = base64.b64decode(env["DELUGE_BOOT_B64"]).decode()
+-    assert TOKEN not in json.dumps(spec) and TOKEN not in boot
++    for token in (TOKEN, DATA_TOKEN):
++        assert token not in json.dumps(spec) and token not in boot
+     run = read_state(files)["runs"]["a0"]
+     assert spec == {
+         "run": {**entry("a0"), "model_impl": "deluge.model:build", "commit": COMMIT,
+                 "run_id": run["run_id"]},
+         "session": 1, "first": True, "repo": REPO,
+         "scratch_bucket": "HeyLain/deluge-scratch", "data_repo": "HeyLain/deluge-long4k",
+         "machine_id": 28078, "upload_minutes": 30, "deadline_minutes": 7.8 * 60 - 20}
+     assert "timeout --kill-after=5m 468m" in boot      # limit_hours x 60
+     out = capsys.readouterr()
+-    assert TOKEN not in out.out + out.err + message + files[0].read_text()
++    for token in (TOKEN, DATA_TOKEN):
++        assert token not in out.out + out.err + message + files[0].read_text()
+ 
+ 
+-def test_host_token_never_printed_from_a_create_error(files, capsys):
++@pytest.mark.parametrize("name, token", [("HF_TOKEN", TOKEN), ("HF_DATA_TOKEN", DATA_TOKEN)])
++def test_host_token_never_printed_from_a_create_error(files, capsys, name, token):
+     write_queue(files, entry("a0"))
+     vast = FakeVast(offers=[offer(21, 0.25, 2)],
+-                    create_error=VastError(f"vastai create instance exited 1: -e HF_TOKEN={TOKEN}"))
++                    create_error=VastError(f"vastai create instance exited 1: -e {name}={token}"))
+     code, message = run_tick(files, vast)
+     out = capsys.readouterr()
+-    assert code == 1 and TOKEN not in out.out + out.err + (message or "")
++    assert code == 1 and token not in out.out + out.err + (message or "")
+ 
+ 
+ def test_synthetic_run_has_no_data_repo(files):
+     write_queue(files, entry("a0", data="synthetic"))
+     vast = FakeVast(offers=[offer(21, 0.25, 2)])
+     run_tick(files, vast)
+     assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["data_repo"] is None
+ 
+ 
+ # ---- observing ------------------------------------------------------------------ #
+@@ -458,21 +463,21 @@ def test_destroy_confirmed_on_a_later_listing(files):
+     stray = Instance(id=999, status="running", label="deluge-zz", machine_id=3, dph=0.4)
+     vast = FakeVast(instances=[stray], keep={999})
+     sleeps = []
+ 
+     def sleep(seconds):
+         sleeps.append(seconds)
+         vast.live.pop(999, None)        # the destroy lands while the tick waits
+ 
+     state, queue, chain = files
+     code, _ = tick(vast, FakeScratch(), state, queue, chain, CONFIG, NOW, "tick", COMMIT,
+-                   TOKEN, repo=REPO, sleep=sleep)
++                   TOKEN, data_token=DATA_TOKEN, repo=REPO, sleep=sleep)
+     assert code == 0 and sleeps == [20] and vast.listings == 3
+ 
+ 
+ def test_destroy_error_on_vanished_instance_is_fine(files, capsys):
+     # The instance destroyed itself between the read and the destroy, so the call
+     # errors; it is absent from the list, and that is what counts.
+     run = live_run("a0", 101)
+     write_state(files, run)
+     vast = FakeVast(instances=[instance_of(run, "running")],
+                     destroy_error=VastError("vastai destroy instance: HTTP 404: no such instance"))
+@@ -546,20 +551,21 @@ VAST_KEY = "vastKeyThatMustNeverLeak0123456789abcdef"
+ @pytest.mark.parametrize("secret, vast_error, scratch_error", [
+     (READER, None, OSError(f"401 Unauthorized for Bearer {READER}")),
+     (VAST_KEY, VastError(f"vastai show user exited 1: bad key {VAST_KEY}"), None),
+ ], ids=["hf_token", "vast_api_key"])
+ def test_read_errors_never_leak_a_secret(files, capsys, monkeypatch, command, secret,
+                                          vast_error, scratch_error):
+     # Ruling 35: the commit message goes to a public repo, and the log is public too.
+     monkeypatch.setenv("HF_TOKEN", READER)
+     monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
+     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
+     run = live_run("a0", 101)
+     write_state(files, run, api_errors=MAX_API_ERRORS - 1)    # this read's Fail is in it
+     vast = FakeVast(instances=[instance_of(run)], read_error=vast_error)
+     code, message = run_tick(files, vast, FakeScratch(error=scratch_error), command=command)
+     out = capsys.readouterr()
+     assert code == 1 and "***" in message and "***" in out.err
+     for text in (out.out, out.err, message, files[0].read_text()):
+         assert secret not in text
+ 
+ 
+@@ -619,56 +625,61 @@ def test_cli_wires_the_environment_into_the_tick(files, tmp_path, monkeypatch, c
+     class FakeHfApi:
+         def __init__(self, token=None):
+             hub_tokens.append(token)
+ 
+     monkeypatch.setattr(tick_module, "VastCLI", lambda: vast)
+     monkeypatch.setattr(huggingface_hub, "HfApi", FakeHfApi)
+     monkeypatch.setattr(tick_module, "Scratch", lambda bucket, api: FakeScratch())
+     monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+     monkeypatch.setenv("HF_TOKEN", "hf_readerToken")
+     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
+     message_file = tmp_path / "message"
+     code = tick_module.main(["--state", str(state), "--queue", str(queue),
+                              "--config", str(config), "--chain-state", str(chain),
+                              "--commit", COMMIT, "--message-file", str(message_file)])
+     assert code == 0 and hub_tokens == ["hf_readerToken"]
+     assert vast.created[0]["env"]["HF_TOKEN"] == TOKEN
++    assert vast.created[0]["env"]["HF_DATA_TOKEN"] == DATA_TOKEN
+     assert decode_spec(vast.created[0]["env"]["DELUGE_RUN_B64"])["repo"] == REPO
+     assert message_file.read_text().startswith("vast: launched a0")
+     out = capsys.readouterr()
+-    assert TOKEN not in out.out + out.err and "hf_readerToken" not in out.out + out.err
++    assert TOKEN not in out.out + out.err and DATA_TOKEN not in out.out + out.err
++    assert "hf_readerToken" not in out.out + out.err
+ 
+ 
+ def test_cli_never_prints_a_secret_from_a_read_error(files, tmp_path, monkeypatch, capsys):
+     huggingface_hub = pytest.importorskip("huggingface_hub")
+     state, queue, chain = files
+     run = live_run("a0", 101)
+     write_state(files, run, api_errors=MAX_API_ERRORS - 1)
+     config = tmp_path / "vast.yaml"
+     config.write_text((ROOT / "configs/vast/vast.yaml").read_text())
+     vast = FakeVast(read_error=VastError(f"bad key {VAST_KEY}, token {READER}"))
+     monkeypatch.setattr(tick_module, "VastCLI", lambda: vast)
+     monkeypatch.setattr(huggingface_hub, "HfApi", lambda token=None: None)
+     monkeypatch.setattr(tick_module, "Scratch", lambda bucket, api: FakeScratch())
+     monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+     monkeypatch.setenv("HF_TOKEN", READER)
+     monkeypatch.setenv("HF_HOST_TOKEN", TOKEN)
++    monkeypatch.setenv("HF_DATA_TOKEN", DATA_TOKEN)
+     monkeypatch.setenv("VAST_API_KEY", VAST_KEY)
+     message_file = tmp_path / "message"
+     code = tick_module.main(["--state", str(state), "--queue", str(queue),
+                              "--config", str(config), "--chain-state", str(chain),
+                              "--commit", COMMIT, "--message-file", str(message_file)])
+     out = capsys.readouterr()
+     assert code == 1 and "***" in message_file.read_text()
+     for text in (out.out, out.err, message_file.read_text()):
+         assert READER not in text and VAST_KEY not in text
+ 
+ 
+-@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"])
++@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN",
++                                     "HF_DATA_TOKEN"])
+ def test_cli_refuses_to_run_without_its_environment(files, monkeypatch, capsys, missing):
+-    for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN"):
++    for var in ("GITHUB_REPOSITORY", "HF_TOKEN", "HF_HOST_TOKEN", "HF_DATA_TOKEN"):
+         monkeypatch.setenv(var, REPO if var == "GITHUB_REPOSITORY" else TOKEN)
+     monkeypatch.delenv(missing)
+     with pytest.raises(SystemExit):
+         tick_module.main(["--state", str(files[0])])
+     err = capsys.readouterr().err
+     assert missing in err and TOKEN not in err
+diff --git a/tests/test_vast_workflow.py b/tests/test_vast_workflow.py
+index f04ee11..854ed1a 100644
+--- a/tests/test_vast_workflow.py
++++ b/tests/test_vast_workflow.py
+@@ -1,19 +1,19 @@
+ """The vast workflow's safety properties, read from the YAML itself."""
+ 
+ import re
+ from pathlib import Path
+ 
+ import yaml
+ 
+ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/vast.yml"
+-SECRETS = {"VAST_API_KEY", "HF_TOKEN", "HF_HOST_TOKEN"}
++SECRETS = {"VAST_API_KEY", "HF_TOKEN", "HF_HOST_TOKEN", "HF_DATA_TOKEN"}
+ 
+ 
+ def load():
+     workflow = yaml.safe_load(WORKFLOW.read_text())
+     # PyYAML reads the bare key `on` as boolean True.
+     return workflow, workflow.get("on", workflow.get(True))
+ 
+ 
+ def steps():
+     return load()[0]["jobs"]["tick"]["steps"]

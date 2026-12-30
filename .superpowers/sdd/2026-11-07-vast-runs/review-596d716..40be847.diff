@@ -1,0 +1,162 @@
+# Review package: 596d716..40be847
+
+## Commits
+40be847 vast: host never re-sends or trusts a missing fetched checkpoint
+
+## Files changed
+ deluge/vast/host.py     | 19 ++++++++++++++++---
+ tests/test_vast_host.py | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 3 deletions(-)
+
+## Diff
+diff --git a/deluge/vast/host.py b/deluge/vast/host.py
+index 02ba305..4042a09 100644
+--- a/deluge/vast/host.py
++++ b/deluge/vast/host.py
+@@ -210,20 +210,21 @@ def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
+     from deluge.chain.step import NO_GPU, NO_HANDOFF
+ 
+     run = spec["run"]
+     name = run["name"]
+     out_dir = work / "runs" / name
+     data_dir = work / "data"
+     record = {"run_id": run["run_id"], "session": spec["session"], "exit_code": 1,
+               "tokens_seen": 0, "checkpoint": False,
+               "vast": {"instance_id": instance_id(), "machine_id": spec["machine_id"]}}
+     uploader = Uploader(scratch, name, out_dir, spec["upload_minutes"] * 60, clock)
++    fetched: Optional[str] = None       # the checkpoint fetched from scratch at resume
+     sigterm = SigtermHandler()
+     previous = signal.signal(signal.SIGTERM, sigterm)
+     try:
+         found = gpus()
+         matching = [n for n in found if gpu_matches(n, run["gpu"])]
+         log(f"GPUs {found}; {len(matching)} of the {run['num_gpus']} needed are {run['gpu']}")
+         if len(matching) < run["num_gpus"]:
+             record["exit_code"] = NO_GPU
+             return NO_GPU
+ 
+@@ -236,42 +237,54 @@ def main(spec: dict, work: Path, scratch, run_cmd: Callable = subprocess.run,
+         out_dir.mkdir(parents=True, exist_ok=True)
+         newest = scratch.newest_checkpoint(name)
+         if newest is None and not spec["first"]:
+             # The run has made progress, and its checkpoint is missing: training
+             # from step 0 would quietly throw that progress away.
+             log(f"session {spec['session']} found no checkpoint in scratch; "
+                 f"refusing to start {name} from scratch")
+             record["exit_code"] = NO_HANDOFF
+             return NO_HANDOFF
+         if newest is not None:
++            fetched = newest
+             scratch.fetch(name, out_dir, rf"^({re.escape(newest)}|{re.escape(LOG)})$")
++            if not (out_dir / newest).exists():
++                # Scratch.fetch skips a file gone from its fresh listing: the same
++                # refusal as finding no checkpoint at all.
++                log(f"{newest} did not arrive from scratch; refusing to start {name} "
++                    f"from scratch")
++                record["exit_code"] = NO_HANDOFF
++                return NO_HANDOFF
+             uploader.uploaded = newest
+         log(f"{run['run_id']} session {spec['session']}, resuming from {newest}")
+ 
+         uploader.start()
+         # Vast runs are GPU runs; session.train_command adds --data-parallel at 2+.
+         cmd = train_command({**run, "accelerator": "gpu"}, data, out_dir,
+                             run["num_gpus"], src)
+         cmd += ["--micro-batch", str(run["micro_batch"]),
+                 "--deadline-minutes", str(spec["deadline_minutes"])]
+         sigterm.raising = False
+         if sigterm.received:
+             raise Terminated("SIGTERM before training")
+         record["exit_code"] = run_cmd(cmd, cwd=str(src)).returncode
+     except Exception:  # noqa: BLE001 - anything at all must still reach session.json
+         traceback.print_exc()
+     finally:
+         sigterm.raising = False
+         uploader.stop()
+-        uploader.send([p for p in (newest_checkpoint(out_dir), out_dir / LOG,
+-                                   out_dir / FINAL_EVAL, data_dir / "provenance.json")
+-                       if p is not None])
++        # Never the checkpoint fetched at resume: scratch has it already, and a copy cut
++        # short by a failed fetch would replace the good one under the same name.
++        checkpoint = newest_checkpoint(out_dir)
++        if checkpoint is not None and checkpoint.name == fetched:
++            checkpoint = None
++        uploader.send([p for p in (checkpoint, out_dir / LOG, out_dir / FINAL_EVAL,
++                                   data_dir / "provenance.json") if p is not None])
+         record["tokens_seen"] = tokens_seen(out_dir / LOG)
+         # Whether scratch holds a checkpoint of this run: fetched, or sent this session.
+         record["checkpoint"] = uploader.uploaded is not None
+         work.mkdir(parents=True, exist_ok=True)
+         (work / SESSION).write_text(json.dumps(record, indent=2) + "\n")
+         log(f"session: {record}")
+         upload(scratch, name, [work / SESSION])
+         signal.signal(signal.SIGTERM, previous)
+     return record["exit_code"]
+ 
+diff --git a/tests/test_vast_host.py b/tests/test_vast_host.py
+index c4feccb..6478b78 100644
+--- a/tests/test_vast_host.py
++++ b/tests/test_vast_host.py
+@@ -201,20 +201,62 @@ def test_resume_fetches_newest_checkpoint_from_scratch(tmp_path, hub):
+ 
+ def test_resumed_session_without_checkpoint_refuses(tmp_path, hub):
+     scratch, commands = FakeScratch(), FakeCommands(trains())
+     assert run_host(tmp_path, make_spec(first=False), scratch, commands) == step.NO_HANDOFF
+     assert scratch.session()["exit_code"] == step.NO_HANDOFF
+     assert scratch.session()["checkpoint"] is False
+     assert commands.calls == []
+     assert scratch.uploads[-1] == ["session.json"]
+ 
+ 
++def test_resume_refuses_when_fetched_checkpoint_missing(tmp_path, hub):
++    # Scratch.fetch lists the bucket again and returns [] for a file no longer
++    # listed; training from step 0 would then overwrite the run's progress.
++    class LosingScratch(FakeScratch):
++        def fetch(self, name, dest, pattern):
++            return []
++
++    scratch = LosingScratch({"step-000000040.pt": b"new"})
++    commands = FakeCommands(trains())
++    assert run_host(tmp_path, make_spec(first=False), scratch, commands) == step.NO_HANDOFF
++    assert commands.calls == []
++    assert scratch.session()["exit_code"] == step.NO_HANDOFF
++    assert scratch.uploads[-1] == ["session.json"]
++    assert not any("step-000000040.pt" in files for files in scratch.uploads)
++
++
++@pytest.mark.parametrize("outcome", ["no new checkpoint", "crash"])
++def test_fetched_checkpoint_is_never_reuploaded(tmp_path, hub, monkeypatch, outcome):
++    # A copy that is partial (an interrupted fetch) must never replace scratch's only
++    # good checkpoint under the same name, from the periodic thread or the final send.
++    monkeypatch.setattr(host, "POLL_SECONDS", 0.01)
++    scratch = FakeScratch({"step-000000040.pt": b"new", "log.jsonl": b"{}\n"})
++    ticks = itertools.count()
++    polled = threading.Event()
++
++    def always_due():
++        tick = next(ticks)
++        if tick >= 2:           # tick 0 is the Uploader's start; tick 2 means poll 1 is done
++            polled.set()
++        return tick * 3600.0
++
++    def train(cmd):
++        assert polled.wait(5), "the upload thread never polled"
++        if outcome == "crash":
++            raise OSError("the trainer could not start")
++        return step.RESUMABLE
++
++    run_host(tmp_path, make_spec(first=False), scratch, FakeCommands(train), clock=always_due)
++    assert scratch.uploads == [["log.jsonl", "provenance.json"], ["session.json"]]
++    assert scratch.session()["checkpoint"] is True
++
++
+ @pytest.mark.parametrize("damage", ["sha256", "size", "tokens", "unlisted"])
+ def test_checksum_mismatch_fails_before_training(tmp_path, hub, damage):
+     sums = json.loads((hub.dir / "checksums.json").read_text())
+     if damage == "sha256":
+         sums["heldout.bin"]["sha256"] = "0" * 64
+     elif damage == "size":
+         sums["train.bin"]["size"] += 2
+     elif damage == "unlisted":
+         del sums["provenance.json"]
+     (hub.dir / "checksums.json").write_text(json.dumps(sums))

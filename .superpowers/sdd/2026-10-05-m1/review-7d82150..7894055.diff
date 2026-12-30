@@ -1,0 +1,183 @@
+# Review package: 7d82150..7894055
+
+## Commits
+7894055 chain: export flag on runs, and side and export in done records
+
+## Files changed
+ configs/chain/runs.yaml   |  3 +++
+ deluge/chain/queue.py     |  7 ++++++-
+ deluge/chain/step.py      |  5 ++++-
+ tests/test_chain_queue.py | 15 +++++++++++++++
+ tests/test_chain_step.py  | 16 ++++++++++++++++
+ 5 files changed, 44 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/configs/chain/runs.yaml b/configs/chain/runs.yaml
+index e385033..5aa0c0f 100644
+--- a/configs/chain/runs.yaml
++++ b/configs/chain/runs.yaml
+@@ -5,11 +5,14 @@
+ #
+ # An entry is snapshotted when its run starts, so editing it afterwards only
+ # matters for runs not yet started. Names are also identities: a name already
+ # in .github/chain/state.json's `done` is never run again -- rename to rerun.
+ #
+ #   name:        [a-z0-9-], becomes the kernels deluge-<name>-a / -b
+ #   model/train: config paths from the repo root
+ #   model_impl:  factory, default deluge.model:build
+ #   accelerator: cpu | gpu (gpu = Kaggle T4)
+ #   data:        synthetic | <owner>/<dataset>:<file>
++#   export:      true | false, default false: once done, export.yml commits the
++#                results to docs/results/runs/<name>/ and uploads the
++#                checkpoint to Hugging Face (docs/kaggle.md, "Results")
+ runs: []
+diff --git a/deluge/chain/queue.py b/deluge/chain/queue.py
+index 7d1762b..fcf7e2e 100644
+--- a/deluge/chain/queue.py
++++ b/deluge/chain/queue.py
+@@ -12,21 +12,23 @@ from typing import Any, Dict, List, Union
+ import yaml
+ 
+ from ..config import ConfigError
+ 
+ NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+ # Kaggle titles are at most 50 characters; the kernel is "deluge-<name>-a".
+ MAX_NAME = 50 - len("deluge-") - len("-a")
+ ACCELERATORS = ("cpu", "gpu")
+ DATA_RE = re.compile(r"^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+:[^\s:]+$")
+ REQUIRED = ("name", "model", "train", "accelerator", "data")
+-DEFAULTS = {"model_impl": "deluge.model:build"}
++# export: whether .github/workflows/export.yml exports the run once it is done
++# (deluge/chain/export.py). Off by default, so the rehearsal history never is.
++DEFAULTS = {"model_impl": "deluge.model:build", "export": False}
+ 
+ 
+ def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
+     raw = yaml.safe_load(Path(path).read_text()) or {}
+     runs = raw.get("runs") or []
+     if not isinstance(runs, list):
+         raise ConfigError(f"{path}: `runs` must be a list")
+ 
+     seen, queue = set(), []
+     for index, entry in enumerate(runs):
+@@ -52,12 +54,15 @@ def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
+         seen.add(name)
+         if entry["accelerator"] not in ACCELERATORS:
+             raise ConfigError(
+                 f"{where}: accelerator {entry['accelerator']!r} must be one of "
+                 f"{', '.join(ACCELERATORS)}")
+         data = entry["data"]
+         if data != "synthetic" and not (isinstance(data, str) and DATA_RE.match(data)):
+             raise ConfigError(
+                 f"{where}: data {data!r} must be `synthetic` or "
+                 f"`<owner>/<dataset>:<file>`")
++        if not isinstance(entry.get("export", False), bool):
++            raise ConfigError(f"{where}: export must be true or false, got "
++                              f"{entry['export']!r}")
+         queue.append({**DEFAULTS, **entry})
+     return queue
+diff --git a/deluge/chain/step.py b/deluge/chain/step.py
+index 3a36d65..1dbd3e8 100644
+--- a/deluge/chain/step.py
++++ b/deluge/chain/step.py
+@@ -97,23 +97,26 @@ def _failed(s: State, next_side: str, now: datetime, why: str) -> Tuple[State, A
+     s["crash_streak"] += 1
+     if s["crash_streak"] >= MAX_CRASHES:
+         s.update(status="halted", next_side=next_side)
+         return s, Fail(f"{s['run']['name']}: {why} -- {s['crash_streak']} failures "
+                        f"in a row without progress. Fix it, then run the chain "
+                        f"workflow with command=resume (or skip).")
+     return _push(s, next_side, now)
+ 
+ 
+ def _record(s: State, now: datetime, skipped: bool = False) -> Dict[str, Any]:
++    # side and export are what deluge/chain/export.py needs: which kernel ran
++    # the last session (its output holds the results), and whether to export.
+     record = {"name": s["run"]["name"], "run_id": s["run"]["run_id"],
+               "commit": s["run"]["commit"], "sessions": s["session"],
+-              "finished": _iso(now)}
++              "finished": _iso(now), "side": s["side"],
++              "export": bool(s["run"].get("export", False))}
+     if skipped:
+         record["skipped"] = True
+     return record
+ 
+ 
+ def _idle(s: State) -> State:
+     done = s["done"]
+     s.clear()
+     s.update(initial_state(), done=done)
+     return s
+diff --git a/tests/test_chain_queue.py b/tests/test_chain_queue.py
+index 47db49a..c6bf2ed 100644
+--- a/tests/test_chain_queue.py
++++ b/tests/test_chain_queue.py
+@@ -90,10 +90,25 @@ def test_smoke_model_trains_and_the_crashing_arm_crashes(monkeypatch):
+     from deluge.train import smoke
+     monkeypatch.setattr(smoke, "SECONDS_PER_STEP", 0.0)
+     cfg = load_model_config(ROOT / "configs/model/screen.yaml")
+     model = smoke.build(cfg)
+     x = torch.randint(0, cfg.vocab_size, (2, 8))
+     loss = model(x, x)
+     loss.backward()
+     assert loss.ndim == 0 and model.head.weight.grad is not None
+     with pytest.raises(RuntimeError, match="deliberate"):
+         smoke.build_crashing(cfg)
++
++
++def test_export_defaults_to_off(tmp_path):
++    [run] = load_queue(write(tmp_path, GOOD))
++    assert run["export"] is False
++
++
++def test_export_may_be_switched_on(tmp_path):
++    [run] = load_queue(write(tmp_path, GOOD + "    export: true\n"))
++    assert run["export"] is True
++
++
++def test_rejects_an_export_that_is_not_a_boolean(tmp_path):
++    with pytest.raises(ConfigError, match="export must be true or false"):
++        load_queue(write(tmp_path, GOOD + "    export: yes please\n"))
+diff --git a/tests/test_chain_step.py b/tests/test_chain_step.py
+index a6b7ee1..4bd43b1 100644
+--- a/tests/test_chain_step.py
++++ b/tests/test_chain_step.py
+@@ -300,10 +300,26 @@ def test_a_crash_before_the_first_checkpoint_does_not_hand_off():
+     state, action = step(start, [RUN], report(start, 1, 0, checkpoint=False), NOW)
+     assert action == Push(side="b", first=True)
+     assert state["handed_off"] is False and state["crash_streak"] == 1
+ 
+ 
+ def test_a_session_json_without_the_checkpoint_field_still_hands_off():
+     # Runs pinned to a commit from before the field existed must keep resuming.
+     start = running(side="a", session=1, handed_off=False)
+     state, action = step(start, [RUN], report(start, 2, 100), NOW)
+     assert action == Push(side="b", first=False) and state["handed_off"] is True
++
++
++# ---- what the exporter reads (M1 design 9) ---------------------------------- #
++
++def test_the_done_record_names_the_last_side_and_the_export_flag():
++    start = running(side="b", session=3, handed_off=True)
++    start["run"]["export"] = True
++    state, _ = step(start, [RUN], report(start, 0, 1000), NOW)
++    [done] = state["done"]
++    assert done["side"] == "b" and done["export"] is True
++
++
++def test_a_run_from_before_the_export_field_is_not_exported():
++    start = running()                    # RUN has no "export" key
++    state, _ = step(start, [RUN], report(start, 0, 1000), NOW)
++    assert state["done"][0]["export"] is False
+
+## Full commit messages
+7894055
+chain: export flag on runs, and side and export in done records
+
+What the exporter needs: which kernel ran a run's last session, and
+whether to export the run at all. Off by default, so the rehearsal
+history is never exported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

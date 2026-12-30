@@ -1,0 +1,120 @@
+# Review package: c262f81..HEAD
+
+## Commits
+40865ce local: one taken-name alert per name
+
+## Files changed
+ deluge/local/step.py     | 19 +++++++++++++------
+ tests/test_local_step.py | 13 +++++++++++++
+ 2 files changed, 26 insertions(+), 6 deletions(-)
+
+## Diff
+diff --git a/deluge/local/step.py b/deluge/local/step.py
+index 20aba81..1853b7b 100644
+--- a/deluge/local/step.py
++++ b/deluge/local/step.py
+@@ -30,21 +30,21 @@ class Session:
+     stop_requested: bool
+     started: datetime
+ 
+ 
+ def _iso(t: datetime) -> str:
+     return t.isoformat(timespec="seconds")
+ 
+ 
+ def initial_state() -> State:
+     return {"status": "idle", "updated": None, "run": None, "pending": [],
+-            "alert": None, "restarts": [], "done": []}
++            "alert": None, "restarts": [], "done": [], "skipped": []}
+ 
+ 
+ def _next(state: State, now: datetime) -> State:
+     new = copy.deepcopy(state)
+     new["updated"] = _iso(now)
+     return new
+ 
+ 
+ def _alert(state: State, message: str, now: datetime) -> None:
+     state["alert"] = {"message": message, "time": _iso(now)}
+@@ -68,31 +68,38 @@ def done_record(run: Dict[str, Any], now: datetime, failed: bool) -> Dict[str, A
+     return record
+ 
+ 
+ def pick(state: State, queue, taken: Set[str], now: datetime
+          ) -> Tuple[State, Optional[Dict[str, Any]]]:
+     """The first queue entry not done, pending, live or taken; alerts once per taken name."""
+     new = _next(state, now)
+     mine = {r["name"] for r in new["done"] + new["pending"]}
+     if new["run"]:
+         mine.add(new["run"]["name"])
++    fresh = []
++    chosen = None
+     for entry in queue:
+         name = entry["name"]
+         if name in mine:
+             continue
+         if name in taken:
+-            message = f"{name}: name already used by the Kaggle chain or Vast; rename it"
+-            if not (new["alert"] and new["alert"]["message"] == message):
+-                _alert(new, message, now)
++            # One alert per name, ever (R15): `skipped` remembers who was told.
++            if name not in new["skipped"]:
++                new["skipped"].append(name)
++                fresh.append(f"{name}: name already used by the Kaggle chain "
++                             f"or Vast; rename it")
+             continue
+-        return new, entry
+-    return new, None
++        chosen = entry
++        break
++    if fresh:
++        _alert(new, "; ".join(fresh), now)
++    return new, chosen
+ 
+ 
+ def start(state: State, entry: Dict[str, Any], commit: str, now: datetime) -> State:
+     new = _next(state, now)
+     name = entry["name"]
+     new["run"] = {"name": name, "run_id": f"{name}@{_iso(now)}", "commit": commit,
+                   "entry": copy.deepcopy(entry), "sessions": 0, "crash_streak": 0,
+                   "tokens_seen": 0, "history": []}
+     new["status"] = "running"
+     return new
+diff --git a/tests/test_local_step.py b/tests/test_local_step.py
+index cfa5dc5..12c1e76 100644
+--- a/tests/test_local_step.py
++++ b/tests/test_local_step.py
+@@ -45,20 +45,33 @@ def test_pick_skips_done_pending_live_and_taken():
+ 
+ 
+ def test_a_taken_name_alerts_once():
+     s, _ = step.pick(initial_state(), [entry("t")], {"t"}, T0)
+     first = s["alert"]
+     s2, picked = step.pick(s, [entry("t")], {"t"}, at(1))
+     assert picked is None
+     assert s2["alert"] == first
+ 
+ 
++def test_two_taken_names_alert_once_each_and_never_again():
++    queue = [entry("a"), entry("b")]
++    s, picked = step.pick(initial_state(), queue, {"a", "b"}, T0)
++    assert picked is None
++    assert s["alert"] is not None and s["skipped"] == ["a", "b"]
++    first = s["alert"]
++    for h in (1, 2, 3):
++        s, picked = step.pick(s, queue, {"a", "b"}, at(h))
++        assert picked is None
++        assert s["alert"] == first
++    assert s["skipped"] == ["a", "b"]
++
++
+ def test_start_pins_the_commit_and_entry():
+     e = entry()
+     s = step.start(initial_state(), e, "abc123", T0)
+     assert s["status"] == "running"
+     assert s["run"] == {"name": "a0", "run_id": "a0@2026-12-04T10:00:00+00:00",
+                         "commit": "abc123", "entry": e, "sessions": 0,
+                         "crash_streak": 0, "tokens_seen": 0, "history": []}
+ 
+ 
+ def test_begin_session_appends_history():

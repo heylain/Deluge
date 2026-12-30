@@ -1,0 +1,218 @@
+# Review package: 33e1996..HEAD
+
+## Commits
+e42f412 local: the clone recovers from stray edits and state conflicts
+
+## Files changed
+ deluge/local/repo.py     | 57 +++++++++++++++++++++++++++++++------------
+ tests/test_local_repo.py | 63 ++++++++++++++++++++++++++++++++++++++----------
+ 2 files changed, 91 insertions(+), 29 deletions(-)
+
+## Diff
+diff --git a/deluge/local/repo.py b/deluge/local/repo.py
+index 26fc4f3..2743a97 100644
+--- a/deluge/local/repo.py
++++ b/deluge/local/repo.py
+@@ -19,34 +19,43 @@ ROUNDS = 5
+ class Clone:
+     def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep):
+         self.path = Path(path)
+         self._run = run_cmd
+         self._sleep = sleep
+ 
+     def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
+         return self._run(["git", *args], cwd=cwd or self.path,
+                          capture_output=True, text=True)
+ 
+-    def _abort_rebase(self) -> None:
+-        self._git("rebase", "--abort")  # harmless when no rebase is running
++    def _stash_strays(self) -> None:
++        """Set aside uncommitted edits to tracked files (never popped: recover by hand)."""
++        if self._git("status", "--porcelain", "--untracked-files=no").stdout.strip():
++            self._git("stash", "push", "-m", "deluge-local: stray edits")
+ 
+-    def _pull(self) -> bool:
+-        # autoStash: a stray edit in the clone must not stop the rebase.
+-        r = self._git("-c", "rebase.autoStash=true", "pull", "--rebase", "--quiet",
+-                      "origin", "master")
+-        if r.returncode != 0:
+-            self._abort_rebase()
+-            return False
+-        return True
++    def _unmerged(self) -> bool:
++        return bool(self._git("diff", "--name-only", "--diff-filter=U").stdout.strip())
++
++    def _pull(self) -> str:
++        """"ok", "conflict" (cleaned up) or "fail"."""
++        self._stash_strays()
++        r = self._git("pull", "--rebase", "--quiet", "origin", "master")
++        # `rebase --abort` succeeds only when a rebase stopped, i.e. a conflict.
++        stopped = r.returncode != 0 and self._git("rebase", "--abort").returncode == 0
++        if self._unmerged():
++            self._git("reset", "--hard", "HEAD")
++            return "conflict"
++        if stopped:
++            return "conflict"
++        return "ok" if r.returncode == 0 else "fail"
+ 
+     def pull(self) -> bool:
+-        return self._pull()
++        return self._pull() == "ok"
+ 
+     def head(self) -> str:
+         return self._git("rev-parse", "HEAD").stdout.strip()
+ 
+     def read_state(self) -> State:
+         f = self.path / STATE
+         try:
+             data = json.loads(f.read_text())
+         except (OSError, ValueError):
+             return initial_state()
+@@ -61,27 +70,43 @@ class Clone:
+             at = self._git("rev-parse", "HEAD", cwd=dest).stdout.strip()
+             if full and at == full:
+                 return dest
+             raise ValueError(f"{dest} exists at {at or 'an unknown commit'}, not {commit}")
+         dest.parent.mkdir(parents=True, exist_ok=True)
+         r = self._git("worktree", "add", "--detach", str(dest), commit)
+         if r.returncode != 0:
+             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
+         return dest
+ 
+-    def push_state(self, state: State, message: str) -> bool:
++    def _commit_state(self, text: str, message: str) -> bool:
+         f = self.path / STATE
+-        f.parent.mkdir(parents=True, exist_ok=True)
+-        f.write_text(json.dumps(state, indent=2) + "\n")
+         path = str(STATE)
++        try:
++            f.parent.mkdir(parents=True, exist_ok=True)
++            f.write_text(text)
++        except OSError:
++            return False
+         # -f: the file is ours even if a .gitignore rule would match it.
+         if self._git("add", "-f", "--", path).returncode == 0:
+             changed = self._git("diff", "--cached", "--quiet", "HEAD", "--", path)
+             if changed.returncode == 1:
+                 self._git("commit", "--quiet", "-m", f"local: {message}", "--", path)
++        return True
++
++    def push_state(self, state: State, message: str) -> bool:
++        text = json.dumps(state, indent=2) + "\n"
++        if not self._commit_state(text, message):
++            return False
+         for attempt in range(1, ROUNDS + 1):
+-            if self._pull() and self._git("push", "--quiet", "origin",
+-                                          "HEAD:master").returncode == 0:
++            pulled = self._pull()
++            if pulled == "ok" and self._git("push", "--quiet", "origin",
++                                            "HEAD:master").returncode == 0:
+                 return True
++            if pulled == "conflict":
++                # The runner's state wins; earlier unpushed state commits are
++                # superseded snapshots, so drop them and commit the current one.
++                self._git("reset", "--hard", "origin/master")
++                if not self._commit_state(text, message):
++                    return False
+             if attempt < ROUNDS:
+                 self._sleep(5 * attempt)
+         return False
+diff --git a/tests/test_local_repo.py b/tests/test_local_repo.py
+index f1d1044..f9ec615 100644
+--- a/tests/test_local_repo.py
++++ b/tests/test_local_repo.py
+@@ -101,33 +101,20 @@ def test_a_failed_push_keeps_the_commit_for_later(repos):
+ def test_unchanged_state_still_pushes_earlier_commits(repos):
+     origin, clone = repos["origin"], repos["clone"]
+     gone = repos["tmp"] / "away.git"
+     origin.rename(gone)
+     assert clone.push_state(initial_state(), "one") is False
+     gone.rename(origin)
+     assert clone.push_state(initial_state(), "same") is True
+     assert git(origin, "log", "-1", "--format=%s", "master") == "local: one"
+ 
+ 
+-def test_a_conflicting_rebase_is_aborted(repos):
+-    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+-    (human / STATE).parent.mkdir(parents=True)
+-    (human / STATE).write_text("human wrote this\n")
+-    git(human, "add", "-f", str(STATE))
+-    git(human, "commit", "-m", "human state")
+-    git(human, "push", "origin", "master")
+-    assert clone.push_state(initial_state(), "m") is False
+-    assert not (runner / ".git" / "rebase-merge").exists()
+-    assert not (runner / ".git" / "rebase-apply").exists()
+-    assert git(runner, "log", "-1", "--format=%s") == "local: m"
+-
+-
+ def test_worktree_pins_and_reuses(repos, tmp_path):
+     runner, human, clone = repos["runner"], repos["human"], repos["clone"]
+     old = clone.head()
+     dest = tmp_path / "wt" / "a"
+     assert clone.worktree(old, dest) == dest
+     (human / "new.txt").write_text("n")
+     git(human, "add", "new.txt")
+     git(human, "commit", "-m", "more")
+     git(human, "push", "origin", "master")
+     assert clone.pull() is True
+@@ -135,10 +122,60 @@ def test_worktree_pins_and_reuses(repos, tmp_path):
+     assert git(dest, "rev-parse", "HEAD") == old
+     assert clone.worktree(old, dest) == dest
+     with pytest.raises(ValueError):
+         clone.worktree(clone.head(), dest)
+ 
+ 
+ def test_pull_failure_is_false_not_raise(repos):
+     origin = repos["origin"]
+     origin.rename(repos["tmp"] / "away.git")
+     assert repos["clone"].pull() is False
++
++
++def test_a_stray_edit_is_stashed_and_pull_still_lands(repos):
++    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
++    (human / "README").write_text("upstream\n")
++    git(human, "commit", "-am", "upstream")
++    git(human, "push", "origin", "master")
++    (runner / "README").write_text("stray\n")
++    assert clone.pull() is True
++    assert (runner / "README").read_text() == "upstream\n"
++    assert git(runner, "diff", "--name-only", "--diff-filter=U") == ""
++    assert "deluge-local: stray edits" in git(runner, "stash", "list")
++
++
++def test_a_conflicting_state_commit_is_replaced_by_the_runners_state(repos):
++    runner, human, clone = repos["runner"], repos["human"], repos["clone"]
++    (human / STATE).parent.mkdir(parents=True)
++    (human / STATE).write_text("human wrote this\n")
++    git(human, "add", "-f", str(STATE))
++    git(human, "commit", "-m", "human state")
++    git(human, "push", "origin", "master")
++    state = {**initial_state(), "status": "running"}
++    assert clone.push_state(state, "m") is True
++    assert git(repos["origin"], "show", f"master:{STATE}") == json.dumps(state, indent=2)
++    assert not (runner / ".git" / "rebase-merge").exists()
++    assert not (runner / ".git" / "rebase-apply").exists()
++    assert git(runner, "status", "--porcelain", "--untracked-files=no") == ""
++
++
++def test_a_rejected_push_is_retried_after_one_sleep(repos):
++    sleeps, seen = [], []
++
++    def flaky(cmd, **kw):
++        if cmd[:2] == ["git", "push"]:
++            seen.append(cmd)
++            if len(seen) == 1:
++                return subprocess.CompletedProcess(cmd, 1, "", "rejected")
++        return subprocess.run(cmd, **kw)
++
++    clone = Clone(repos["runner"], run_cmd=flaky, sleep=sleeps.append)
++    assert clone.push_state(initial_state(), "m") is True
++    assert sleeps == [5]
++
++
++def test_a_write_failure_returns_false(repos, monkeypatch):
++    def boom(self, *a, **k):
++        raise OSError("disk full")
++
++    monkeypatch.setattr("pathlib.Path.write_text", boom)
++    assert repos["clone"].push_state(initial_state(), "m") is False

@@ -1,0 +1,396 @@
+# Review package: c4d831e5420984970cb94bea4cfd607f3b73e292..HEAD
+
+## Commits
+0c1d8ec m2: cfc_v3 and cfc_delta config schema and S2 ablation configs
+
+## Files changed
+ configs/ablations/S2_cfc_delta.yaml |  17 +++++
+ configs/ablations/S2_cfc_v3.yaml    |  16 +++++
+ deluge/config.py                    | 135 +++++++++++++++++++++++++++++++++++-
+ tests/test_config_invariants.py     |  60 ++++++++++++++++
+ 4 files changed, 226 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/configs/ablations/S2_cfc_delta.yaml b/configs/ablations/S2_cfc_delta.yaml
+new file mode 100644
+index 0000000..e9cc589
+--- /dev/null
++++ b/configs/ablations/S2_cfc_delta.yaml
+@@ -0,0 +1,17 @@
++# M: M2 stage 2 associative matrix-state v0.3 CfC (DeltaRule, d_state 32) on G.
++#
++# Adds L2-resident continuous-time Householder associative state S [12, 72, 32]
++# per C-slot (972 KiB fp32 across 9 layers). Sized to G's weight bytes via
++# d_inner 864 (P = 72, multiple of 8): 109,783,716 params (-0.213% vs G).
++extends: A2_global_layer.yaml
++
++mixer:
++  type: cfc_delta
++  d_inner: 864
++  n_decay_heads: 12
++  d_state: 32
++  conv_kernel: 4
++  delta_aware: true
++  a_min: 0.9
++  a_max: 0.999
++  period_max: 4096.0
+diff --git a/configs/ablations/S2_cfc_v3.yaml b/configs/ablations/S2_cfc_v3.yaml
+new file mode 100644
+index 0000000..df228fb
+--- /dev/null
++++ b/configs/ablations/S2_cfc_v3.yaml
+@@ -0,0 +1,16 @@
++# V: M2 stage 2 vector-state v0.3 CfC on the A2_global_layer backbone.
++#
++# Decoupled per-head decay lambda_t and selective write gate beta_t, plus
++# Nyquist-bounded 2D damped-oscillator channels (period_max 4096). Keeps G's
++# d_inner 1152 (P = 96): 110,183,748 params (+0.151% vs G's 110,017,644).
++extends: A2_global_layer.yaml
++
++mixer:
++  type: cfc_v3
++  d_inner: 1152
++  n_decay_heads: 12
++  conv_kernel: 4
++  delta_aware: true
++  a_min: 0.9
++  a_max: 0.999
++  period_max: 4096.0
+diff --git a/deluge/config.py b/deluge/config.py
+index 6a147ae..183f578 100644
+--- a/deluge/config.py
++++ b/deluge/config.py
+@@ -1,18 +1,19 @@
+ """Configuration dataclasses and invariant validation.
+ 
+ Importable without torch: this module is loaded by the trainer, the inference
+ engine and the eval harness alike, and by tooling that only wants parameter
+ counts.
+ """
+ 
+ from dataclasses import dataclass, fields
++import math
+ from pathlib import Path
+ from typing import Any, Dict, Optional, Tuple, Union
+ 
+ import yaml
+ 
+ CFC_PER_UNIT = 3   # the (C, C, C, A) repeating unit of spec 2
+ 
+ 
+ class ConfigError(ValueError):
+     """A config violates an invariant that the model or kernels assume."""
+@@ -68,20 +69,38 @@ def _check_decay_range(a_min: float, a_max: float) -> None:
+         )
+     if not 0 < a_max < 1:
+         raise ConfigError(
+             f"decay a_max ({a_max}) must be in (0, 1); a = 1 is a state that "
+             f"never forgets and never stabilises"
+         )
+     if a_min > a_max:
+         raise ConfigError(f"decay a_min ({a_min}) must not exceed a_max ({a_max})")
+ 
+ 
++def _check_v3_common(d_inner: int, n_decay_heads: int, conv_kernel: int,
++                     a_min: float, a_max: float, period_max: float) -> None:
++    if n_decay_heads < 1:
++        raise ConfigError(f"n_decay_heads ({n_decay_heads}) must be at least 1")
++    if d_inner < n_decay_heads:
++        raise ConfigError(
++            f"d_inner ({d_inner}) must be at least n_decay_heads ({n_decay_heads})"
++        )
++    _check_decay_split(d_inner, n_decay_heads)
++    _check_decay_range(a_min, a_max)
++    if conv_kernel < 1:
++        raise ConfigError(f"conv_kernel ({conv_kernel}) must be at least 1")
++    if not (2.0 <= period_max < math.inf):
++        raise ConfigError(
++            f"period_max ({period_max}) must be finite and >= 2.0 (the discrete Nyquist period)"
++        )
++
++
+ @dataclass(frozen=True)
+ class CfCMixer:
+     """Delta-aware gated recurrence. Gates are input-only (ADR-0001)."""
+ 
+     d_inner: int
+     n_decay_heads: int
+     conv_kernel: int
+     delta_aware: bool
+     a_min: float
+     a_max: float
+@@ -112,20 +131,124 @@ class CfCMixer:
+             + d * h + h         # W_f, b_f
+             + d * di + di       # W_g, b_g (M1 design D7: starts the gate near 1)
+             + di * d            # W_out
+             + di                # learned h0
+             + (k - 1) * di      # learned initial conv buffer
+             + di                # RMSNorm over h
+             + d                 # pre-norm
+         )
+ 
+ 
++@dataclass(frozen=True)
++class CfCV3Mixer:
++    """v0.3 vector-state CfC: decoupled decay/write gates + 2D damped oscillators."""
++
++    d_inner: int
++    n_decay_heads: int
++    conv_kernel: int
++    delta_aware: bool
++    a_min: float
++    a_max: float
++    period_max: float
++
++    def __post_init__(self) -> None:
++        _check_v3_common(self.d_inner, self.n_decay_heads, self.conv_kernel,
++                         self.a_min, self.a_max, self.period_max)
++        per_head = self.d_inner // self.n_decay_heads
++        if per_head < 2 or per_head % 2:
++            raise ConfigError(
++                f"channels per head ({per_head}) must be even and >= 2 for 2D oscillator pairs"
++            )
++
++    @property
++    def channels_per_decay_head(self) -> int:
++        return self.d_inner // self.n_decay_heads
++
++    @property
++    def state_width(self) -> int:
++        return self.d_inner
++
++    @property
++    def uses_delta(self) -> bool:
++        return self.delta_aware
++
++    def params(self, d_model: int) -> int:
++        d, di, h, k = d_model, self.d_inner, self.n_decay_heads, self.conv_kernel
++        return (
++            d * di                  # W_v
++            + k * di                # depthwise conv
++            + 3 * (d * h + h)       # W_f/b_f, W_beta/b_beta, W_omega/b_omega
++            + d * di + di           # W_g, b_g
++            + di * d                # W_out
++            + di                    # learned h0
++            + (k - 1) * di          # learned conv_buf0
++            + di                    # HeadRMSNorm over h
++            + d                     # pre-norm
++        )
++
++
++@dataclass(frozen=True)
++class CfCDeltaMixer:
++    """v0.3 associative matrix-state CfC: continuous-time DeltaRule + 2D oscillators."""
++
++    d_inner: int
++    n_decay_heads: int
++    d_state: int
++    conv_kernel: int
++    delta_aware: bool
++    a_min: float
++    a_max: float
++    period_max: float
++
++    def __post_init__(self) -> None:
++        _check_v3_common(self.d_inner, self.n_decay_heads, self.conv_kernel,
++                         self.a_min, self.a_max, self.period_max)
++        if self.d_state < 2 or self.d_state % 2:
++            raise ConfigError(
++                f"d_state ({self.d_state}) must be even and >= 2 for 2D oscillator key/query pairs"
++            )
++
++    @property
++    def channels_per_decay_head(self) -> int:
++        return self.d_inner // self.n_decay_heads
++
++    @property
++    def conv_width(self) -> int:
++        return self.d_inner + 2 * self.n_decay_heads * self.d_state
++
++    @property
++    def state_width(self) -> int:
++        return self.d_inner * self.d_state
++
++    @property
++    def uses_delta(self) -> bool:
++        return self.delta_aware
++
++    def params(self, d_model: int) -> int:
++        d, di, h, dk, k = (d_model, self.d_inner, self.n_decay_heads,
++                           self.d_state, self.conv_kernel)
++        qk = h * dk
++        cw = self.conv_width
++        return (
++            d * di                  # W_v
++            + 2 * d * qk            # W_q, W_k
++            + k * cw                # fused depthwise conv over [v, q, k]
++            + 3 * (d * h + h)       # W_f/b_f, W_beta/b_beta, W_omega/b_omega
++            + d * di + di           # W_g, b_g
++            + di * d                # W_out
++            + di * dk               # learned S0 [H, P, d_state]
++            + (k - 1) * cw          # learned conv_buf0
++            + di                    # HeadRMSNorm over readout
++            + d                     # pre-norm
++        )
++
++
+ @dataclass(frozen=True)
+ class GatedConvMixer:
+     """B3: LFM2-style double-gated short conv. No recurrent state at all."""
+ 
+     d_inner: int
+     conv_kernel: int
+ 
+     @property
+     def state_width(self) -> int:
+         return 0  # nothing for a chunk summary to read
+@@ -195,23 +318,25 @@ class AttentionMixer:
+ 
+     @property
+     def state_width(self) -> int:
+         return 0
+ 
+     @property
+     def uses_delta(self) -> bool:
+         return False
+ 
+ 
+-MIXER_TYPES = {"cfc": CfCMixer, "gated_conv": GatedConvMixer, "lru": LRUMixer,
++MIXER_TYPES = {"cfc": CfCMixer, "cfc_v3": CfCV3Mixer, "cfc_delta": CfCDeltaMixer,
++               "gated_conv": GatedConvMixer, "lru": LRUMixer,
+                "attention": AttentionMixer}
+-MixerConfig = Union[CfCMixer, GatedConvMixer, LRUMixer, AttentionMixer]
++MixerConfig = Union[CfCMixer, CfCV3Mixer, CfCDeltaMixer,
++                    GatedConvMixer, LRUMixer, AttentionMixer]
+ 
+ 
+ def _build_mixer(data: Dict[str, Any]) -> MixerConfig:
+     spec = dict(data)
+     kind = spec.pop("type", None)
+     if kind not in MIXER_TYPES:
+         raise ConfigError(
+             f"mixer type {kind!r} is not one of {', '.join(sorted(MIXER_TYPES))}"
+         )
+     return _build(MIXER_TYPES[kind], spec, f"mixer.{kind}")
+@@ -431,20 +556,26 @@ class ModelConfig:
+                 f"relative to the attention layer: a state at offset >= 0 has not "
+                 f"been computed yet"
+             )
+         if isinstance(self.mixer, AttentionMixer) and self.summary_sources:
+             raise ConfigError(
+                 f"mixer.type: attention takes no summary_sources (got "
+                 f"{self.summary_sources}): the C-slot attention layers have no "
+                 f"summary projections, and costing them as if they did would "
+                 f"break the transformer's parameter match. Set summary_sources: []"
+             )
++        if isinstance(self.mixer, (CfCV3Mixer, CfCDeltaMixer)) and self.summary_sources:
++            raise ConfigError(
++                f"v0.3 recurrent mixers take no summary_sources (got "
++                f"{self.summary_sources}): chunk summaries were retired after M2 stage 1. "
++                f"Set summary_sources: []"
++            )
+         # One attention layer per unit (block 4*i + 3), so an index is a unit.
+         if any(i not in range(self.n_units) for i in self.global_layers) or (
+             len(set(self.global_layers)) != len(self.global_layers)
+         ):
+             raise ConfigError(
+                 f"global_layers {self.global_layers} must be distinct indices of "
+                 f"attention layers, each in range(n_units) = range({self.n_units}): "
+                 f"there is one attention layer per unit"
+             )
+         if self.global_layers and self.summary_sources:
+diff --git a/tests/test_config_invariants.py b/tests/test_config_invariants.py
+index 49631ae..72e80ed 100644
+--- a/tests/test_config_invariants.py
++++ b/tests/test_config_invariants.py
+@@ -1,19 +1,21 @@
+ import dataclasses
+ from pathlib import Path
+ 
+ import pytest
+ import yaml
+ 
+ from deluge.config import (
+     AttentionMixer,
++    CfCDeltaMixer,
+     CfCMixer,
++    CfCV3Mixer,
+     ConfigError,
+     DenseFFN,
+     GatedConvMixer,
+     LRUMixer,
+     MTPConfig,
+     MoEFFN,
+     ModelConfig,
+     load_model_config,
+ )
+ 
+@@ -555,10 +557,68 @@ def test_g_has_a0s_parameter_count():
+ 
+ @pytest.mark.parametrize("bad", [[3], [-1], [1, 1]])
+ def test_rejects_a_global_layer_that_is_not_one_attention_layer(bad):
+     with pytest.raises(ConfigError, match="global_layers"):
+         make_config(summary_sources=[], global_layers=bad)
+ 
+ 
+ def test_rejects_global_layers_with_summaries():
+     with pytest.raises(ConfigError, match="global_layers"):
+         make_config(summary_sources=[-1], global_layers=[1])
++
++
++CFC_V3 = {"type": "cfc_v3", "d_inner": 1152, "n_decay_heads": 12,
++          "conv_kernel": 4, "delta_aware": True, "a_min": 0.9,
++          "a_max": 0.999, "period_max": 4096.0}
++CFC_DELTA = {"type": "cfc_delta", "d_inner": 864, "n_decay_heads": 12,
++             "d_state": 32, "conv_kernel": 4, "delta_aware": True,
++             "a_min": 0.9, "a_max": 0.999, "period_max": 4096.0}
++
++
++def test_accepts_cfc_v3_and_cfc_delta_configs():
++    v = make_config(summary_sources=[], global_layers=[1], mixer=CFC_V3)
++    m = make_config(summary_sources=[], global_layers=[1], mixer=CFC_DELTA)
++    assert isinstance(v.mixer, CfCV3Mixer)
++    assert isinstance(m.mixer, CfCDeltaMixer)
++    assert v.mixer.channels_per_decay_head == 96
++    assert m.mixer.channels_per_decay_head == 72
++    assert v.mixer.state_width == 1152
++    assert m.mixer.state_width == 864 * 32
++    assert m.mixer.conv_width == 864 + 2 * 12 * 32
++
++
++@pytest.mark.parametrize("name, total", [
++    ("S2_cfc_v3", 110_183_748),
++    ("S2_cfc_delta", 109_783_716),
++])
++def test_s2_arms_match_design_parameter_counts_and_differ_from_g_only_in_mixer(name, total):
++    g = ablation("A2_global_layer")
++    arm = ablation(name)
++    assert arm.params().total == total
++    assert abs(arm.params().total - g.params().total) / g.params().total < 0.0025
++    assert dataclasses.replace(arm, mixer=g.mixer) == g
++
++
++@pytest.mark.parametrize("bad_mixer, match", [
++    ({**CFC_V3, "n_decay_heads": 0}, "n_decay_heads"),
++    ({**CFC_V3, "d_inner": 0}, "d_inner"),
++    ({**CFC_V3, "d_inner": 36}, "even"),
++    ({**CFC_V3, "conv_kernel": 0}, "conv_kernel"),
++    ({**CFC_V3, "period_max": 1.5}, "period_max"),
++    ({**CFC_V3, "period_max": float("inf")}, "period_max"),
++    ({**CFC_V3, "period_max": float("nan")}, "period_max"),
++    ({**CFC_DELTA, "n_decay_heads": 0}, "n_decay_heads"),
++    ({**CFC_DELTA, "d_inner": 0}, "d_inner"),
++    ({**CFC_DELTA, "d_state": 0}, "d_state"),
++    ({**CFC_DELTA, "d_state": 31}, "d_state"),
++    ({**CFC_DELTA, "conv_kernel": 0}, "conv_kernel"),
++    ({**CFC_DELTA, "period_max": 1.9}, "period_max"),
++])
++def test_rejects_invalid_v3_and_delta_mixer_shapes(bad_mixer, match):
++    with pytest.raises(ConfigError, match=match):
++        make_config(summary_sources=[], global_layers=[1], mixer=bad_mixer)
++
++
++@pytest.mark.parametrize("mixer", [CFC_V3, CFC_DELTA])
++def test_v3_mixers_refuse_retired_chunk_summaries(mixer):
++    with pytest.raises(ConfigError, match="summary_sources"):
++        make_config(summary_sources=[-1], global_layers=[], mixer=mixer)

@@ -1,0 +1,122 @@
+# Review package: 474ff2c..413eb87
+
+## Commits
+413eb87 vast: a halt or resume on a failed read fails loudly
+
+## Files changed
+ deluge/vast/tick.py     |  6 ++++++
+ tests/test_vast_tick.py | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+## Diff
+diff --git a/deluge/vast/tick.py b/deluge/vast/tick.py
+index 02d234c..e202cba 100644
+--- a/deluge/vast/tick.py
++++ b/deluge/vast/tick.py
+@@ -106,20 +106,26 @@ class _Tick:
+             instances = self.api.instances(self.config["label"])
+             sessions = {name: self.scratch.session(name) for name in state["runs"]}
+         except Exception as error:      # noqa: BLE001 - any read failure (Ruling 19)
+             # The state keeps only a count, so the workflow log is the one place
+             # the reason for ticks 1..MAX_API_ERRORS-1 survives.
+             reason = f"{type(error).__name__}: {error}"
+             print(f"[vast] read failed: {self.redact(reason)}", file=sys.stderr)
+             new, fail = api_error(state, reason)
+             if fail is not None:
+                 self.fails.append(fail)
++            if command != "tick":
++                # Green would hide that nothing was done (Ruling 23).
++                self.fails.append(Fail(f"{command} not done: Vast/scratch reads failed "
++                                       f"({reason}); dispatch it again"))
++                if command == "halt":
++                    new["status"] = "halted"    # no reads needed; ticks launch nothing
+             return new
+         if state.get("api_errors"):
+             state = {**state, "api_errors": 0}
+ 
+         new, actions = decide(state, self._queue(state, queue_path, command), instances,
+                               sessions, taken_names(chain_state_path), balance, self.now,
+                               command, commit, self.config)
+         self.fails += [a for a in actions if isinstance(a, Fail)]
+         labels = {inst.id: inst.label for inst in instances}
+         self._destroy([a for a in actions if isinstance(a, Destroy)], labels)
+diff --git a/tests/test_vast_tick.py b/tests/test_vast_tick.py
+index c256a2a..89f2bf5 100644
+--- a/tests/test_vast_tick.py
++++ b/tests/test_vast_tick.py
+@@ -258,20 +258,30 @@ def test_destroy_runs_even_when_launch_fails(files, capsys):
+ def test_a_fail_from_decide_never_skips_a_destroy(files):
+     # decide() can put a Fail before a Destroy (row 5); every Destroy still runs.
+     run = live_run("a0", 101)
+     write_state(files, run)
+     vast = FakeVast(offers=[offer(21, 0.25, 2)], instances=[instance_of(run, "stopped")])
+     code, _ = run_tick(files, vast)
+     assert code == 1 and vast.destroyed() == [101]
+     assert read_state(files)["runs"]["a0"]["exclude_machines"] == [7]
+ 
+ 
++def test_an_out_of_credit_sweep_destroys_though_its_fail_comes_first(files):
++    # Row 5 with balance under low_balance: decide lists the Fail before the Destroy.
++    run = live_run("a0", 101)
++    write_state(files, run)
++    vast = FakeVast(balance=0.5, instances=[instance_of(run, "stopped")])
++    code, _ = run_tick(files, vast)
++    assert code == 1 and vast.destroyed() == [101]
++    assert read_state(files)["status"] == "halted"
++
++
+ def test_names_live_or_done_in_kaggle_chain_are_taken(files, capsys):
+     chain = chain_initial_state()
+     chain["done"] = [{"name": "smoke"}]
+     chain.update(status="running", run={"name": "rehearse-m1"})
+     files[2].write_text(json.dumps(chain))
+     write_queue(files, entry("smoke"), entry("rehearse-m1"), entry("fresh"))
+     vast = FakeVast(offers=[offer(21, 0.25, 2), offer(22, 0.26, 3), offer(23, 0.27, 4)])
+     code, _ = run_tick(files, vast)
+     assert code == 1 and [c["label"] for c in vast.created] == ["deluge-fresh"]
+     err = capsys.readouterr().err
+@@ -422,20 +432,44 @@ def test_read_errors_count_then_fail(files, capsys, vast_error, scratch_error):
+     assert state["api_errors"] == MAX_API_ERRORS
+     assert set(state["runs"]) == {"a0"} and state["runs"]["a0"] == run    # nothing else
+     assert [c for c in vast.calls if c[0] != "offers"] == []
+     assert str(vast_error or scratch_error) in capsys.readouterr().err
+     # Reads that succeed reset the count.
+     vast.read_error = scratch.error = None
+     run_tick(files, vast, scratch)
+     assert read_state(files)["api_errors"] == 0
+ 
+ 
++@pytest.mark.parametrize("command", ["halt", "resume"])
++def test_a_halt_or_resume_on_a_failed_read_fails_loudly(files, capsys, command):
++    run = live_run("a0", 101)
++    write_state(files, run, status="active" if command == "halt" else "halted")
++    before = read_state(files)
++    vast = FakeVast(instances=[instance_of(run)], read_error=VastError("HTTP 503: down"))
++    code, message = run_tick(files, vast, command=command)
++    assert code == 1
++    state = read_state(files)
++    assert state["api_errors"] == 1
++    assert state["status"] == ("halted" if command == "halt" else before["status"])
++    assert {**state, "status": None, "api_errors": 0} == {**before, "status": None,
++                                                         "api_errors": 0}
++    assert [c for c in vast.calls if c[0] in ("destroy", "create")] == []
++    err = capsys.readouterr().err
++    assert f"{command} not done: Vast/scratch reads failed" in err
++    assert "dispatch it again" in err and "HTTP 503" in err
++
++
++def test_a_tick_on_a_failed_read_still_exits_0_below_the_limit(files):
++    code, _ = run_tick(files, FakeVast(read_error=VastError("HTTP 503")), command="tick")
++    assert code == 0 and read_state(files)["status"] == "active"
++
++
+ def test_an_api_error_names_its_count_in_the_message(files):
+     _, message = run_tick(files, FakeVast(read_error=VastError("HTTP 503")))
+     assert message == f"vast: Vast API error 1/{MAX_API_ERRORS}"
+ 
+ 
+ # ---- the queue ------------------------------------------------------------------ #
+ 
+ def test_a_broken_queue_does_not_stall_live_runs(files, capsys):
+     run = live_run("a0", 101)
+     write_state(files, run)

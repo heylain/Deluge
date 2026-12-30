@@ -1,0 +1,2489 @@
+# Review package: a601001..HEAD
+
+## Commits
+dd64778 local: the old-log stall test writes no log, so the stall must count from the session start
+2e48c45 local: watch every 6 h for 13 h of silence; restart backoff; the runbook
+c6933f8 local: status shows the queue left, pending names and real export state
+56e81c0 local: hand-off uploads run in a child process with a 45 min limit
+3473ec2 local: a hung trainer is killed; crashes back off; a dead runner's session is a crash
+763a995 local: runs pin origin's commit; the state survives corruption and hand edits
+
+## Files changed
+ .github/workflows/local-watch.yml    |   8 +-
+ deluge/local/__init__.py             |   1 +
+ deluge/local/__main__.py             |   9 +-
+ deluge/local/process.py              |  31 ++++-
+ deluge/local/repo.py                 |  57 +++++++--
+ deluge/local/runner.py               |  92 ++++++++++++--
+ deluge/local/status.py               |  31 +++--
+ deluge/local/step.py                 |  32 ++++-
+ deluge/local/upload.py               | 103 +++++++++++++++
+ deluge/local/watch.py                |   6 +-
+ docs/local.md                        | 118 ++++++++++++-----
+ ops/local/deluge-local.service       |   4 +
+ ops/local/setup.sh                   |   5 +-
+ tests/fixtures/local_fake_trainer.py |  20 ++-
+ tests/test_local_cli.py              |  12 ++
+ tests/test_local_ops.py              |  26 +++-
+ tests/test_local_process.py          |  53 +++++++-
+ tests/test_local_repo.py             |  82 ++++++++++++
+ tests/test_local_runner.py           | 239 ++++++++++++++++++++++++++++++++++-
+ tests/test_local_status.py           |  77 ++++++++---
+ tests/test_local_step.py             |  33 ++++-
+ tests/test_local_upload.py           | 102 +++++++++++++++
+ tests/test_local_watch.py            |   6 +-
+ 23 files changed, 1036 insertions(+), 111 deletions(-)
+
+## Diff
+diff --git a/.github/workflows/local-watch.yml b/.github/workflows/local-watch.yml
+index 5208ce3..4bec8fb 100644
+--- a/.github/workflows/local-watch.yml
++++ b/.github/workflows/local-watch.yml
+@@ -1,21 +1,23 @@
+ name: local-watch
+ 
+ # Emails the owner (GitHub's own failed-run mail) when a push to the local
+-# runner's state file brings a new alert, and once a day when the PC has gone
+-# silent while `running`. `stopped` and `idle` never fail the daily check.
++# runner's state file brings a new alert, and when the PC has gone silent (no
++# update for 13 h) while `running`. `stopped` and `idle` never fail that check.
++# It runs every 6 h, so despite GitHub's 5-24 h schedule lag a silent PC is
++# reported within about a day.
+ on:
+   push:
+     branches: [master]
+     paths: [".github/local/state.json"]
+   schedule:
+-    - cron: "41 21 * * *"   # daily; 08:11 Adelaide in summer
++    - cron: "41 3,9,15,21 * * *"   # every 6 h; 08:11 Adelaide in summer is one
+   workflow_dispatch:
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   watch:
+     runs-on: ubuntu-latest
+     timeout-minutes: 10
+     steps:
+diff --git a/deluge/local/__init__.py b/deluge/local/__init__.py
+index 8ff9902..3d5cdbb 100644
+--- a/deluge/local/__init__.py
++++ b/deluge/local/__init__.py
+@@ -2,12 +2,13 @@
+ 
+ Import-light on purpose (no torch, no huggingface_hub): CI imports this package.
+ """
+ 
+ from pathlib import Path
+ 
+ STATE = Path(".github/local/state.json")
+ QUEUE = Path("configs/local/runs.yaml")
+ CHAIN_STATE = Path(".github/chain/state.json")
+ VAST_STATE = Path(".github/vast/state.json")
++RESULTS = Path("docs/results/runs")     # an exported run's results: <name>/export.json
+ # clone/, venv/, data/, runs/<name>/ and worktrees/<name>/ live here.
+ DEFAULT_HOME = Path.home() / ".local/share/deluge-local"
+diff --git a/deluge/local/__main__.py b/deluge/local/__main__.py
+index df49941..9c137a2 100644
+--- a/deluge/local/__main__.py
++++ b/deluge/local/__main__.py
+@@ -27,33 +27,34 @@ def gpu_name() -> str:
+                              capture_output=True, text=True, check=True, timeout=60)
+     except (OSError, subprocess.SubprocessError):
+         return ""
+     lines = out.stdout.strip().splitlines()
+     return lines[0].strip() if lines else ""
+ 
+ 
+ def build_runner(home: Path):
+     import time
+     import yaml
+-    from huggingface_hub import HfApi, get_token
++    from huggingface_hub import get_token
+     from ..vast import host
+-    from ..vast.scratch import Scratch
+     from . import process
+     from .repo import Clone
+     from .runner import Runner
++    from .upload import ChildUpload
+ 
+     clone = Clone(home / "clone")
+     settings = yaml.safe_load((home / "clone" / "configs/vast/vast.yaml").read_text())
+     token = get_token()
+-    scratch = Scratch(settings["scratch_bucket"], HfApi(token=token))
++    # each hand-off in a child with a time limit; it reads the same token
++    upload = ChildUpload(settings["scratch_bucket"], cwd=home / "clone")
+     return Runner(
+-        home, clone, scratch,
++        home, clone, upload,
+         gpu_name=gpu_name,
+         free_gb=lambda path: shutil.disk_usage(path).free / 1e9,
+         fetch_data=lambda repo, dest: host.fetch_data(repo, dest, token),
+         process=process.TrainProcess,
+         import_check=lambda worktree: process.import_check(sys.executable, worktree),
+         now=lambda: datetime.now(timezone.utc),
+         sleep=time.sleep)
+ 
+ 
+ def run(home: Path) -> int:
+diff --git a/deluge/local/process.py b/deluge/local/process.py
+index fe8af70..a28f340 100644
+--- a/deluge/local/process.py
++++ b/deluge/local/process.py
+@@ -81,20 +81,31 @@ class TrainProcess:
+         """
+         if self.trainer is None or self.trainer.poll() is not None:
+             return
+         if not self._signalled.acquire(blocking=False):
+             return
+         try:
+             self.trainer.send_signal(signal.SIGTERM)
+         except ProcessLookupError:
+             pass
+ 
++    def kill(self) -> None:
++        """SIGKILL to the trainer's whole process group: for a trainer that has
++        stopped making progress (a driver hang), never for a stop, which must
++        let it save. Idempotent; wait() reaps it as usual."""
++        if self.trainer is None or self.trainer.poll() is not None:
++            return
++        try:
++            os.killpg(self.trainer.pid, signal.SIGKILL)
++        except (ProcessLookupError, PermissionError):
++            pass
++
+     def wait(self) -> int:
+         code = self.trainer.wait()
+         try:
+             os.killpg(self.trainer.pid, signal.SIGTERM)     # what is left of its group
+         except (ProcessLookupError, PermissionError):
+             pass
+         self._end_holder()
+         if self._log is not None:
+             self._log.close()
+             self._log = None
+@@ -114,15 +125,29 @@ class TrainProcess:
+         try:
+             holder.wait(timeout=5)
+         except subprocess.TimeoutExpired:
+             try:
+                 os.killpg(holder.pid, signal.SIGKILL)
+             except ProcessLookupError:
+                 pass
+             holder.wait()
+ 
+ 
++STDERR_KEPT = 2000      # characters of a failed import's stderr kept: its end
++
++
+ def import_check(python: str, worktree: Path) -> Path:
+-    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd)."""
++    """Where `import deluge` resolves from `worktree` (no -I: it drops the cwd).
++
++    A failure raises RuntimeError carrying the end of the child's stderr (the
++    traceback's last lines), for the runner's log, never the public state.
++    """
+     out = subprocess.run([python, "-c", "import deluge; print(deluge.__file__)"],
+-                         cwd=str(worktree), capture_output=True, text=True, check=True)
+-    return Path(out.stdout.strip().splitlines()[-1]).resolve()
++                         cwd=str(worktree), capture_output=True, text=True)
++    if out.returncode != 0:
++        raise RuntimeError(f"import deluge failed (exit {out.returncode}): "
++                           f"{out.stderr.strip()[-STDERR_KEPT:]}")
++    lines = out.stdout.strip().splitlines()
++    if not lines:
++        raise RuntimeError(f"import deluge printed nothing (stderr: "
++                           f"{out.stderr.strip()[-STDERR_KEPT:]})")
++    return Path(lines[-1]).resolve()
+diff --git a/deluge/local/repo.py b/deluge/local/repo.py
+index 0e48fa1..51c0400 100644
+--- a/deluge/local/repo.py
++++ b/deluge/local/repo.py
+@@ -1,35 +1,41 @@
+ """The runner's own git clone: pull master, pin runs to a commit, push state.
+ 
+ The clone is never the user's working copy. Only STATE is ever committed. No
+ method raises on a git failure (a failed push must never stop training), except
+ `worktree`, whose callers need to know the run cannot be pinned. Every git call
+ has a TIMEOUT; one that runs out counts as a failed call.
+ """
+ 
+ import json
++import os
+ import subprocess
+ import time
++from datetime import datetime, timezone
+ from pathlib import Path
++from typing import Optional
+ 
+ from . import STATE
+-from .step import State, initial_state
++from .step import State, initial_state, set_alert
+ 
+ ROUNDS = 5
+ TIMEOUT = 120           # seconds for any git call: a hung network is a failure
++UNREADABLE = "state file unreadable; started from an empty state"
+ 
+ 
+ class Clone:
+-    def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep):
++    def __init__(self, path: Path, run_cmd=subprocess.run, sleep=time.sleep,
++                 now=lambda: datetime.now(timezone.utc)):
+         self.path = Path(path)
+         self._run = run_cmd
+         self._sleep = sleep
++        self._now = now
+ 
+     def _git(self, *args: str, cwd=None) -> "subprocess.CompletedProcess":
+         cmd = ["git", *args]
+         try:
+             return self._run(cmd, cwd=cwd or self.path, capture_output=True, text=True,
+                              timeout=TIMEOUT)
+         except subprocess.TimeoutExpired:
+             # exit 124, as timeout(1): every caller already treats non-zero as failed
+             return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {TIMEOUT} s")
+ 
+@@ -63,53 +69,86 @@ class Clone:
+             if time.time() - lock.stat().st_mtime > TIMEOUT:
+                 lock.unlink()
+         except OSError:                 # none there, or gone already
+             pass
+ 
+     def pull(self) -> bool:
+         self._clear_stale_lock()
+         return self._pull() == "ok"
+ 
+     def head(self) -> str:
+-        return self._git("rev-parse", "HEAD").stdout.strip()
++        """origin/master's commit, the one a run is pinned to. Not HEAD: HEAD can be
++        the runner's own unpushed state commit, which a rebase or a conflict reset
++        replaces, so origin would never have it. The code and the queue are the
++        same at both: the runner's commits touch only the state file."""
++        return self._git("rev-parse", "origin/master").stdout.strip()
++
++    @staticmethod
++    def _parse(text: str) -> Optional[State]:
++        try:
++            data = json.loads(text)
++        except ValueError:
++            return None
++        return {**initial_state(), **data} if isinstance(data, dict) else None
+ 
+     def read_state(self) -> State:
++        """The working copy's state; a missing file is a fresh start. An unreadable
++        one (a write cut short, a hand-edit typo) falls back to HEAD's, then
++        origin/master's; only if all fail, an empty state with an alert, so the
++        public `done` history is never replaced in silence."""
+         f = self.path / STATE
+         try:
+-            data = json.loads(f.read_text())
+-        except (OSError, ValueError):
+-            return initial_state()
+-        if not isinstance(data, dict):
++            text = f.read_text()
++        except FileNotFoundError:
+             return initial_state()
+-        return {**initial_state(), **data}
++        except OSError:
++            text = ""
++        state = self._parse(text)
++        for ref in ("HEAD", "origin/master"):
++            if state is not None:
++                return state
++            shown = self._git("show", f"{ref}:{STATE.as_posix()}")
++            state = self._parse(shown.stdout) if shown.returncode == 0 else None
++        if state is not None:
++            return state
++        return set_alert(initial_state(), UNREADABLE, self._now())
+ 
+     def worktree(self, commit: str, dest: Path) -> Path:
+         dest = Path(dest)
+         full = self._git("rev-parse", "--verify", f"{commit}^{{commit}}").stdout.strip()
+         if dest.exists():
+             at = self._git("rev-parse", "HEAD", cwd=dest).stdout.strip()
+             if full and at == full:
+                 return dest
+             raise ValueError(f"{dest} exists at {at or 'an unknown commit'}, not {commit}")
+         dest.parent.mkdir(parents=True, exist_ok=True)
+         r = self._git("worktree", "add", "--detach", str(dest), commit)
+         if r.returncode != 0:
+             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
+         return dest
+ 
+     def _commit_state(self, text: str, message: str) -> bool:
+         f = self.path / STATE
+         path = str(STATE)
++        tmp = f.with_name(f".{f.name}.tmp")
+         try:
++            # atomic: a power cut mid-write leaves the old file, never half a new one
+             f.parent.mkdir(parents=True, exist_ok=True)
+-            f.write_text(text)
++            tmp.write_text(text)
++            with open(tmp, "rb") as handle:
++                os.fsync(handle.fileno())
++            os.replace(tmp, f)
+         except OSError:
++            try:
++                tmp.unlink()
++            except OSError:
++                pass
+             return False
+         # -f: the file is ours even if a .gitignore rule would match it.
+         if self._git("add", "-f", "--", path).returncode == 0:
+             changed = self._git("diff", "--cached", "--quiet", "HEAD", "--", path)
+             if changed.returncode == 1:
+                 self._git("commit", "--quiet", "-m", f"local: {message}", "--", path)
+         return True
+ 
+     def push_state(self, state: State, message: str) -> bool:
+         text = json.dumps(state, indent=2) + "\n"
+diff --git a/deluge/local/runner.py b/deluge/local/runner.py
+index 120f0de..5a9c673 100644
+--- a/deluge/local/runner.py
++++ b/deluge/local/runner.py
+@@ -1,45 +1,54 @@
+ """The local runner's loop: train the local queue on the owner's GPU, one run at a time.
+ 
+ One pass: pull master; retry pending hand-offs; take the live run, or pick the
+ next queued one (idling when there is none); check the disk and the GPU before
+ anything starts; pin a new run to master's commit; pre-flight (data, worktree,
+ configs, imports, checkpoint); train one session; decide; hand off through the
+ scratch bucket. The state lives in memory, is pushed after every event, and a
+ failed push is never fatal: the next push carries the whole state.
+ 
++A trainer whose log.jsonl stops changing for STALL is killed and counted as a
++crash; a crash waits CRASH_BACKOFF before the next session; a session the
++runner itself died in is closed as a crash at the next start.
++
+ Every dependency is a constructor argument (`python -m deluge.local run` wires
+-the real ones), so the tests drive the loop with fakes and a fake clock.
++the real ones), so the tests drive the loop with fakes and a fake clock. A
++hand-off upload is `upload(name, files, stopping) -> bool`: in production a
++child process with a time limit (deluge/local/upload.py).
+ 
+ The state is public: messages carry run names, repo-relative config paths and
+ short commits, never a path on this machine.
+ """
+ 
+ import json
+ import statistics
+-from datetime import datetime, timedelta
++from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ from ..chain.session import tokens_seen
+ from ..vast import host
+-from . import CHAIN_STATE, QUEUE, VAST_STATE, step
++from . import CHAIN_STATE, QUEUE, RESULTS, VAST_STATE, step
+ from .process import TrainProcess, train_command
+ from .queue import load_queue, taken_names
+ from .step import Session
+ 
+ HEARTBEAT = timedelta(hours=6)
+ PENDING_ALERT = timedelta(hours=6)
+ MIN_FREE_GB = 20
+ IDLE_POLL = timedelta(minutes=30)
+ FETCH_ALERT = timedelta(hours=1)    # a fetch failing this long (not a checksum) alerts
+ RATE_RECORDS = 20               # step records in the median tokens/s
++STALL = timedelta(minutes=30)   # log.jsonl unchanged this long: the trainer is hung
++# the wait after a crash, by the crash streak (1, 2); MAX_CRASHES fails the run
++CRASH_BACKOFF = (timedelta(minutes=10), timedelta(minutes=30))
+ 
+ 
+ def log(message: str) -> None:
+     print(f"[local] {message}", flush=True)
+ 
+ 
+ def progress(log_path: Path) -> Optional[Dict[str, Any]]:
+     """The last step record's step and tokens_seen, and the median tokens/s of the
+     last RATE_RECORDS step records (Nones skipped); None before the first step."""
+     steps = []
+@@ -53,32 +62,33 @@ def progress(log_path: Path) -> Optional[Dict[str, Any]]:
+                 steps.append(record)
+     if not steps:
+         return None
+     rates = [r["tokens_per_second"] for r in steps[-RATE_RECORDS:]
+              if r.get("tokens_per_second") is not None]
+     return {"step": steps[-1].get("step"), "tokens_seen": steps[-1].get("tokens_seen"),
+             "tokens_per_second": statistics.median(rates) if rates else None}
+ 
+ 
+ class Runner:
+-    def __init__(self, home: Path, clone, scratch, *,
++    def __init__(self, home: Path, clone,
++                 upload: Callable[[str, List[Path], Callable[[], bool]], bool], *,
+                  gpu_name: Callable[[], str],
+                  free_gb: Callable[[Path], float],
+                  fetch_data: Callable[[str, Path], Path],
+                  process: Callable[..., TrainProcess],
+                  import_check: Callable[[Path], Path],
+                  now: Callable[[], datetime],
+                  sleep: Callable[[float], None],
+                  poll_seconds: float = 30):
+         self.home = Path(home)
+         self.clone = clone
+-        self.scratch = scratch
++        self.upload = upload
+         self.gpu_name = gpu_name
+         self.free_gb = free_gb
+         self.fetch_data = fetch_data
+         self.process = process
+         self.import_check = import_check
+         self.now = now
+         self.sleep = sleep
+         self.poll_seconds = poll_seconds
+         self._poll = timedelta(seconds=poll_seconds)
+         self.state = step.initial_state()
+@@ -93,29 +103,43 @@ class Runner:
+         """Safe from a signal handler: a flag, and the live trainer's stop() (one
+         os.kill, idempotent), so the trainer starts saving even while the loop is
+         busy in an upload."""
+         self._stop = True
+         proc = self._proc
+         if proc is not None:
+             proc.stop()
+ 
+     def run(self) -> int:
+         self.home.mkdir(parents=True, exist_ok=True)
++        # pull first: a state edited on master while the runner was stopped is kept
++        if not self.clone.pull():
++            log("pull failed; reading the local copy of the state")
+         self.state = step.note_start(self.clone.read_state(), self.now())
+         self._push("runner started")
++        self._close_open_session()
+         while not self._stop:
+             self._pass()
+         run = self.state["run"]
+         self.state = step.set_status(self.state, "stopped", self.now())
+         self._push(f"stopped {run['name']}" if run else "stopped")
+         return 0
+ 
++    def _close_open_session(self) -> None:
++        """A session the runner died in (power cut, SIGKILL) is a crash."""
++        run = self.state["run"]
++        if run is None:
++            return
++        tokens = tokens_seen(self._out(run["name"]) / host.LOG)
++        self.state, outcome = step.close_open_session(self.state, tokens, self.now())
++        if outcome is not None:
++            self._push(f"{outcome} {run['name']}")
++
+     # ---- one pass -------------------------------------------------------- #
+ 
+     def _pass(self) -> None:
+         if not self.clone.pull():
+             log("pull failed; going on with the local copy")
+         self._retry_pending()
+         if self._stop:
+             return
+         entry = self._next_entry()
+         if entry is None or self._stop or not self._resources_ok(entry):
+@@ -140,22 +164,25 @@ class Runner:
+         if self.state["status"] != "idle":
+             self.state = step.set_status(self.state, "idle", self.now())
+         if not self._idle:
+             self._push("idle")
+             self._idle = True
+         self._wait(IDLE_POLL)
+         return None
+ 
+     def _queue(self) -> Tuple[List[Dict[str, Any]], set]:
+         try:
+-            return (load_queue(self.clone.path / QUEUE),
+-                    taken_names(self.clone.path / CHAIN_STATE, self.clone.path / VAST_STATE))
++            taken = taken_names(self.clone.path / CHAIN_STATE, self.clone.path / VAST_STATE)
++            results = self.clone.path / RESULTS     # exported runs, whoever trained them
++            if results.is_dir():
++                taken |= {p.name for p in results.iterdir() if p.is_dir()}
++            return load_queue(self.clone.path / QUEUE), taken
+         except Exception as error:  # noqa: BLE001 - a bad edit must not crash-loop the runner
+             self._alert(f"queue or chain/Vast state unreadable: {self._public(error)}")
+             return [], set()
+ 
+     def _resources_ok(self, entry: Dict[str, Any]) -> bool:
+         """Free disk, then the GPU model, before a run starts or resumes."""
+         free = self.free_gb(self.home)
+         if free < MIN_FREE_GB:
+             self._alert(f"free disk {int(free)} GB < {MIN_FREE_GB} GB; no run starts")
+         else:
+@@ -198,21 +225,21 @@ class Runner:
+             log(f"{name}: worktree at {commit}: {error}")
+             return self._refuse(f"{name}: cannot check out {commit[:7]} into its worktree")
+         root = worktree.resolve()
+         for key in ("model", "train"):
+             path = (worktree / entry[key]).resolve()
+             if not (path.is_relative_to(root) and path.is_file()):
+                 return self._refuse(f"{name}: {entry[key]} not found at {commit[:7]}")
+         try:
+             where = Path(self.import_check(worktree)).resolve()
+         except Exception as error:  # noqa: BLE001 - it cannot train either way
+-            log(f"{name}: import check failed: {error!r}")
++            log(f"{name}: import check failed: {error}")     # not public: may hold paths
+             return self._refuse(f"{name}: cannot import deluge at {commit[:7]}")
+         if not where.is_relative_to(root):
+             return self._refuse(f"{name}: imports deluge from outside its worktree")
+         saved = run.get("checkpoint")
+         if saved and host.newest_checkpoint(self._out(name)) is None:
+             # never start over from step 0 once a checkpoint was saved
+             return self._refuse(f"{name}: saved {saved} but its run directory holds "
+                                 f"no checkpoint")
+         return worktree, data
+ 
+@@ -267,20 +294,24 @@ class Runner:
+             self._push(f"refused {name}")
+             return
+         session = Session(exit_code=code, tokens_seen=tokens_seen(out / host.LOG),
+                           stop_requested=self._stop, started=started)
+         self.state, outcome = step.after_session(self.state, session, now)
+         if outcome == "stopped":
+             return                              # run() pushes "stopped <name>"
+         self._push(f"{outcome} {name}")
+         if outcome == "handoff":
+             self._retry_pending()
++        elif outcome == "retry":
++            # not straight back: a crash at start would otherwise spin through the limit
++            self._wait(CRASH_BACKOFF[min(self.state["run"]["crash_streak"],
++                                         len(CRASH_BACKOFF)) - 1])
+ 
+     def _train(self, name: str, proc, out: Path, started: datetime) -> int:
+         try:
+             proc.start()
+         except Exception as error:  # noqa: BLE001 - a crash, not a crash-looping runner
+             log(f"{name}: the trainer did not start: {error!r}")
+             return 1
+         self._proc = proc
+         try:
+             return self._watch(name, proc, out, started)
+@@ -288,56 +319,79 @@ class Runner:
+             self._proc = None
+ 
+     def _watch(self, name: str, proc, out: Path, started: datetime) -> int:
+         if not proc.inhibited:
+             self._alert(f"{name}: no sleep block (systemd-inhibit failed); the PC may suspend")
+         beat = started + HEARTBEAT
+         while proc.poll() is None:
+             if self._stop:
+                 proc.stop()                     # the trainer saves, then exits 2
+                 break
++            if self._stalled(out, started):
++                proc.kill()                     # a hang ignores SIGTERM; wait() reaps it
++                self._alert(f"{name}: no training progress for "
++                            f"{int(STALL.total_seconds() // 60)} min; killed the trainer")
++                break
+             if self.now() >= beat:
+                 self._heartbeat(out)
+                 beat = self.now() + HEARTBEAT
+             self.sleep(self.poll_seconds)
+         return proc.wait()
+ 
++    def _stalled(self, out: Path, started: datetime) -> bool:
++        """log.jsonl (one record a step) unchanged for STALL, counted from the
++        later of the session's start and the file's mtime."""
++        last = started
++        try:
++            written = datetime.fromtimestamp((out / host.LOG).stat().st_mtime, timezone.utc)
++        except OSError:                         # no log yet
++            written = None
++        if written is not None and written > last:
++            last = written
++        return self.now() - last >= STALL
++
+     def _heartbeat(self, out: Path) -> None:
+         now = self.now()
+         self.state = step.note_checkpoint(step.touch(self.state, now, progress(out / host.LOG)),
+                                           self._newest(out), now)
+         self._push("heartbeat")
+         self._retry_pending()
+ 
+     # ---- hand-offs ------------------------------------------------------- #
+ 
+     def _retry_pending(self) -> None:
+         for record in list(self.state["pending"]):
+             if self._stop:
+                 return                          # never begin an upload after a stop
+             name = record["name"]
+             if self._upload(name):
+                 self.state = step.handed_off(self.state, name, self.now())
+                 self._push(f"handed off {name}")
++            elif self._stop:
++                return                          # cut short by the stop: no alert now
+             elif (name not in self._overdue and self.now()
+                   - datetime.fromisoformat(record["finished"]) > PENDING_ALERT):
+                 self._overdue.add(name)
+                 self._alert(f"{name}: hand-off pending since {record['finished']}")
+ 
+     def _upload(self, name: str) -> bool:
+         out = self._out(name)
+         files = [out / host.FINAL_EVAL, out / host.LOG, self.home / "data" / "provenance.json",
+                  host.newest_checkpoint(out)]
+         if any(f is None or not f.is_file() for f in files):
+             log(f"{name}: a hand-off file is missing from {out} or the data dir")
+             return False
+-        return host.upload(self.scratch, name, files)
++        began = self.now()
++        ok = self.upload(name, files, lambda: self._stop)
++        log(f"{name}: hand-off upload {'done' if ok else 'failed'} after "
++            f"{(self.now() - began).total_seconds():.0f} s")
++        return ok
+ 
+     # ---- helpers --------------------------------------------------------- #
+ 
+     def _out(self, name: str) -> Path:
+         return self.home / "runs" / name
+ 
+     @staticmethod
+     def _newest(out: Path) -> Optional[str]:
+         checkpoint = host.newest_checkpoint(out)
+         return checkpoint.name if checkpoint is not None else None
+@@ -355,24 +409,40 @@ class Runner:
+         if alert is not None and alert["message"] == message:
+             return
+         self.state = step.set_alert(self.state, message, self.now())
+         self._push("alert")
+ 
+     def _push(self, message: str) -> None:
+         if not self.clone.push_state(self.state, message):
+             log(f"push of {message!r} failed; the next push carries the state")
+ 
+     def _wait(self, duration: timedelta) -> None:
+-        """Sleep in poll_seconds slices, ending early on a stop."""
++        """Sleep in poll_seconds slices, ending early on a stop. With a live run,
++        a heartbeat push whenever `updated` is HEARTBEAT old, so a long wait (low
++        disk, wrong GPU, data, a crash backoff) never reads as a silent PC."""
+         end = self.now() + duration
+         while not self._stop:
++            self._keep_fresh()
+             left = (end - self.now()).total_seconds()
+             if left <= 0:
+                 return
+             self.sleep(min(self.poll_seconds, left))
+ 
++    def _keep_fresh(self) -> None:
++        if self.state["run"] is None:
++            return
++        now = self.now()
++        try:
++            if now - datetime.fromisoformat(self.state["updated"]) < HEARTBEAT:
++                return
++        except (TypeError, ValueError):         # never set, or unreadable: refresh it
++            pass
++        self.state = step.touch(self.state, now)
++        self._push("heartbeat")
++
+     def _public(self, error: Exception) -> str:
+         """An error's text without this machine's paths: the state is public."""
+         text = str(error)
+         for root in (self.clone.path, self.home):
+             text = text.replace(f"{root}/", "").replace(str(root), ".")
+-        return text
++        home = str(Path.home())
++        return text.replace(f"{home}/", "~/").replace(home, "~")
+diff --git a/deluge/local/status.py b/deluge/local/status.py
+index b798a5f..d92168c 100644
+--- a/deluge/local/status.py
++++ b/deluge/local/status.py
+@@ -1,21 +1,21 @@
+ """`python -m deluge.local status`: a read-only summary of the local runner.
+ 
+ Never writes (no git, no state push, no mkdir). Times are ages; no absolute path
+ is printed except `home` itself, on the first line (by `main`).
+ """
+ 
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+-from typing import Any, Dict, List, Optional, Tuple
++from typing import Any, Collection, Dict, List, Optional, Tuple
+ 
+-from . import QUEUE, STATE
++from . import QUEUE, RESULTS, STATE
+ from .runner import progress
+ 
+ DONE_SHOWN = 3
+ 
+ 
+ def age(text: Optional[str], now: datetime) -> str:
+     if not text:
+         return "never"
+     try:
+         then = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+@@ -54,21 +54,23 @@ def batch_shape(home: Path, entry: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+             config = load_train_config(root / train)
+         except Exception:                       # missing, or a broken config
+             continue
+         return config.total_tokens // config.global_batch_tokens, config.global_batch_tokens
+     return None
+ 
+ 
+ def render(state: Dict[str, Any], queue: Optional[List[Dict[str, Any]]],
+            log: Optional[Path], now: datetime, *,
+            total_steps: Optional[int] = None,
+-           batch_tokens: Optional[int] = None) -> str:
++           batch_tokens: Optional[int] = None,
++           exported: Collection[str] = ()) -> str:
++    """`exported`: the done names whose export.json is in the clone."""
+     lines = [f"status: {state.get('status')} (updated {age(state.get('updated'), now)})"]
+     run = state.get("run")
+     if run:
+         lines.append(f"run: {run.get('name')}, session {run.get('sessions')}")
+         seen = progress(log) if log is not None else None
+         if seen is None:
+             seen = run.get("progress") or None
+         if seen and seen.get("step") is not None:
+             step = seen["step"]
+             of = f" of {total_steps}" if total_steps else ""
+@@ -78,39 +80,47 @@ def render(state: Dict[str, Any], queue: Optional[List[Dict[str, Any]]],
+                 text = f"  {rate:,.0f} tok/s (median of the last step records)"
+                 if total_steps and batch_tokens:
+                     left = max(0, total_steps - step) * batch_tokens / rate
+                     text += f", ETA {duration(left)}"
+                 lines.append(text)
+         else:
+             lines.append(f"  no step yet, tokens seen {run.get('tokens_seen', 0)} "
+                          "at the last session's end")
+     else:
+         lines.append("run: none")
++    pending = state.get("pending") or []
+     if queue is None:
+         lines.append("queue: unreadable")
+     else:
+-        names = [e.get("name") for e in queue
+-                 if not (run and e.get("name") == run.get("name"))]
++        # what is left: neither done, pending nor live
++        ran = {r.get("name") for r in (state.get("done") or []) + pending}
++        if run:
++            ran.add(run.get("name"))
++        names = [e.get("name") for e in queue if e.get("name") not in ran]
+         lines.append("queue: " + (", ".join(map(str, names)) if names else "empty"))
+-    pending = state.get("pending") or []
+-    lines.append("pending hand-offs: " + (", ".join(map(str, pending)) if pending else "none"))
++    if pending:
++        lines.append("pending hand-offs:")
++        for r in pending:
++            lines.append(f"  {r.get('name')}: finished {age(r.get('finished'), now)}")
++    else:
++        lines.append("pending hand-offs: none")
+     alert = state.get("alert")
+     if alert:
+         lines.append(f"ALERT ({age(alert.get('time'), now)}): {alert.get('message')}")
+     else:
+         lines.append("alert: none")
+     done = (state.get("done") or [])[-DONE_SHOWN:]
+     if done:
+         lines.append("done (latest last):")
+         for r in done:
+             outcome = "failed" if r.get("failed") else (
+-                "exported" if r.get("export") else "not exported")
++                "exported" if r.get("name") in exported else "handed off")
+             lines.append(f"  {r.get('name')}: {outcome}, {age(r.get('finished'), now)}")
+     else:
+         lines.append("done: none")
+     return "\n".join(lines)
+ 
+ 
+ def status(home: Path, now: Optional[datetime] = None) -> str:
+     import json
+     from .queue import load_queue
+     now = now or datetime.now(timezone.utc)
+@@ -126,14 +136,17 @@ def status(home: Path, now: Optional[datetime] = None) -> str:
+         return f"{head}\nthe state file is unreadable"
+     queue: Optional[List[Dict[str, Any]]]
+     try:
+         queue = load_queue(clone / QUEUE)
+     except Exception:
+         queue = None
+     run = state.get("run")
+     log = home / "runs" / str(run["name"]) / "log.jsonl" if run and run.get("name") else None
+     shape = batch_shape(home, run["entry"]) if run and isinstance(run.get("entry"), dict) \
+         else None
++    exported = {r.get("name") for r in state.get("done") or []
++                if (clone / RESULTS / str(r.get("name")) / "export.json").is_file()}
+     text = render(state, queue, log, now,
+                   total_steps=shape[0] if shape else None,
+-                  batch_tokens=shape[1] if shape else None)
++                  batch_tokens=shape[1] if shape else None,
++                  exported=exported)
+     return f"{head}\n{text}"
+diff --git a/deluge/local/step.py b/deluge/local/step.py
+index 3313765..447a969 100644
+--- a/deluge/local/step.py
++++ b/deluge/local/step.py
+@@ -78,22 +78,22 @@ def pick(state: State, queue, taken: Set[str], now: datetime
+     fresh = []
+     chosen = None
+     for entry in queue:
+         name = entry["name"]
+         if name in mine:
+             continue
+         if name in taken:
+             # One alert per name, ever (R15): `skipped` remembers who was told.
+             if name not in new["skipped"]:
+                 new["skipped"].append(name)
+-                fresh.append(f"{name}: name already used by the Kaggle chain "
+-                             f"or Vast; rename it")
++                fresh.append(f"{name}: name already used by the Kaggle chain, "
++                             f"Vast or an exported run; rename it")
+             continue
+         chosen = entry
+         break
+     if fresh:
+         _alert(new, "; ".join(fresh), now)
+     return new, chosen
+ 
+ 
+ def start(state: State, entry: Dict[str, Any], commit: str, now: datetime) -> State:
+     new = _next(state, now)
+@@ -124,34 +124,56 @@ def after_session(state: State, session: Session, now: datetime) -> Tuple[State,
+     run["tokens_seen"] = session.tokens_seen
+ 
+     if session.exit_code == DONE:
+         new["pending"].append(done_record(run, now, failed=False))
+         new["run"] = None
+         new["status"] = "idle"
+         return new, "handoff"
+     if session.stop_requested:
+         new["status"] = "stopped"
+         return new, "stopped"
++    return _crash(new, session.tokens_seen > previous,
++                  f"last exit code {session.exit_code}", now)
+ 
+-    progressed = session.tokens_seen > previous
++
++def _crash(new: State, progressed: bool, last: str, now: datetime) -> Tuple[State, str]:
++    """The crash rule on `new` (already a copy): progress since the last session
++    resets the streak; MAX_CRASHES in a row fail the run."""
++    run = new["run"]
+     run["crash_streak"] = 1 if progressed else run["crash_streak"] + 1
+     if run["crash_streak"] < MAX_CRASHES:
+         new["status"] = "running"
+         return new, "retry"
+     new["done"].append(done_record(run, now, failed=True))
+     new["run"] = None
+     new["status"] = "idle"
+-    _alert(new, f"{run['name']}: gave up after {MAX_CRASHES} crashes in a row "
+-                f"(last exit code {session.exit_code})", now)
++    _alert(new, f"{run['name']}: gave up after {MAX_CRASHES} crashes in a row ({last})", now)
+     return new, "failed"
+ 
+ 
++def close_open_session(state: State, tokens_seen: int, now: datetime
++                       ) -> Tuple[State, Optional[str]]:
++    """A session left open (`end` null) because the runner died mid-session (a
++    power cut, SIGKILL), closed as a crash: `end` now, `exit_code` null, the
++    crash rule applied with the tokens its log reached. (state, None) when the
++    live run has no open session. A run that takes the machine down on every
++    start so fails after MAX_CRASHES."""
++    run = state["run"]
++    if not run or not run["history"] or run["history"][-1]["end"] is not None:
++        return state, None
++    new = _next(state, now)
++    run = new["run"]
++    run["history"][-1]["end"] = _iso(now)
++    previous, run["tokens_seen"] = run["tokens_seen"], tokens_seen
++    return _crash(new, tokens_seen > previous, "the runner died mid-session", now)
++
++
+ def refuse(state: State, why: str, now: datetime) -> State:
+     new = _next(state, now)
+     if new["run"]:
+         new["done"].append(done_record(new["run"], now, failed=True))
+         new["run"] = None
+     new["status"] = "idle"
+     _alert(new, why, now)
+     return new
+ 
+ 
+diff --git a/deluge/local/upload.py b/deluge/local/upload.py
+new file mode 100644
+index 0000000..51f29b0
+--- /dev/null
++++ b/deluge/local/upload.py
+@@ -0,0 +1,103 @@
++"""A hand-off upload in a child process, cut off at a time limit.
++
++Bucket uploads always go through hf_xet (HF_HUB_DISABLE_XET does not apply to
++them), and hf_xet hung on this machine once. In the runner's own process a hung
++upload would hang the runner, at a heartbeat inside the training watch loop. So
++each upload runs as `python -m deluge.local.upload <bucket> <name> <files...>`
++in its own process group; at UPLOAD_LIMIT, or as soon as a stop is requested,
++the whole group is killed and the upload counts as failed: the hand-off stays
++pending and is retried. Scratch.upload adds before it deletes, so a kill leaves
++the folder with two checkpoints at worst, never none.
++
++The child imports deluge from its working directory (the runner's clone), reads
++the same token as the runner (huggingface_hub's get_token) and runs with
++HF_HUB_DISABLE_XET=1, as the runner does.
++"""
++
++import os
++import signal
++import subprocess
++import sys
++import time
++from datetime import timedelta
++from pathlib import Path
++from typing import Callable, List, Optional, Sequence
++
++UPLOAD_LIMIT = timedelta(minutes=45)
++POLL = 1.0                      # seconds between checks for a stop
++
++
++def log(message: str) -> None:
++    print(f"[local] {message}", flush=True)
++
++
++def command(bucket: str, name: str, files: Sequence[Path],
++            python: str = sys.executable) -> List[str]:
++    return [python, "-m", "deluge.local.upload", bucket, name, *map(str, files)]
++
++
++def run_limited(cmd: List[str], limit: timedelta,
++                stopping: Callable[[], bool] = lambda: False,
++                cwd: Optional[Path] = None) -> bool:
++    """True when cmd exits 0 within `limit`. At the limit, or once stopping(),
++    SIGKILL to its whole process group, and False."""
++    env = {**os.environ, "HF_HUB_DISABLE_XET": "1"}
++    try:
++        proc = subprocess.Popen(cmd, cwd=None if cwd is None else str(cwd), env=env,
++                                stdin=subprocess.DEVNULL, start_new_session=True)
++    except OSError as error:
++        log(f"the upload did not start: {error!r}")
++        return False
++    deadline = time.monotonic() + limit.total_seconds()
++    while not stopping():
++        left = deadline - time.monotonic()
++        if left <= 0:
++            log(f"upload cut off at the {limit.total_seconds() / 60:.0f} min limit")
++            break
++        try:
++            return proc.wait(timeout=min(POLL, left)) == 0
++        except subprocess.TimeoutExpired:
++            continue
++    if proc.poll() is not None:
++        return proc.returncode == 0
++    try:
++        os.killpg(proc.pid, signal.SIGKILL)
++    except (ProcessLookupError, PermissionError):
++        pass
++    proc.wait()
++    return False
++
++
++class ChildUpload:
++    """The runner's `upload(name, files, stopping) -> bool`, one child per call."""
++
++    def __init__(self, bucket: str, limit: timedelta = UPLOAD_LIMIT,
++                 python: str = sys.executable, cwd: Optional[Path] = None):
++        self.bucket, self.limit, self.python, self.cwd = bucket, limit, python, cwd
++
++    def __call__(self, name: str, files: Sequence[Path],
++                 stopping: Callable[[], bool] = lambda: False) -> bool:
++        return run_limited(command(self.bucket, name, files, self.python), self.limit,
++                           stopping, self.cwd)
++
++
++def _scratch(bucket: str):
++    from huggingface_hub import HfApi, get_token
++    from ..vast.scratch import Scratch
++    return Scratch(bucket, HfApi(token=get_token()))
++
++
++def main(argv: Optional[List[str]] = None) -> int:
++    """The child: 0 when host.upload (with its retries) succeeded, else 1."""
++    os.environ["HF_HUB_DISABLE_XET"] = "1"     # before huggingface_hub is imported
++    args = sys.argv[1:] if argv is None else argv
++    if len(args) < 3:
++        print("usage: python -m deluge.local.upload BUCKET NAME FILE...", file=sys.stderr)
++        return 2
++    from ..vast import host
++    bucket, name, files = args[0], args[1], [Path(f) for f in args[2:]]
++    return 0 if host.upload(_scratch(bucket), name, files) else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/deluge/local/watch.py b/deluge/local/watch.py
+index 9536055..aafbb4a 100644
+--- a/deluge/local/watch.py
++++ b/deluge/local/watch.py
+@@ -1,42 +1,44 @@
+ """Alert check for the local runner's public state file.
+ 
+ Run by .github/workflows/local-watch.yml: a failed run is what emails the owner.
+ On a push it fails when the state carries an alert the commit before the push did
+-not; on the daily schedule it fails when a `running` state has gone quiet.
++not; on the 6-hourly schedule it fails when a `running` state has gone quiet for
++SILENCE (the runner refreshes it at least every 6 h, waits included).
+ """
+ 
+ import argparse
+ import json
+ import subprocess
+ import sys
+ from datetime import datetime, timedelta, timezone
+ from typing import Any, Dict, Optional
+ 
+ from . import STATE
+ 
+ State = Dict[str, Any]
++SILENCE = timedelta(hours=13)       # two 6 h heartbeats missed, and an hour's slack
+ 
+ 
+ def new_alert(previous: Optional[State], current: State) -> Optional[str]:
+     """The current alert's message when it is set and differs from the previous one.
+ 
+     The whole {"message", "time"} object is compared, so the same message raised
+     again later (a new time) fires again.
+     """
+     alert = current.get("alert")
+     if not alert or alert == (previous or {}).get("alert"):
+         return None
+     return alert["message"]
+ 
+ 
+-def silent(state: State, now: datetime, limit: timedelta = timedelta(hours=24)) -> bool:
++def silent(state: State, now: datetime, limit: timedelta = SILENCE) -> bool:
+     """A `running` state not updated for longer than `limit` (or never)."""
+     if state.get("status") != "running":
+         return False
+     try:
+         updated = datetime.fromisoformat(state["updated"])
+     except (KeyError, TypeError, ValueError):
+         return True
+     if updated.tzinfo is None:
+         updated = updated.replace(tzinfo=timezone.utc)
+     return now - updated > limit
+diff --git a/docs/local.md b/docs/local.md
+index 4e338a5..83992f1 100644
+--- a/docs/local.md
++++ b/docs/local.md
+@@ -14,27 +14,30 @@ touched. A second service keeps Claude Remote Control running in
+ 
+ ## Setup
+ 
+ Once:
+ 
+ ```
+ ~/dev/Deluge/ops/local/setup.sh
+ ```
+ 
+ It clones the repo into `~/.local/share/deluge-local/clone` (with the `store`
+-credential helper), makes a venv there with the pinned torch, triton, numpy,
+-pyyaml and huggingface_hub, copies the two units into `~/.config/systemd/user/`
+-and reloads systemd. It enables and starts nothing, and it is safe to run again
+-(an existing clone and venv are reused). After pulling a change to a unit file,
+-run it again to copy the new one.
++credential helper), makes a venv there with the pinned versions (torch
++2.14.0+cu130, triton 3.8.0, numpy 2.5.4, pyyaml 6.0.3, huggingface_hub 1.33.0
++and hf-xet 1.8.0, as the Vast image had it: bucket uploads always go through
++hf-xet), copies the two units into `~/.config/systemd/user/` and reloads
++systemd. It enables and starts nothing, and it is safe to run again (an
++existing clone and venv are reused). After pulling a change to a unit file, run
++it again to copy the new one.
+ 
+-Then:
++Then log in to Claude Code once (`claude` in a terminal) before enabling
++claude-remote: the service cannot log in by itself. Then:
+ 
+ ```
+ systemctl --user enable --now claude-remote
+ ```
+ 
+ and check the BIOS has "Restore on AC power loss" set to power on. Linux
+ cannot see that setting; without it a power cut leaves the PC off.
+ 
+ Remote Control runs as a plain user service and needs no terminal (checked
+ 2026-12-04: it connected, attached a session and stayed active), so no `tmux`
+@@ -45,112 +48,167 @@ the real interface.
+ ## Nights
+ 
+ At bedtime:
+ 
+ ```
+ systemctl --user start deluge-local
+ ```
+ 
+ The service is not enabled, so it does not start by itself. Rebooting into
+ Windows in the morning stops it cleanly: the trainer saves, the state says
+-`stopped`, and nothing alerts.
++`stopped`, and nothing alerts. A reboot or shutdown gives the user manager
++120 s (not the unit's 300 s); the trainer's save fits in that. The `stopped`
++push is best effort (the network may already be down), but it is committed in
++the clone first, so the next start reads it and pushes it.
+ 
+ ## Away
+ 
+ Before leaving:
+ 
+ ```
+ systemctl --user enable --now deluge-local
+ ```
+ 
+ It then starts at every login, so after any reboot that lands in Linux (SDDM
+-autologin) it resumes from the last checkpoint. Back home, if you want nights
+-only again:
++autologin) it resumes from the last checkpoint.
++
++While away, a `stopped` status is never alerted: a reboot that lands in
++Windows, or a runner that cannot start after a pushed code change, stays
++quiet. So check `status` from the phone every couple of days (a Remote Control
++session; if that is offline too, the PC is off or in Windows), and do not push
++untested changes to `deluge/local/` while away: the runner runs its clone's
++latest code on its next start, and each hand-off upload runs
++`deluge/local/upload.py` and `deluge/vast/` from the clone as it is then.
++
++Back home, if you want nights only again:
+ 
+ ```
+ systemctl --user disable deluge-local
+ ```
+ 
+ ## Status
+ 
+ ```
+ cd ~/dev/Deluge && .venv/bin/python -m deluge.local status
+ ```
+ 
+ It prints the live run, its step, tokens seen, tokens/s and time left, the
+-queue behind it, pending hand-offs, the alert and the last finished runs. A
+-phone session can run it too.
++queue left (entries not done, pending or live), pending hand-offs with how
++long ago they finished, the alert and the last finished runs: `exported` once
++the export workflow has committed the run's `export.json`, `handed off` before
++that, or `failed`. A phone session can run it too.
+ 
+ To watch live:
+ 
+ ```
+ journalctl --user -u deluge-local -f
+ tail -f ~/.local/share/deluge-local/runs/<name>/train.out
+ ```
+ 
+-The runner owns `.github/local/state.json`. Edit it by hand only while the
+-runner is stopped: a hand edit made during a run is overwritten. (The file is
+-public, so it holds names, commits, times and counts only.)
++The runner owns `.github/local/state.json`. Edit it on master (from
++`~/dev/Deluge` or GitHub) only while the runner is stopped; it is picked up at
++the next start, since the runner pulls before it reads the state. A hand edit
++made while it runs is overwritten. If the file is unreadable (a write cut
++short, a typo), the runner falls back to the copy in its clone's last commit,
++then to master's; if neither is readable (a typo pushed to master), it starts
++from an empty state and alerts. (The file is public, so it holds names,
++commits, times and counts only.)
+ 
+ ## Adding a run from the phone
+ 
+ In a Remote Control session (approve each command in the app): edit
+ `configs/local/runs.yaml`, commit with a message starting `local:`, and push.
+ The runner pulls before it picks, so the run is taken after the current one.
+ A fix pushed mid-batch reaches the next run that starts, not one already
+ running. Run names must be unused across the Kaggle, Vast and local state
+-files.
++files, and must have no `docs/results/runs/<name>/`. A name that already ran
++here is skipped without an email: to run it again, use a new name (below).
++
++## Reviving a failed run
++
++A failed run is never run again under its name. To give it another go from
++its last checkpoint, copy its run directory to a new name first:
++
++```
++cp -r ~/.local/share/deluge-local/runs/<old> ~/.local/share/deluge-local/runs/<new>
++```
++
++then queue `<new>` (same model and train config) in `configs/local/runs.yaml`
++and push. It resumes from the copied checkpoint in `runs/<new>/`, on the code
++at master when it starts. Copy before queueing, or it may start from step 0.
+ 
+ ## What each email means
+ 
+ GitHub emails you when `local-watch` fails. Each new alert emails once. The
+ alert text is also in `status`.
+ 
+-- **Gave up on a run:** the trainer crashed 3 times in a row without progress.
++- **Gave up on a run:** the trainer crashed 3 times in a row without progress
++  (the runner waits 10 min after the first crash and 30 min after the
++  second). "the runner died mid-session" means the runner itself was cut off
++  during each session (a power cut, or something taking the machine down).
+   The run is marked failed and the runner moved on. Read
+-  `runs/<name>/train.out` and the journal.
++  `runs/<name>/train.out` and the journal; to retry it, see "Reviving a
++  failed run".
++- **No training progress for 30 min:** `log.jsonl` stopped changing (a driver
++  hang, say). The runner killed the trainer and counts it as a crash, so it is
++  retried from the last checkpoint.
+ - **Refused a run:** it will not start, and the message says why: a missing
+   config, the code imports from outside the run's worktree, the state records a
+   checkpoint but none is on disk, or no `final_eval.json` where one is needed.
+-- **Name already taken:** the run's name is used in the Kaggle or Vast state
+-  or already finished here. Rename it in `runs.yaml`.
++- **Name already taken:** the run's name is used in the Kaggle or Vast state,
++  or has results in `docs/results/runs/`. Rename it in `runs.yaml`. (A name
++  that already ran here is skipped without an email.)
++- **State file unreadable:** no readable state in the clone, its last commit
++  or master, so the runner started from an empty state. The `done` history is
++  still in git: with the runner stopped, restore the file from an earlier
++  commit on master.
+ - **Hand-off pending 6 h:** a finished run has not reached the scratch bucket.
+-  The runner keeps retrying; check the network and the Hub login.
++  The runner keeps retrying (each upload is cut off after 45 min); check the
++  network and the Hub login.
+ - **Data failing its checksums:** the downloaded dataset does not match.
+   Nothing trains until it does.
+ - **Data fetch failing for an hour:** the Hub or network is down.
+ - **Low disk (under 20 GB):** no new run starts. Clean `runs/` (below).
+ - **Wrong GPU:** the device is not the one the run asks for.
+ - **No sleep block:** `systemd-inhibit` failed, so the PC may suspend mid-run.
+-- **Runner restarted 3 times in 6 h:** systemd keeps bringing it back, but
+-  something is crashing it. Read `journalctl --user -u deluge-local`.
+-- **Silent for 24 h:** the daily check found `running` with no update for a
+-  day: the PC is off, stuck in Windows or crashed. If the BIOS setting is
+-  right, check the power.
++- **Runner restarted 3 times in 6 h:** systemd keeps bringing it back (each
++  time a little later, up to 1 h apart), but something is crashing it. Read
++  `journalctl --user -u deluge-local`.
++- **Silent for 13 h:** the check, every 6 h, found `running` with no update
++  for 13 h (the runner refreshes it at least every 6 h, also while it waits):
++  the PC is off, stuck in Windows or crashed. If the BIOS setting is right,
++  check the power.
+ 
+ ## Stopping
+ 
+ ```
+ systemctl --user stop deluge-local
+ ```
+ 
+-The runner stops the trainer, which saves; allow up to 5 minutes. State goes
+-to `stopped` and the daily check ignores it. If it was enabled for being away,
+-also `systemctl --user disable deluge-local`.
++The runner stops the trainer, which saves; the unit allows 300 s for that
++(a reboot or shutdown, 120 s). State goes to `stopped` and the silence check
++ignores it. If it was enabled for being away, also `systemctl --user disable
++deluge-local`.
+ 
+ ## Cleaning up
+ 
+ After the batch, once every run is handed off (`status` shows no pending
+ hand-offs and the checkpoints are in `HeyLain/deluge-runs`):
+ 
+ ```
+-rm -rf ~/.local/share/deluge-local/runs/<name> ~/.local/share/deluge-local/worktrees/<name>
++rm -rf ~/.local/share/deluge-local/runs/<name>
++git -C ~/.local/share/deluge-local/clone worktree remove --force ~/.local/share/deluge-local/worktrees/<name>
+ ```
+ 
++The worktree goes through git so the clone forgets it too. If it was already
++deleted with `rm -rf`, run `git -C ~/.local/share/deluge-local/clone worktree
++prune`.
++
+ Keep `data/` (the dataset) unless the disk needs it. Whole removal: stop and
+ disable both services, delete `~/.config/systemd/user/deluge-local.service`
+ and `claude-remote.service`, run `systemctl --user daemon-reload`, then delete
+ `~/.local/share/deluge-local/`.
+ 
+ ## Rehearsal
+ 
+-Not yet run.
++Not yet run. When it is, record with its numbers how long each hand-off
++upload took (the journal's `<name>: hand-off upload done after <n> s` lines).
+diff --git a/ops/local/deluge-local.service b/ops/local/deluge-local.service
+index 3f3ed20..479b8b3 100644
+--- a/ops/local/deluge-local.service
++++ b/ops/local/deluge-local.service
+@@ -2,17 +2,21 @@
+ Description=Deluge local runner (batch 2 on this PC's GPU)
+ After=network-online.target
+ Wants=network-online.target
+ 
+ [Service]
+ WorkingDirectory=%h/.local/share/deluge-local/clone
+ ExecStart=%h/.local/share/deluge-local/venv/bin/python -m deluge.local run
+ Environment=HF_HUB_DISABLE_XET=1
+ Restart=on-failure
+ RestartSec=60
++# A crash loop backs off: 60 s growing to 1 h over 5 restarts, so it cannot push a
++# "runner started" commit every minute.
++RestartSteps=5
++RestartMaxDelaySec=1h
+ # The runner stops its trainer itself (the trainer saves on SIGTERM), so give it
+ # time. mixed: SIGTERM goes to the runner only; SIGKILL to the rest at the timeout.
+ TimeoutStopSec=300
+ KillMode=mixed
+ 
+ [Install]
+ WantedBy=default.target
+diff --git a/ops/local/setup.sh b/ops/local/setup.sh
+index a772eb7..da5e0f6 100755
+--- a/ops/local/setup.sh
++++ b/ops/local/setup.sh
+@@ -24,24 +24,25 @@ git -C "$clone" config credential.helper store
+ 
+ # 2. The venv (reused if it exists).
+ if [ -x "$venv/bin/python" ]; then
+     echo "venv: reusing $venv"
+ else
+     uv venv --python 3.14 "$venv"
+     echo "venv: created $venv"
+ fi
+ 
+ # 3. The pinned versions. deluge itself is not installed: it is imported from
+-# the working directory (the clone, or a run's worktree).
++# the working directory (the clone, or a run's worktree). hf-xet is pinned as the
++# Vast image's was: bucket uploads always go through it.
+ uv pip install --python "$venv/bin/python" --extra-index-url "$torch_index" \
+     "torch==2.14.0+cu130" "triton==3.8.0" "numpy==2.5.4" \
+-    "pyyaml==6.0.3" "huggingface_hub==1.33.0"
++    "pyyaml==6.0.3" "huggingface_hub==1.33.0" "hf-xet==1.8.0"
+ echo "venv: pinned versions installed"
+ 
+ # 4. Copy (not link) the units, then reload.
+ mkdir -p "$units"
+ install -m 644 "$repo/ops/local/deluge-local.service" "$units/deluge-local.service"
+ install -m 644 "$repo/ops/local/claude-remote.service" "$units/claude-remote.service"
+ systemctl --user daemon-reload
+ echo "units: installed into $units; systemd reloaded"
+ 
+ cat <<'NEXT'
+diff --git a/tests/fixtures/local_fake_trainer.py b/tests/fixtures/local_fake_trainer.py
+index 7a01e79..ac30713 100644
+--- a/tests/fixtures/local_fake_trainer.py
++++ b/tests/fixtures/local_fake_trainer.py
+@@ -1,25 +1,35 @@
+ """Stands in for deluge.train: sleeps until SIGTERM, "saves", exits 2.
+ 
+-Usage: local_fake_trainer.py DIR [crash]. Touches DIR/ready once its handler
+-is installed, DIR/saving once it has put back the default SIGTERM action (as
+-deluge.train does before its stop-point save, so a second SIGTERM kills it
+-mid-save), and DIR/saved after the "save"; "crash" exits 1 at once.
++Usage: local_fake_trainer.py DIR [crash|helper]. Touches DIR/ready once its
++handler is installed, DIR/saving once it has put back the default SIGTERM action
++(as deluge.train does before its stop-point save, so a second SIGTERM kills it
++mid-save), and DIR/saved after the "save"; "crash" exits 1 at once. "helper"
++first starts a child in its process group that ignores SIGTERM (a stand-in for
++a stuck compiler or data worker) and writes its pid to DIR/helper.pid.
+ """
++import os
+ import signal
++import subprocess
+ import sys
+ import time
+ from pathlib import Path
+ 
+ out = Path(sys.argv[1])
+-if len(sys.argv) > 2 and sys.argv[2] == "crash":
++mode = sys.argv[2] if len(sys.argv) > 2 else ""
++if mode == "crash":
+     sys.exit(1)
++if mode == "helper":
++    helper = subprocess.Popen([sys.executable, "-c",
++                               "import signal, time; signal.signal(signal.SIGTERM, "
++                               "signal.SIG_IGN); time.sleep(120)"])
++    (out / "helper.pid").write_text(str(helper.pid))
+ 
+ stopping = []
+ signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
+ (out / "ready").touch()
+ while not stopping:
+     time.sleep(0.05)
+ signal.signal(signal.SIGTERM, signal.SIG_DFL)
+ (out / "saving").touch()
+ time.sleep(1)
+ (out / "saved").touch()
+diff --git a/tests/test_local_cli.py b/tests/test_local_cli.py
+index 6b16afb..d590db2 100644
+--- a/tests/test_local_cli.py
++++ b/tests/test_local_cli.py
+@@ -58,10 +58,22 @@ def test_gpu_name_first_line_or_empty(monkeypatch):
+         return subprocess.CompletedProcess(cmd, 0, stdout="NVIDIA GeForce RTX 5070 Ti \nother\n")
+ 
+     monkeypatch.setattr(cli.subprocess, "run", fake)
+     assert cli.gpu_name() == "NVIDIA GeForce RTX 5070 Ti"
+ 
+     def fail(cmd, **kw):
+         raise FileNotFoundError("nvidia-smi")
+ 
+     monkeypatch.setattr(cli.subprocess, "run", fail)
+     assert cli.gpu_name() == ""
++
++
++def test_build_runner_hands_off_through_a_child_upload(tmp_path, monkeypatch):
++    import huggingface_hub
++    from deluge.local.upload import UPLOAD_LIMIT, ChildUpload
++    monkeypatch.setattr(huggingface_hub, "get_token", lambda: "hf_test")
++    (tmp_path / "clone/configs/vast").mkdir(parents=True)
++    (tmp_path / "clone/configs/vast/vast.yaml").write_text("scratch_bucket: o/scratch\n")
++    runner = cli.build_runner(tmp_path)
++    assert isinstance(runner.upload, ChildUpload)
++    assert runner.upload.bucket == "o/scratch" and runner.upload.limit == UPLOAD_LIMIT
++    assert runner.upload.cwd == tmp_path / "clone"
+diff --git a/tests/test_local_ops.py b/tests/test_local_ops.py
+index e24b9a1..5a89fd6 100644
+--- a/tests/test_local_ops.py
++++ b/tests/test_local_ops.py
+@@ -15,20 +15,21 @@ def _section(text, name):
+ 
+ 
+ def _keys(text, name):
+     return [line.strip() for line in _section(text, name).splitlines() if "=" in line]
+ 
+ 
+ def test_runner_unit():
+     text = (OPS / "deluge-local.service").read_text()
+     service = _keys(text, "Service")
+     for line in ("TimeoutStopSec=300", "Restart=on-failure", "RestartSec=60",
++                 "RestartSteps=5", "RestartMaxDelaySec=1h",
+                  "KillMode=mixed", "Environment=HF_HUB_DISABLE_XET=1",
+                  "WorkingDirectory=%h/.local/share/deluge-local/clone"):
+         assert line in service
+     assert ("ExecStart=%h/.local/share/deluge-local/venv/bin/python "
+             "-m deluge.local run") in service
+     assert "After=network-online.target" in _keys(text, "Unit")
+     assert "WantedBy=default.target" in _keys(text, "Install")
+ 
+ 
+ def test_remote_unit():
+@@ -52,21 +53,44 @@ def test_setup_script():
+     text = script.read_text()
+     assert "set -euo pipefail" in text
+     assert "systemctl --user enable" not in text
+     assert not re.search(r"systemctl\s+(--user\s+)?(enable|start|restart)", text)
+     assert not re.search(r"systemctl[^\n]*\b(enable|start)\b", text)
+     assert "ln -s" not in text
+     assert "install -m 644" in text
+     assert "systemctl --user daemon-reload" in text
+     assert "https://download.pytorch.org/whl/cu130" in text
+     for pin in ("torch==2.14.0+cu130", "triton==3.8.0", "numpy==2.5.4",
+-                "pyyaml==6.0.3", "huggingface_hub==1.33.0"):
++                "pyyaml==6.0.3", "huggingface_hub==1.33.0", "hf-xet==1.8.0"):
+         assert pin in text
+ 
+ 
+ def test_runbook_exists():
+     text = RUNBOOK.read_text()
+     for needle in ("33.88", "systemctl --user start deluge-local",
+                    "enable --now deluge-local", "Restore on AC power loss",
+                    "deluge.local status", "state.json", "journalctl --user -u deluge-local -f",
+                    "## Rehearsal", "Not yet run"):
+         assert needle in text
++
++
++def test_runbook_covers_the_final_review_fixes():
++    text = " ".join(RUNBOOK.read_text().split())        # wrapping does not matter
++    for needle in (
++            "log in to Claude Code once",                                   # F14
++            "git -C ~/.local/share/deluge-local/clone worktree remove --force "
++            "~/.local/share/deluge-local/worktrees/<name>",
++            "worktree prune",
++            "check `status` from the phone every couple of days",
++            "do not push untested changes to `deluge/local/`",
++            "only while the runner is stopped",                              # F4
++            "picked up at the next start",
++            "runs/<new>/",                                                  # F5 revive
++            "hf-xet 1.8.0",                                                  # F7
++            "upload took",
++            "120 s",                                                         # F8
++            "every 6 h", "13 h",                                             # F9
++            "No training progress for 30 min",                               # F1
++            "State file unreadable",                                         # F3
++            "the runner died mid-session"):                                  # F12
++        assert needle in text, needle
++    assert "Silent for 24 h" not in text and "allow up to 5 minutes" not in text
+diff --git a/tests/test_local_process.py b/tests/test_local_process.py
+index c70a9d9..2daf501 100644
+--- a/tests/test_local_process.py
++++ b/tests/test_local_process.py
+@@ -81,20 +81,49 @@ def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
+     assert p.inhibited
+     assert held(p)
+     pgid = p.holder.pid
+     p.stop()
+     assert p.wait() == 2
+     assert not held(p)
+     with pytest.raises(ProcessLookupError):     # nothing of the holder's group lives on
+         os.killpg(pgid, 0)
+ 
+ 
++def gone(pid, group=False, seconds=5):
++    """No such process (or group) within a few seconds: an orphan is reaped by
++    whoever adopts it, a moment after it dies."""
++    end = time.time() + seconds
++    while True:
++        try:
++            (os.killpg if group else os.kill)(pid, 0)
++        except ProcessLookupError:
++            return True
++        if time.time() > end:
++            return False
++        time.sleep(0.05)
++
++
++def test_kill_ends_the_trainer_and_its_whole_group(procs, tmp_path):
++    p = make(procs, tmp_path, "helper", inhibit=False)
++    p.start()
++    wait_for(tmp_path / "ready")
++    helper = int((tmp_path / "helper.pid").read_text())
++    pgid = p.trainer.pid
++    p.kill()
++    p.kill()                      # idempotent
++    assert p.wait() == -signal.SIGKILL
++    assert not (tmp_path / "saving").exists()       # killed, not stopped
++    assert gone(helper)           # it ignores SIGTERM: only the group's SIGKILL ends it
++    assert gone(pgid, group=True)
++    p.kill()                      # safe after exit
++
++
+ def test_a_crash_returns_its_code(procs, tmp_path):
+     p = make(procs, tmp_path, "crash", inhibit=False)
+     p.start()
+     assert p.wait() == 1
+     assert p.poll() == 1
+     assert not p.inhibited
+ 
+ 
+ def test_a_missing_holder_does_not_stop_training(procs, tmp_path, monkeypatch):
+     monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+@@ -126,24 +155,46 @@ def test_train_command_pins_micro_batch_and_no_deadline(tmp_path):
+ 
+ 
+ def test_import_check_reports_the_worktrees_package(tmp_path):
+     (tmp_path / "deluge").mkdir()
+     (tmp_path / "deluge" / "__init__.py").write_text("")
+     found = import_check(sys.executable, tmp_path)
+     assert found == (tmp_path / "deluge" / "__init__.py").resolve()
+ 
+ 
+ def test_import_check_raises_when_the_command_fails(tmp_path):
+-    with pytest.raises(subprocess.CalledProcessError):
++    with pytest.raises(RuntimeError, match="exit 1"):
+         import_check("false", tmp_path)
+ 
+ 
++def test_import_check_keeps_the_childs_stderr(tmp_path):
++    (tmp_path / "deluge").mkdir()
++    (tmp_path / "deluge" / "__init__.py").write_text("raise ImportError('broken on purpose')\n")
++    with pytest.raises(RuntimeError, match="broken on purpose"):
++        import_check(sys.executable, tmp_path)
++
++
++def test_import_check_truncates_a_long_stderr(tmp_path):
++    noisy = tmp_path / "noisy"
++    noisy.write_text("#!/bin/sh\nhead -c 100000 /dev/zero | tr '\\0' x >&2\necho END >&2\nexit 1\n")
++    noisy.chmod(0o755)
++    with pytest.raises(RuntimeError) as error:
++        import_check(str(noisy), tmp_path)
++    text = str(error.value)
++    assert len(text) < 2500 and text.rstrip().endswith("END")     # the end is what matters
++
++
++def test_import_check_with_no_output_is_a_clear_error(tmp_path):
++    with pytest.raises(RuntimeError, match="printed nothing"):
++        import_check("true", tmp_path)
++
++
+ @pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
+ def test_a_failed_start_leaves_no_sleep_block(procs, tmp_path):
+     (tmp_path / "file").write_text("")
+     p = TrainProcess([sys.executable, str(FAKE), str(tmp_path)], tmp_path,
+                      tmp_path / "file" / "train.out", f"deluge test {uuid.uuid4()}")
+     procs.append(p)
+     with pytest.raises(OSError):
+         p.start()
+     assert p.holder is None
+     assert not held(p)
+diff --git a/tests/test_local_repo.py b/tests/test_local_repo.py
+index a770567..e0c12d1 100644
+--- a/tests/test_local_repo.py
++++ b/tests/test_local_repo.py
+@@ -1,14 +1,15 @@
+ import json
+ import os
+ import subprocess
+ import time
++from datetime import datetime, timezone
+ 
+ import pytest
+ 
+ from deluge.local import STATE
+ from deluge.local.repo import TIMEOUT, Clone
+ from deluge.local.step import initial_state
+ 
+ 
+ def git(cwd, *args):
+     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+@@ -219,10 +220,91 @@ def test_a_stale_index_lock_is_cleared(repos):
+     lock = _index_lock(runner, TIMEOUT + 60)
+     assert clone.push_state({**initial_state(), "status": "running"}, "heartbeat") is True
+     assert not lock.exists()
+     assert git(repos["origin"], "log", "-1", "--format=%s", "master") == "local: heartbeat"
+ 
+ 
+ def test_a_fresh_index_lock_is_left_alone(repos):
+     lock = _index_lock(repos["runner"], 0)
+     repos["clone"].pull()
+     assert lock.exists()
++
++
++T = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
++UNREADABLE = "state file unreadable; started from an empty state"
++
++
++def test_head_is_origins_master_not_an_unpushed_state_commit(repos):
++    runner, human, origin, clone = repos["runner"], repos["human"], repos["origin"], repos["clone"]
++    gone = repos["tmp"] / "away.git"
++    origin.rename(gone)
++    assert clone.push_state({**initial_state(), "status": "running"}, "one") is False
++    gone.rename(origin)
++    local = git(runner, "rev-parse", "HEAD")            # the runner's unpushed state commit
++    pinned = clone.head()
++    assert pinned != local and pinned == git(origin, "rev-parse", "master")
++    (human / "queue.txt").write_text("r2\n")            # a phone pushes meanwhile: a rebase
++    git(human, "add", "queue.txt")
++    git(human, "commit", "-m", "queue r2")
++    git(human, "push", "origin", "master")
++    assert clone.push_state({**initial_state(), "status": "stopped"}, "two") is True
++    assert subprocess.run(["git", "merge-base", "--is-ancestor", pinned, "master"],
++                          cwd=origin).returncode == 0
++    # HEAD's commit was rewritten by the rebase: origin never received it
++    assert subprocess.run(["git", "cat-file", "-e", f"{local}^{{commit}}"],
++                          cwd=origin, capture_output=True).returncode != 0
++
++
++def _commit_state_text(path, text):
++    (path / STATE).parent.mkdir(parents=True, exist_ok=True)
++    (path / STATE).write_text(text)
++    git(path, "add", "-f", str(STATE))
++    git(path, "commit", "-m", "state")
++
++
++def test_an_unreadable_state_file_falls_back_to_head(repos):
++    runner, clone = repos["runner"], repos["clone"]
++    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}]}
++    assert clone.push_state(good, "one") is True
++    (runner / STATE).write_text('{"status": "runn')        # truncated by a power cut
++    assert clone.read_state() == good
++
++
++def test_an_unreadable_state_at_head_falls_back_to_origin(repos):
++    runner, clone = repos["runner"], repos["clone"]
++    good = {**initial_state(), "status": "stopped", "done": [{"name": "r0"}]}
++    assert clone.push_state(good, "one") is True
++    _commit_state_text(runner, '{"status": ')                # a typo, committed, not pushed
++    assert clone.read_state() == good
++
++
++def test_a_state_unreadable_everywhere_starts_empty_with_an_alert(repos):
++    runner = repos["runner"]
++    (runner / STATE).parent.mkdir(parents=True)
++    (runner / STATE).write_text("[1, 2")                     # neither HEAD nor origin has one
++    clone = Clone(runner, sleep=lambda s: None, now=lambda: T)
++    state = clone.read_state()
++    assert state["alert"] == {"message": UNREADABLE, "time": T.isoformat(timespec="seconds")}
++    assert {**state, "alert": None, "updated": None} == initial_state()
++
++    _commit_state_text(runner, "[1, 2]")                     # JSON, but not an object
++    git(runner, "push", "origin", "master")
++    assert clone.read_state()["alert"]["message"] == UNREADABLE
++
++
++def test_a_missing_state_file_is_a_fresh_start_without_an_alert(repos):
++    assert repos["clone"].read_state() == initial_state()
++
++
++def test_the_state_is_written_atomically(repos, monkeypatch):
++    runner, clone = repos["runner"], repos["clone"]
++    good = {**initial_state(), "status": "stopped"}
++    assert clone.push_state(good, "one") is True
++    before = (runner / STATE).read_text()
++
++    def boom(src, dst):
++        raise OSError("power cut")
++
++    monkeypatch.setattr(os, "replace", boom)
++    assert clone.push_state({**good, "status": "running"}, "two") is False
++    assert (runner / STATE).read_text() == before
++    assert sorted(p.name for p in (runner / STATE).parent.iterdir()) == [STATE.name]
+diff --git a/tests/test_local_runner.py b/tests/test_local_runner.py
+index a8b9932..8caa974 100644
+--- a/tests/test_local_runner.py
++++ b/tests/test_local_runner.py
+@@ -1,45 +1,51 @@
+ """The runner loop, driven entirely by fakes: no git, no network, no GPU and no
+ real sleeping. The fake clock moves only when the runner sleeps, and timers set
+ on it (`clock.at`) fire then, standing in for SIGTERM, a phone's queue edit or
+ the network coming back.
+ """
+ 
+ import copy
+ import json
++import os
+ import subprocess
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Optional
+ 
+ import pytest
+ import yaml
+ 
+ from deluge.local import QUEUE, step
+ from deluge.local.runner import Runner
++from deluge.local.upload import ChildUpload
+ from deluge.local.step import initial_state
+ from deluge.vast import host
+ 
+ T0 = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
+ C1 = "c1" + "0" * 38
+ C2 = "c2" + "0" * 38
+ TOKENS = 262_144                    # per step
+ SAVE = timedelta(seconds=45)        # a stopped trainer's stop-point save
+ TREE = ("configs/m.yaml", "configs/t.yaml", "deluge/__init__.py")
+ HANDOFF = {"final_eval.json", "log.jsonl", "provenance.json", "step-000000080.pt"}
+ 
+ 
+ def iso(hours=0.0):
+     return (T0 + timedelta(hours=hours)).isoformat(timespec="seconds")
+ 
+ 
++def iso_min(minutes):
++    return (T0 + timedelta(minutes=minutes)).isoformat(timespec="seconds")
++
++
+ def entry(name, **kw):
+     e = {"name": name, "model": "configs/m.yaml", "train": "configs/t.yaml",
+          "model_impl": "deluge.model:build", "data": "HeyLain/deluge-long4k:train.bin",
+          "gpu": "RTX 5070 Ti", "micro_batch": 2, "export": True}
+     e.update(kw)
+     return e
+ 
+ 
+ def step_record(n, rate=40_000.0):
+     return {"event": "step", "step": n, "tokens_seen": n * TOKENS, "tokens_per_second": rate}
+@@ -75,23 +81,26 @@ class FakeClone:
+         self.world = world
+         self.path = path
+         self.state = initial_state()
+         self.head_commit = C1
+         self.missing = {}               # commit -> files absent from its tree
+         self.pushes = []                # (message, state)
+         self.attempts = []              # every push_state message
+         self.fail_pushes = False
+         self.pulls = 0
+         self.worktrees = []             # the commit of every worktree() call
++        self.upstream = None            # a state pushed to master by hand: the next pull lands it
+ 
+     def pull(self):
+         self.pulls += 1
++        if self.upstream is not None:
++            self.state, self.upstream = self.upstream, None
+         return True
+ 
+     def head(self):
+         return self.head_commit
+ 
+     def read_state(self):
+         return copy.deepcopy({**initial_state(), **self.state})
+ 
+     def worktree(self, commit, dest):
+         self.worktrees.append(commit)
+@@ -136,59 +145,87 @@ class FakeScratch:
+ class Script:
+     """One session of the fake trainer."""
+     code: int = 0                   # its exit code, unless stopped (then 2)
+     steps: int = 80                 # step records 1..steps, and a checkpoint there
+     hours: float = 1.0
+     final: bool = True              # final_eval.json at exit 0
+     checkpoint: bool = True         # step-<steps>.pt; False: crashed before the first
+     inhibited: bool = True
+     log: Optional[list] = None      # step records in place of 1..steps
+     start_error: Optional[Exception] = None
++    stall: Optional[float] = None   # hours after its start when log.jsonl stops changing
++    every: float = 0                # minutes between log writes (0: at every poll)
++    mute: bool = False              # hangs before it writes anything to log.jsonl
+ 
+ 
+ class FakeProcess:
+     def __init__(self, world, cmd, cwd, log_path):
+         self.world, self.cmd, self.cwd, self.log_path = world, cmd, Path(cwd), Path(log_path)
+         self.out = Path(cmd[cmd.index("--out") + 1])
+         self.name = self.out.name
+         scripts = world.scripts.get(self.name, [])
+         self.script = scripts.pop(0) if scripts else Script()
+         self.inhibited = False
+         self.began = False
+         self.calls = 0                  # stop() calls
+         self.signals = 0                # SIGTERMs delivered: at most one (TrainProcess.stop)
+         self.saved_at = None            # when a stopped trainer exits
++        self.killed_at = None           # when kill() ended it
+         self.commit = None
+ 
+     def start(self):
+         s = self.script
+         if s.start_error is not None:
+             raise s.start_error
+         self.began = True
+         if self.world.on_start:
+             self.world.on_start()
+         self.commit = (self.cwd / "COMMIT").read_text()
+-        self.ends = self.world.clock.now() + timedelta(hours=s.hours)
++        self.began_at = self.world.clock.now()
++        self.ends = self.began_at + timedelta(hours=s.hours)
+         self.inhibited = s.inhibited
+         self.out.mkdir(parents=True, exist_ok=True)
++        if s.mute:
++            return
+         records = s.log if s.log is not None else [step_record(n) for n in range(1, s.steps + 1)]
+         with open(self.out / "log.jsonl", "a") as f:
+             for record in records:
+                 f.write(json.dumps(record) + "\n")
+         if s.steps and s.checkpoint:
+             (self.out / f"step-{s.steps:09d}.pt").write_bytes(b"ckpt")
+ 
++    def _logged(self, now):
++        """log.jsonl's mtime, on the fake clock: the trainer's last write."""
++        s = self.script
++        if s.stall is not None:
++            now = min(now, self.began_at + timedelta(hours=s.stall))
++        if s.every:
++            every = timedelta(minutes=s.every)
++            now = self.began_at + every * ((now - self.began_at) // every)
++        t = now.timestamp()
++        os.utime(self.out / "log.jsonl", (t, t))
++
+     def poll(self):
+         now = self.world.clock.now()
++        if self.killed_at is not None:
++            return -9
+         if self.saved_at is not None:
+             return 2 if now >= self.saved_at else None
+-        return None if now < self.ends else self.script.code
++        if now < self.ends:
++            if not self.script.mute:
++                self._logged(now)
++            return None
++        return self.script.code
++
++    def kill(self):
++        if self.poll() is None and self.killed_at is None:
++            self.killed_at = self.world.clock.now()
+ 
+     def stop(self):
+         self.calls += 1
+         if self.poll() is None and not self.signals:
+             self.signals += 1
+             self.saved_at = self.world.clock.now() + SAVE
+ 
+     def wait(self):
+         if self.saved_at is not None:               # blocks while it saves
+             self.world.clock.t = max(self.world.clock.t, self.saved_at)
+@@ -246,23 +283,26 @@ class World:
+         return dest / "train.bin"
+ 
+     def import_check(self, worktree):
+         return self.deluge_at or worktree / "deluge" / "__init__.py"
+ 
+     def process(self, cmd, cwd, log_path, why):
+         proc = FakeProcess(self, cmd, cwd, log_path)
+         self.procs.append(proc)
+         return proc
+ 
++    def upload(self, name, files, stopping):
++        return host.upload(self.scratch, name, files)
++
+     def run(self):
+         self.runner = Runner(
+-            self.home, self.clone, self.scratch, gpu_name=lambda: self.device,
++            self.home, self.clone, self.upload, gpu_name=lambda: self.device,
+             free_gb=lambda path: self.free, fetch_data=self.fetch, process=self.process,
+             import_check=self.import_check, now=self.clock.now, sleep=self.clock.sleep,
+             poll_seconds=30)
+         assert self.runner.run() == 0
+         return self.clone.state
+ 
+ 
+ @pytest.fixture
+ def world(tmp_path, monkeypatch):
+     monkeypatch.setattr(host, "BACKOFF_SECONDS", 0)
+@@ -664,10 +704,203 @@ def test_a_stop_reaches_the_trainer_once_however_it_arrives(world, arrives):
+         world.clock.at(1, world.stop)       # request_stop forwards it at once
+     else:
+         world.on_start = world.stop         # before request_stop can forward it
+     state = world.run()
+     [proc] = world.procs
+     assert proc.signals == 1
+     # forwarded, then the loop polled it again while it saved: a second call, no signal
+     assert proc.calls == (2 if arrives == "during training" else 1)
+     assert [h["exit_code"] for h in state["run"]["history"]] == [2]
+     assert state["status"] == "stopped" and state["run"]["crash_streak"] == 0
++
++
++def test_a_state_edit_pushed_while_stopped_survives_the_next_start(world):
++    world.queue()
++    world.clone.state = {**initial_state(), "status": "stopped",
++                         "alert": {"message": "old news", "time": iso(-5)}}
++    world.clone.upstream = {**world.clone.state, "alert": None, "skipped": ["x"]}
++    world.run()
++    [first] = pushed(world, "runner started")
++    assert first["alert"] is None and first["skipped"] == ["x"]
++
++
++# ---- the final review's fix wave ------------------------------------------- #
++
++STALLED = "r1: no training progress for 30 min; killed the trainer"
++
++
++def test_a_trainer_with_no_progress_for_30_min_is_killed_as_a_crash(world):
++    world.scripts["r1"] = [Script(hours=100, stall=1.0), Script()]
++    state = world.run()
++    hung, resumed = world.procs
++    assert hung.killed_at == T0 + timedelta(hours=1.5) and hung.signals == 0
++    assert alerts(world) == [STALLED]
++    [retry] = pushed(world, "retry r1")
++    assert retry["run"]["history"][0]["exit_code"] == -9 and retry["run"]["crash_streak"] == 1
++    assert resumed.killed_at is None
++    [record] = state["done"]
++    assert "failed" not in record and [h["exit_code"] for h in record["history"]] == [-9, 0]
++
++
++def test_a_stall_counts_from_the_session_start_not_an_old_log(world):
++    out = world.home / "runs" / "r1"
++    out.mkdir(parents=True)
++    (out / "log.jsonl").write_text("")
++    old = (T0 - timedelta(days=2)).timestamp()
++    os.utime(out / "log.jsonl", (old, old))              # left by an earlier session
++    world.scripts["r1"] = [Script(hours=100, mute=True), Script()]
++    world.run()
++    assert world.procs[0].killed_at == T0 + timedelta(minutes=30)
++    assert alerts(world) == [STALLED]
++
++
++def test_a_slow_but_advancing_log_is_never_killed(world):
++    world.scripts["r1"] = [Script(hours=5, every=29)]
++    state = world.run()
++    assert world.procs[0].killed_at is None
++    assert alerts(world) == []
++    assert [h["exit_code"] for h in state["done"][0]["history"]] == [0]
++
++
++def test_crash_retries_wait_10_then_30_min(world):
++    world.scripts["r1"] = [Script(code=1, steps=0, hours=0.5) for _ in range(3)]
++    world.run()
++    starts = [pushed(world, f"session {n} of r1")[0]["updated"] for n in (1, 2, 3)]
++    assert starts == [iso_min(0), iso_min(30 + 10), iso_min(40 + 30 + 30)]
++
++
++def test_a_stop_during_a_crash_backoff_ends_it_at_once(world):
++    world.scripts["r1"] = [Script(code=1, steps=10, hours=0.5)]
++    world.hooks = {"retry r1": world.stop}
++    state = world.run()
++    assert len(world.procs) == 1
++    assert messages(world)[-2:] == ["retry r1", "stopped r1"]
++    assert pushed(world, "stopped r1")[0]["updated"] == iso(0.5)
++    assert state["run"]["crash_streak"] == 1
++
++
++def test_a_name_with_results_in_the_clone_is_taken(world):
++    world.queue(entry("r1"), entry("r2"))
++    (world.clone.path / "docs/results/runs/r1").mkdir(parents=True)
++    state = world.run()
++    assert started(world) == ["r2"]
++    assert alerts(world) == ["r1: name already used by the Kaggle chain, Vast or an "
++                             "exported run; rename it"]
++    assert [r["name"] for r in state["done"]] == ["r2"]
++
++
++def _crashed_once(name="r1"):
++    earlier = T0 - timedelta(hours=1)
++    s = step.begin_session(step.start(initial_state(), entry(name), C1, earlier), earlier)
++    s, outcome = step.after_session(s, step.Session(1, 0, False, earlier),
++                                    earlier + timedelta(minutes=30))
++    assert outcome == "retry" and s["status"] == "running"
++    return s
++
++
++def test_a_long_wait_with_a_live_run_keeps_the_state_fresh(world):
++    world.clone.state = _crashed_once()
++    world.free = 12.7
++    world.clock.at(13, lambda: setattr(world, "free", 300.0))
++    world.run()
++    beats = pushed(world, "heartbeat")
++    assert [b["updated"] for b in beats] == [iso(6), iso(12)]
++    assert all(b["status"] == "running" and b["run"]["name"] == "r1" for b in beats)
++    assert pushed(world, "session 2 of r1")[0]["updated"] == iso(13)
++
++
++def test_a_wait_without_a_live_run_pushes_no_heartbeat(world):
++    world.free = 12.7
++    world.clock.at(13, lambda: setattr(world, "free", 300.0))
++    world.run()
++    assert pushed(world, "heartbeat") == []
++
++
++def _open_session(world, crash_streak=0, tokens=0, steps=40):
++    earlier = T0 - timedelta(hours=2)
++    s = step.begin_session(step.start(initial_state(), entry("r1"), C1, earlier), earlier)
++    s["run"]["crash_streak"], s["run"]["tokens_seen"] = crash_streak, tokens
++    world.clone.state = s                   # the runner died mid-session: end null
++    out = world.home / "runs" / "r1"
++    out.mkdir(parents=True)
++    (out / "log.jsonl").write_text("".join(json.dumps(step_record(n)) + "\n"
++                                           for n in range(1, steps + 1)))
++    (out / f"step-{steps:09d}.pt").write_bytes(b"ckpt")
++    return earlier
++
++
++def test_a_session_left_open_by_a_dead_runner_is_closed_as_a_crash(world):
++    earlier = _open_session(world)
++    state = world.run()
++    assert messages(world)[:3] == ["runner started", "retry r1", "session 2 of r1"]
++    [closed] = pushed(world, "retry r1")
++    assert closed["run"]["history"] == [{"session": 1, "start": earlier.isoformat(),
++                                         "end": iso(0), "exit_code": None}]
++    assert closed["run"]["crash_streak"] == 1 and closed["run"]["tokens_seen"] == 40 * TOKENS
++    [record] = state["done"]
++    assert "failed" not in record and [h["exit_code"] for h in record["history"]] == [None, 0]
++
++
++def test_a_run_that_kills_the_runner_every_time_fails_at_the_crash_limit(world):
++    _open_session(world, crash_streak=2, tokens=40 * TOKENS)
++    state = world.run()
++    assert world.procs == []
++    assert messages(world)[:2] == ["runner started", "failed r1"]
++    assert alerts(world) == ["r1: gave up after 3 crashes in a row (the runner died "
++                             "mid-session)"]
++    assert state["done"][0]["failed"] is True and state["run"] is None
++
++
++def test_public_text_names_no_home_directory(world):
++    where = Path.home() / ".cache" / "huggingface" / "train.bin"
++    world.fetch_errors = [ValueError(f"{where} does not match checksums.json")]
++    world.run()
++    assert alerts(world)[0] == ("HeyLain/deluge-long4k: data failed its checksums: "
++                                "~/.cache/huggingface/train.bin does not match checksums.json")
++    assert str(Path.home()) not in json.dumps([s for _, s in world.clone.pushes])
++
++
++def test_an_import_check_failure_is_logged_not_published(world, capsys):
++    def import_check(worktree):
++        raise RuntimeError("import deluge failed (exit 1): ModuleNotFoundError: "
++                           "No module named 'numpy' at /home/someone/x.py")
++    world.import_check = import_check
++    state = world.run()
++    assert alerts(world) == ["r1: cannot import deluge at c100000"]
++    assert "No module named 'numpy'" in capsys.readouterr().out
++    assert "numpy" not in json.dumps([s for _, s in world.clone.pushes])
++    assert state["done"][0]["failed"] is True
++
++
++def test_a_hung_hand_off_upload_is_cut_off_and_stays_pending(world, tmp_path):
++    hang = tmp_path / "hang"
++    hang.write_text("#!/bin/sh\nexec sleep 60\n")
++    hang.chmod(0o755)
++    world.upload = ChildUpload("HeyLain/deluge-scratch", limit=timedelta(seconds=0.3),
++                               python=str(hang))
++    state = world.run()
++    assert [r["name"] for r in state["pending"]] == ["r1"] and state["done"] == []
++    assert messages(world)[-2:] == ["idle", "stopped"]
++
++
++def test_each_upload_logs_its_duration(world, capsys):
++    world.scratch.on_upload = lambda: world.clock.sleep(150)
++    world.run()
++    assert "r1: hand-off upload done after 150 s" in capsys.readouterr().out
++
++
++def test_an_upload_sees_a_stop_at_once_and_raises_no_alert(world):
++    seen = []
++
++    def upload(name, files, stopping):
++        seen.append(stopping())
++        world.clock.sleep(7 * 3600)         # past the overdue limit before the stop lands
++        world.stop()
++        seen.append(stopping())
++        return False
++
++    world.upload = upload
++    world.hooks = {}
++    state = world.run()
++    assert seen == [False, True]
++    assert [r["name"] for r in state["pending"]] == ["r1"]
++    assert alerts(world) == [] and messages(world)[-1] == "stopped"
+diff --git a/tests/test_local_status.py b/tests/test_local_status.py
+index 8b9add9..b0b9a5c 100644
+--- a/tests/test_local_status.py
++++ b/tests/test_local_status.py
+@@ -1,44 +1,65 @@
+ """`python -m deluge.local status`: a read-only summary (render + the command)."""
+ 
+ import json
+ import os
+ import shutil
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ from deluge.local import __main__ as cli
+ from deluge.local import status as status_mod
+-from deluge.local.step import initial_state
++from deluge.local import step
++from deluge.local.step import Session, initial_state
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+ NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+ GBT = 262144
+ 
+ 
+ def iso(minutes_ago):
+     return (NOW - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+ 
+ 
+ def write_log(path, steps, rate):
+     path.parent.mkdir(parents=True, exist_ok=True)
+     rows = [{"event": "step", "step": s, "tokens_seen": s * GBT, "tokens_per_second": rate}
+             for s in range(1, steps + 1)]
+     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+ 
+ 
+-def live_state():
+-    state = initial_state()
+-    state["status"] = "running"
+-    state["updated"] = iso(12)
+-    state["run"] = {"name": "a0", "sessions": 2, "tokens_seen": 0, "history": [],
+-                    "entry": {"name": "a0", "train": "configs/train/a0.yaml"}}
++def entry(name, train="configs/train/a0.yaml"):
++    return {"name": name, "model": "configs/m.yaml", "train": train,
++            "model_impl": "deluge.model:build", "data": "o/r:train.bin",
++            "gpu": "RTX 5070 Ti", "micro_batch": 2, "export": True}
++
++
++def ago(minutes):
++    return NOW - timedelta(minutes=minutes)
++
++
++def finish(state, name, minutes_ago, handed_off=True):
++    """A run trained in one session and finished `minutes_ago`, in the runner's shapes."""
++    began = ago(minutes_ago + 60)
++    state = step.begin_session(step.start(state, entry(name), "c" * 40, began), began)
++    state, outcome = step.after_session(state, Session(0, 10, False, began), ago(minutes_ago))
++    assert outcome == "handoff"
++    return step.handed_off(state, name, ago(minutes_ago)) if handed_off else state
++
++
++def live_state(state=None):
++    """a0 live in its second session (the first was stopped), on top of `state`."""
++    state = step.begin_session(step.start(state or initial_state(), entry("a0"), "c" * 40,
++                                          ago(300)), ago(300))
++    state, _ = step.after_session(state, Session(2, 0, True, ago(300)), ago(200))
++    state = step.begin_session(state, ago(100))
++    state = step.set_status(state, "running", ago(12))
+     return state
+ 
+ 
+ def make_home(tmp_path, state=None, queue=True):
+     home = tmp_path / "home"
+     clone = home / "clone"
+     (clone / "configs/train").mkdir(parents=True)
+     shutil.copy(ROOT / "configs/train/base.yaml", clone / "configs/train/base.yaml")
+     (clone / "configs/train/a0.yaml").write_text(
+         f"extends: base.yaml\ntotal_tokens: {381 * GBT}\nwarmup_tokens: 1000000\n")
+@@ -47,54 +68,72 @@ def make_home(tmp_path, state=None, queue=True):
+         (clone / ".github/local/state.json").write_text(json.dumps(state))
+     (clone / "configs/local").mkdir(parents=True)
+     (clone / "configs/local/runs.yaml").write_text(
+         "runs: []\n" if queue else "runs: [this is: [not valid\n")
+     return home
+ 
+ 
+ def test_render_shows_live_progress_and_eta(tmp_path):
+     log = tmp_path / "log.jsonl"
+     write_log(log, 100, 40000)
+-    queue = [{"name": "a0"}, {"name": "a1"}, {"name": "a2"}]
+-    state = live_state()
+-    state["pending"] = ["old-run"]
++    queue = [entry("old-run"), entry("a0"), entry("a1"), entry("a2")]
++    state = live_state(finish(initial_state(), "old-run", 125, handed_off=False))
+     text = status_mod.render(state, queue, log, NOW, total_steps=381, batch_tokens=GBT)
+     assert "status: running (updated 12 min ago)" in text
+     assert "a0, session 2" in text
+     assert "step 100 of 381" in text
+     assert "40,000 tok/s" in text
+     eta = (381 - 100) * GBT / 40000                       # 1841 s, about 31 min
+     assert f"ETA {round(eta / 60)} min" in text
+     assert "queue: a1, a2" in text
+-    assert "pending hand-offs: old-run" in text
++    assert "pending hand-offs:\n  old-run: finished 2 h ago" in text
+ 
+ 
+-def test_render_idle_with_an_alert_and_done_records():
++def done_state():
+     state = initial_state()
++    for i in range(4):
++        state = finish(state, f"r{i}", 1000 - i)
++    began = ago(90)
++    state = step.begin_session(step.start(state, entry("bad"), "c" * 40, began), began)
++    state = step.refuse(state, "bad: configs/m.yaml not found at ccccccc", ago(30))
++    state = step.set_alert(state, "free disk 12 GB < 20 GB; no run starts", ago(120))
+     state["updated"] = iso(180)
+-    state["alert"] = {"message": "free disk under 20 GB", "time": iso(120)}
+-    state["done"] = [
+-        {"name": f"r{i}", "finished": iso(1000 - i), "export": True} for i in range(4)
+-    ] + [{"name": "bad", "finished": iso(30), "failed": True, "export": False}]
+-    text = status_mod.render(state, [], None, NOW)
++    return state
++
++
++def test_render_idle_with_an_alert_and_done_records():
++    state = done_state()
++    queue = [entry(n) for n in ("r0", "r1", "r2", "r3", "bad")]
++    text = status_mod.render(state, queue, None, NOW, exported={"r2"})
+     assert "status: idle (updated 3 h ago)" in text
+     assert "run: none" in text and "queue: empty" in text
+-    assert "ALERT (2 h ago): free disk under 20 GB" in text
++    assert "pending hand-offs: none" in text
++    assert "ALERT (2 h ago): free disk 12 GB < 20 GB; no run starts" in text
+     assert "r0" not in text and "r1" not in text
+-    assert "r2: exported" in text and "r3: exported" in text
++    assert "r2: exported" in text and "r3: handed off" in text
+     assert "bad: failed" in text
+ 
+ 
+ def snapshot(root):
+     return {str(p): p.stat().st_mtime_ns for p in Path(root).rglob("*")}
+ 
+ 
++def test_status_reads_exports_from_the_clone(tmp_path, capsys):
++    home = make_home(tmp_path, done_state())
++    (home / "clone/docs/results/runs/r3").mkdir(parents=True)
++    (home / "clone/docs/results/runs/r3/export.json").write_text("{}\n")
++    (home / "clone/docs/results/runs/r2").mkdir(parents=True)     # results, no export.json yet
++    assert cli.main(["status", "--home", str(home)]) == 0
++    out = capsys.readouterr().out
++    assert "r3: exported" in out and "r2: handed off" in out and "bad: failed" in out
++
++
+ def test_status_never_writes(tmp_path, capsys):
+     home = make_home(tmp_path, live_state())
+     write_log(home / "runs/a0/log.jsonl", 100, 40000)
+     before = snapshot(tmp_path)
+     assert cli.main(["status", "--home", str(home)]) == 0
+     assert snapshot(tmp_path) == before
+     out = capsys.readouterr().out
+     assert out.splitlines()[0] == f"home: {home}"
+     assert "step 100 of 381" in out
+     assert str(tmp_path) not in "\n".join(out.splitlines()[1:])
+diff --git a/tests/test_local_step.py b/tests/test_local_step.py
+index c9b2e55..f4730f6 100644
+--- a/tests/test_local_step.py
++++ b/tests/test_local_step.py
+@@ -33,21 +33,22 @@ def running(name="a0", now=T0):
+ 
+ 
+ def test_pick_skips_done_pending_live_and_taken():
+     queue = [entry(n) for n in ("d", "p", "l", "t", "free")]
+     s = initial_state()
+     s["done"].append({"name": "d"})
+     s["pending"].append({"name": "p"})
+     s["run"] = {"name": "l"}
+     s2, picked = step.pick(s, queue, {"t"}, T0)
+     assert picked["name"] == "free"
+-    assert s2["alert"]["message"] == "t: name already used by the Kaggle chain or Vast; rename it"
++    assert s2["alert"]["message"] == ("t: name already used by the Kaggle chain, Vast or an "
++                                      "exported run; rename it")
+     assert s["alert"] is None
+ 
+ 
+ def test_a_taken_name_alerts_once():
+     s, _ = step.pick(initial_state(), [entry("t")], {"t"}, T0)
+     first = s["alert"]
+     s2, picked = step.pick(s, [entry("t")], {"t"}, at(1))
+     assert picked is None
+     assert s2["alert"] == first
+ 
+@@ -255,10 +256,40 @@ def test_close_session_records_only_the_end_and_exit_code():
+ def test_note_checkpoint_names_the_newest_and_is_never_cleared():
+     s = running()
+     assert "checkpoint" not in s["run"]
+     s = step.note_checkpoint(s, None, at(1))
+     assert s["run"]["checkpoint"] is None
+     s = step.note_checkpoint(s, "step-000000020.pt", at(2))
+     assert s["run"]["checkpoint"] == "step-000000020.pt" and s["updated"] == "2026-12-04T12:00:00+00:00"
+     s2 = step.note_checkpoint(s, None, at(3))       # a run with a checkpoint never starts over
+     assert s2["run"]["checkpoint"] == "step-000000020.pt"
+     assert step.note_checkpoint(initial_state(), "step-000000020.pt", at(4))["run"] is None
++
++
++def test_a_session_left_open_is_closed_as_a_crash():
++    s = running()                           # the runner died mid-session: end null
++    s2, outcome = step.close_open_session(s, 5_000_000, at(3))
++    assert outcome == "retry" and s2["status"] == "running"
++    assert s2["run"]["history"] == [{"session": 1, "start": "2026-12-04T10:00:00+00:00",
++                                     "end": "2026-12-04T13:00:00+00:00", "exit_code": None}]
++    assert s2["run"]["crash_streak"] == 1 and s2["run"]["tokens_seen"] == 5_000_000
++    assert s["run"]["history"][-1]["end"] is None
++    assert step.close_open_session(s2, 9, at(4)) == (s2, None)         # closed: untouched
++    assert step.close_open_session(initial_state(), 0, at(4)) == (initial_state(), None)
++    started = step.start(initial_state(), entry(), "abc", T0)          # no session yet
++    assert step.close_open_session(started, 0, at(4)) == (started, None)
++
++
++def test_a_run_that_kills_the_runner_every_time_fails_after_max_crashes():
++    s = running()
++    outcomes = []
++    for i in range(MAX_CRASHES):
++        s, outcome = step.close_open_session(s, 0, at(i + 1))
++        outcomes.append(outcome)
++        if s["run"]:
++            s = step.begin_session(s, at(i + 1.5))
++    assert outcomes == ["retry", "retry", "failed"]
++    assert s["run"] is None and s["status"] == "idle"
++    assert s["done"][-1]["failed"] is True and s["done"][-1]["export"] is False
++    assert [h["exit_code"] for h in s["done"][-1]["history"]] == [None, None, None]
++    assert s["alert"]["message"] == ("a0: gave up after 3 crashes in a row (the runner died "
++                                     "mid-session)")
+diff --git a/tests/test_local_upload.py b/tests/test_local_upload.py
+new file mode 100644
+index 0000000..83fb130
+--- /dev/null
++++ b/tests/test_local_upload.py
+@@ -0,0 +1,102 @@
++"""Hand-off uploads in a child process with a time limit (deluge/local/upload.py).
++
++Fake children are small shell scripts given as the `python`: they ignore the
++`-m deluge.local.upload ...` arguments, so nothing here touches the network.
++"""
++
++import os
++import subprocess
++import sys
++import time
++from datetime import timedelta
++from pathlib import Path
++
++import pytest
++
++from deluge.local import upload as upload_mod
++from deluge.local.upload import ChildUpload, command
++from deluge.vast import host
++
++
++def script(tmp_path, name, body):
++    path = tmp_path / name
++    path.write_text("#!/bin/sh\n" + body + "\n")
++    path.chmod(0o755)
++    return str(path)
++
++
++def gone(pid, seconds=5):
++    end = time.time() + seconds
++    while True:
++        try:
++            os.kill(pid, 0)
++        except ProcessLookupError:
++            return True
++        if time.time() > end:
++            return False
++        time.sleep(0.05)
++
++
++def test_command_runs_this_module_with_the_runners_python():
++    assert command("HeyLain/deluge-scratch", "r1", [Path("/x/a.pt"), Path("/x/log.jsonl")]) == [
++        sys.executable, "-m", "deluge.local.upload", "HeyLain/deluge-scratch", "r1",
++        "/x/a.pt", "/x/log.jsonl"]
++
++
++def test_an_upload_that_exits_0_counts_and_runs_without_xet(tmp_path, monkeypatch):
++    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
++    seen = tmp_path / "seen"
++    ok = script(tmp_path, "ok", f'echo "$HF_HUB_DISABLE_XET $*" > {seen}')
++    assert ChildUpload("b", python=ok)("r1", [Path("/x/a.pt")]) is True
++    assert seen.read_text().split() == ["1", "-m", "deluge.local.upload", "b", "r1", "/x/a.pt"]
++
++
++def test_a_failed_upload_is_false(tmp_path):
++    assert ChildUpload("b", python=script(tmp_path, "fail", "exit 1"))("r1", []) is False
++
++
++def test_a_hung_upload_is_cut_off_at_the_limit_with_its_whole_group(tmp_path):
++    pid = tmp_path / "helper.pid"
++    hang = script(tmp_path, "hang", f"sleep 60 &\necho $! > {pid}\nwait")
++    began = time.monotonic()
++    assert ChildUpload("b", limit=timedelta(seconds=0.5), python=hang)("r1", []) is False
++    assert time.monotonic() - began < 5
++    assert gone(int(pid.read_text()))           # the child's own child too
++
++
++def test_a_stop_cuts_an_upload_short(tmp_path):
++    hang = script(tmp_path, "hang", "exec sleep 60")
++    began = time.monotonic()
++    stopping = lambda: time.monotonic() - began > 0.3      # noqa: E731
++    assert ChildUpload("b", python=hang)("r1", [], stopping) is False
++    assert time.monotonic() - began < 5
++
++
++class FakeScratch:
++    def __init__(self, fail=False):
++        self.fail = fail
++        self.calls = []
++
++    def upload(self, name, files):
++        self.calls.append((name, [Path(f).name for f in files]))
++        if self.fail:
++            raise OSError("bucket unreachable")
++
++
++@pytest.mark.parametrize("fail, code", [(False, 0), (True, 1)])
++def test_the_child_uploads_through_scratch_with_retries(monkeypatch, tmp_path, fail, code):
++    monkeypatch.setattr(host, "BACKOFF_SECONDS", 0)
++    scratch = FakeScratch(fail)
++    monkeypatch.setattr(upload_mod, "_scratch", lambda bucket: scratch)
++    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
++    f = tmp_path / "log.jsonl"
++    f.write_text("{}\n")
++    assert upload_mod.main(["b", "r1", str(f)]) == code
++    assert scratch.calls == [("r1", ["log.jsonl"])] * (host.UPLOAD_TRIES if fail else 1)
++    assert os.environ["HF_HUB_DISABLE_XET"] == "1"
++
++
++def test_the_module_runs_as_a_program():
++    r = subprocess.run([sys.executable, "-m", "deluge.local.upload"], capture_output=True,
++                       text=True)
++    assert r.returncode == 2 and "usage" in r.stderr
+diff --git a/tests/test_local_watch.py b/tests/test_local_watch.py
+index 5ba01c6..29bd0f8 100644
+--- a/tests/test_local_watch.py
++++ b/tests/test_local_watch.py
+@@ -27,32 +27,32 @@ def test_a_new_alert_fires_once():
+     # the same message raised again later carries a new time and emails again
+     assert new_alert(a, {"alert": alert("x", "2026-12-04T05:00:00+00:00")}) == "x"
+ 
+ 
+ def test_silence_only_while_running():
+     def state(status, hours):
+         return {"status": status, "updated": (NOW - timedelta(hours=hours)).isoformat()}
+ 
+     assert not silent(state("stopped", 72), NOW)
+     assert not silent(state("idle", 72), NOW)
+-    assert silent(state("running", 25), NOW)
+-    assert not silent(state("running", 23), NOW)
++    assert silent(state("running", 14), NOW)          # heartbeats every 6 h: 13 h is two missed
++    assert not silent(state("running", 12), NOW)
+     assert silent({"status": "running"}, NOW)
+ 
+ 
+ def test_workflow_triggers_and_permissions():
+     text = WORKFLOW.read_text()
+     workflow = yaml.safe_load(text)
+     triggers = workflow.get("on", workflow.get(True))
+     assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
+     assert triggers["push"] == {"branches": ["master"], "paths": [".github/local/state.json"]}
+-    assert triggers["schedule"] == [{"cron": "41 21 * * *"}]
++    assert triggers["schedule"] == [{"cron": "41 3,9,15,21 * * *"}]     # every 6 h
+     assert workflow["permissions"] == {"contents": "read"}
+     assert "secrets." not in text
+     steps = workflow["jobs"]["watch"]["steps"]
+     assert steps[0]["with"]["fetch-depth"] == 0
+     assert "--before" in "".join(s.get("run", "") for s in steps)
+ 
+ 
+ def git(repo, *args):
+     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True,
+                           text=True).stdout.strip()

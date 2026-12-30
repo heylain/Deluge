@@ -1,0 +1,387 @@
+# Review package: 58c0f65..73a95ad
+
+## Commits
+73a95ad vast: queue and config files, checked
+
+## Files changed
+ configs/vast/runs.yaml   |  15 ++++
+ configs/vast/vast.yaml   |  29 ++++++++
+ deluge/vast/__init__.py  |   0
+ deluge/vast/queue.py     | 119 ++++++++++++++++++++++++++++++
+ tests/test_vast_queue.py | 183 +++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 346 insertions(+)
+
+## Diff
+diff --git a/configs/vast/runs.yaml b/configs/vast/runs.yaml
+new file mode 100644
+index 0000000..cbc20c0
+--- /dev/null
++++ b/configs/vast/runs.yaml
+@@ -0,0 +1,15 @@
++# The Vast queue: runs on rented Vast.ai GPUs, one instance per run, labelled
++# deluge-<name>. A name already done or live in either system (this queue or
++# the Kaggle chain's) is never launched again -- rename to rerun.
++#
++#   name:        [a-z0-9-], becomes the instance label deluge-<name>
++#   model/train: config paths from the repo root
++#   model_impl:  factory, default deluge.model:build
++#   data:        synthetic | <owner>/<repo>:<file> (a Hugging Face dataset repo)
++#   gpu:         the GPU model the run is pinned to, e.g. "RTX 5070 Ti"
++#   num_gpus:    1 (phase 1 runs one GPU per run)
++#   micro_batch: sequences per forward pass; must divide 64 (global batch
++#                262,144 tokens / seq_len 4096). 2 on a 5070 Ti
++#   hours:       expected run length; the limit is 2 x this
++#   export:      true | false: whether the run is exported once it is done
++runs: []
+diff --git a/configs/vast/vast.yaml b/configs/vast/vast.yaml
+new file mode 100644
+index 0000000..ea6cf36
+--- /dev/null
++++ b/configs/vast/vast.yaml
+@@ -0,0 +1,29 @@
++# Settings for runs on Vast.ai. Values come from the Task 0 spike
++# (docs/superpowers/plans, Vast plan) where noted.
++
++# The image is always pinned by digest, never a tag. amd64 only.
++image: pytorch/pytorch@sha256:9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6
++vast_cli: "1.12.0"
++min_cuda: 13.0
++
++# Offer search (Task 0, V9).
++disk_gb: 40                # also the search's --storage
++max_dph: 0.60              # $/h
++min_reliability: 0.98
++cpu_arch: amd64            # the image is amd64-only
++max_inet_cost: 0.01        # $/GB, applied each way
++exclude_geolocations:      # huggingface.co is unreachable from mainland China
++  - CN
++min_duration_days: 1
++
++# The watcher.
++low_balance: 1.0           # US$ (Task 6 row 5)
++offline_hours: 2
++slack_minutes: 30
++upload_minutes: 30
++max_wrong_gpu: 3
++
++# Names. Instances are labelled deluge-<name>; manual ones use the spike-
++# prefix, so the watcher never matches them.
++scratch_bucket: HeyLain/deluge-scratch
++label: deluge
+diff --git a/deluge/vast/__init__.py b/deluge/vast/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/deluge/vast/queue.py b/deluge/vast/queue.py
+new file mode 100644
+index 0000000..55541ce
+--- /dev/null
++++ b/deluge/vast/queue.py
+@@ -0,0 +1,119 @@
++"""The Vast queue, configs/vast/runs.yaml, and its settings, configs/vast/vast.yaml.
++
++Read, filled in, and checked hard, for the same reason the chain's are: the
++first place a bad entry would otherwise surface is a rented GPU, billed by the
++hour. The checks are file-local; an entry's train config is not loaded here.
++"""
++
++import re
++from pathlib import Path
++from typing import Any, Dict, List, Union
++
++import yaml
++
++from ..chain.queue import DATA_RE, MAX_NAME, NAME_RE
++from ..config import ConfigError
++
++REQUIRED = ("name", "model", "train", "data", "gpu", "num_gpus", "micro_batch",
++            "hours", "export")
++DEFAULTS = {"model_impl": "deluge.model:build"}
++# global_batch_tokens 262,144 / seq_len 4096: the sequences in one optimizer
++# step, which micro_batch must divide evenly.
++BATCH_SEQUENCES = 64
++
++IMAGE_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
++STRINGS = ("image", "vast_cli", "cpu_arch", "scratch_bucket", "label")
++NUMBERS = ("min_cuda", "disk_gb", "max_dph", "min_reliability", "max_inet_cost",
++           "min_duration_days", "low_balance", "offline_hours", "slack_minutes",
++           "upload_minutes", "max_wrong_gpu")
++LISTS = ("exclude_geolocations",)
++CONFIG_KEYS = STRINGS + NUMBERS + LISTS
++
++
++def _is_number(value: Any) -> bool:
++    return isinstance(value, (int, float)) and not isinstance(value, bool)
++
++
++def load_queue(path: Union[str, Path]) -> List[Dict[str, Any]]:
++    raw = yaml.safe_load(Path(path).read_text()) or {}
++    runs = raw.get("runs") or []
++    if not isinstance(runs, list):
++        raise ConfigError(f"{path}: `runs` must be a list")
++
++    seen, queue = set(), []
++    for index, entry in enumerate(runs):
++        where = f"{path}: runs[{index}]"
++        if not isinstance(entry, dict):
++            raise ConfigError(f"{where} must be a mapping")
++        missing = [key for key in REQUIRED if key not in entry]
++        if missing:
++            raise ConfigError(f"{where} is missing {', '.join(missing)}")
++        unknown = sorted(set(entry) - set(REQUIRED) - set(DEFAULTS))
++        if unknown:
++            raise ConfigError(f"{where} has unknown field(s) {', '.join(unknown)}")
++
++        name = entry["name"]
++        if not isinstance(name, str) or not NAME_RE.match(name):
++            raise ConfigError(
++                f"{where}: name {name!r} must be lowercase letters, digits and "
++                f"single hyphens -- it becomes the instance label")
++        if len(name) > MAX_NAME:
++            raise ConfigError(f"{where}: name {name!r} is over {MAX_NAME} characters")
++        if name in seen:
++            raise ConfigError(f"{where}: name {name!r} appears more than once")
++        seen.add(name)
++        data = entry["data"]
++        if data != "synthetic" and not (isinstance(data, str) and DATA_RE.match(data)):
++            raise ConfigError(
++                f"{where}: data {data!r} must be `synthetic` or "
++                f"`<owner>/<repo>:<file>`")
++        gpu = entry["gpu"]
++        if not isinstance(gpu, str) or not gpu.strip():
++            raise ConfigError(f"{where}: gpu {gpu!r} must be a non-empty string")
++        if entry["num_gpus"] != 1 or isinstance(entry["num_gpus"], bool):
++            raise ConfigError(
++                f"{where}: num_gpus {entry['num_gpus']!r} must be 1 in phase 1")
++        micro = entry["micro_batch"]
++        if (not isinstance(micro, int) or isinstance(micro, bool) or micro < 1
++                or BATCH_SEQUENCES % micro):
++            raise ConfigError(
++                f"{where}: micro_batch {micro!r} must be a positive integer "
++                f"dividing {BATCH_SEQUENCES}")
++        hours = entry["hours"]
++        if not _is_number(hours) or hours <= 0:
++            raise ConfigError(f"{where}: hours {hours!r} must be a positive number")
++        if not isinstance(entry["export"], bool):
++            raise ConfigError(f"{where}: export must be true or false, got "
++                              f"{entry['export']!r}")
++        queue.append({**DEFAULTS, **entry})
++    return queue
++
++
++def load_config(path: Union[str, Path]) -> Dict[str, Any]:
++    raw = yaml.safe_load(Path(path).read_text()) or {}
++    if not isinstance(raw, dict):
++        raise ConfigError(f"{path} must be a mapping")
++    missing = [key for key in CONFIG_KEYS if key not in raw]
++    if missing:
++        raise ConfigError(f"{path} is missing {', '.join(missing)}")
++    unknown = sorted(set(raw) - set(CONFIG_KEYS))
++    if unknown:
++        raise ConfigError(f"{path} has unknown key(s) {', '.join(unknown)}")
++
++    for key in STRINGS:
++        if not isinstance(raw[key], str) or not raw[key].strip():
++            raise ConfigError(f"{path}: {key} {raw[key]!r} must be a non-empty string")
++    for key in NUMBERS:
++        if not _is_number(raw[key]) or raw[key] < 0:
++            raise ConfigError(
++                f"{path}: {key} {raw[key]!r} must be a non-negative number")
++    for key in LISTS:
++        value = raw[key]
++        if not isinstance(value, list) or not all(
++                isinstance(item, str) and item for item in value):
++            raise ConfigError(f"{path}: {key} must be a list of strings")
++    if not IMAGE_RE.match(raw["image"]):
++        raise ConfigError(
++            f"{path}: image {raw['image']!r} must be pinned by digest "
++            f"(`<repo>@sha256:<64 hex>`), never a tag")
++    return dict(raw)
+diff --git a/tests/test_vast_queue.py b/tests/test_vast_queue.py
+new file mode 100644
+index 0000000..4a3b1e6
+--- /dev/null
++++ b/tests/test_vast_queue.py
+@@ -0,0 +1,183 @@
++"""The Vast queue and config: a typo here should fail the suite, not a rented GPU."""
++
++from pathlib import Path
++
++import pytest
++
++from deluge.config import ConfigError
++from deluge.vast.queue import load_config, load_queue
++
++ROOT = Path(__file__).resolve().parents[1]
++DIGEST = "9c99fafa01edfaa3d16da8c209b38b5970bb6fd6e72725ef60efc901489f70c6"
++
++ENTRY = {
++    "name": "m1-a0-cfc-s1",
++    "model": "configs/ablations/A0_scan_only.yaml",
++    "train": "configs/train/rehearse.yaml",
++    "data": "heylain/deluge-long4k:train.bin",
++    "gpu": "RTX 5070 Ti",
++    "num_gpus": 1,
++    "micro_batch": 2,
++    "hours": 4,
++    "export": True,
++}
++
++
++def write_queue(tmp_path, **overrides):
++    entry = {**ENTRY, **overrides}
++    lines = ["runs:"]
++    first = True
++    for key, value in entry.items():
++        if value is None:
++            continue
++        text = "true" if value is True else "false" if value is False else (
++            f'"{value}"' if isinstance(value, str) else str(value))
++        lines.append(("  - " if first else "    ") + f"{key}: {text}")
++        first = False
++    path = tmp_path / "runs.yaml"
++    path.write_text("\n".join(lines) + "\n")
++    return path
++
++
++def test_valid_entry_gets_defaults(tmp_path):
++    (entry,) = load_queue(write_queue(tmp_path))
++    assert entry["model_impl"] == "deluge.model:build"
++    assert entry["name"] == "m1-a0-cfc-s1"
++    assert entry["micro_batch"] == 2
++
++
++def test_rejects_unknown_field(tmp_path):
++    with pytest.raises(ConfigError, match="unknown field"):
++        load_queue(write_queue(tmp_path, accelerator="gpu"))
++
++
++def test_rejects_missing_field(tmp_path):
++    with pytest.raises(ConfigError, match="missing hours"):
++        load_queue(write_queue(tmp_path, hours=None))
++
++
++@pytest.mark.parametrize("name", ["Bad_Name", "a--b", "-a", "x" * 60])
++def test_rejects_bad_name(tmp_path, name):
++    with pytest.raises(ConfigError, match="name"):
++        load_queue(write_queue(tmp_path, name=name))
++
++
++def test_rejects_duplicate_name(tmp_path):
++    path = write_queue(tmp_path)
++    body = path.read_text()
++    path.write_text(body + body.split("runs:\n", 1)[1])
++    with pytest.raises(ConfigError, match="more than once"):
++        load_queue(path)
++
++
++@pytest.mark.parametrize("literal", ["0", "-1", '"4"', "true"])
++def test_hours_must_be_positive_number(tmp_path, literal):
++    path = write_queue(tmp_path, hours=0)
++    path.write_text(path.read_text().replace("hours: 0", f"hours: {literal}"))
++    with pytest.raises(ConfigError, match="hours"):
++        load_queue(path)
++
++
++def test_fractional_hours_are_fine(tmp_path):
++    (entry,) = load_queue(write_queue(tmp_path, hours=0.5))
++    assert entry["hours"] == 0.5
++
++
++@pytest.mark.parametrize("num_gpus", [2, 0])
++def test_num_gpus_must_be_1_in_phase_1(tmp_path, num_gpus):
++    with pytest.raises(ConfigError, match="num_gpus"):
++        load_queue(write_queue(tmp_path, num_gpus=num_gpus))
++
++
++def test_micro_batch_must_divide_64(tmp_path):
++    load_queue(write_queue(tmp_path, micro_batch=2))
++    with pytest.raises(ConfigError, match="micro_batch"):
++        load_queue(write_queue(tmp_path, micro_batch=3))
++    with pytest.raises(ConfigError, match="micro_batch"):
++        load_queue(write_queue(tmp_path, micro_batch=0))
++
++
++def test_gpu_must_be_nonempty_string(tmp_path):
++    with pytest.raises(ConfigError, match="gpu"):
++        load_queue(write_queue(tmp_path, gpu=""))
++
++
++def test_data_must_be_synthetic_or_hf_ref(tmp_path):
++    load_queue(write_queue(tmp_path, data="synthetic"))
++    with pytest.raises(ConfigError, match="data"):
++        load_queue(write_queue(tmp_path, data="nonsense"))
++
++
++def test_export_must_be_bool(tmp_path):
++    with pytest.raises(ConfigError, match="export"):
++        load_queue(write_queue(tmp_path, export="yes"))
++
++
++def good_config(tmp_path):
++    text = (ROOT / "configs/vast/vast.yaml").read_text()
++    path = tmp_path / "vast.yaml"
++    path.write_text(text)
++    return path, text
++
++
++def test_config_requires_every_key(tmp_path):
++    path, text = good_config(tmp_path)
++    for key in load_config(path):
++        trimmed = "\n".join(
++            line for line in text.splitlines() if not line.startswith(f"{key}:"))
++        if key == "exclude_geolocations":
++            trimmed = "\n".join(
++                line for line in trimmed.splitlines()
++                if not line.startswith("  - "))
++        path.write_text(trimmed + "\n")
++        with pytest.raises(ConfigError, match=key):
++            load_config(path)
++
++
++def test_config_rejects_unknown_key(tmp_path):
++    path, text = good_config(tmp_path)
++    path.write_text(text + "image_has_torch: true\n")
++    with pytest.raises(ConfigError, match="unknown"):
++        load_config(path)
++
++
++def test_image_must_be_pinned_by_digest(tmp_path):
++    path, text = good_config(tmp_path)
++    digest_line = next(l for l in text.splitlines() if l.startswith("image:"))
++    path.write_text(text.replace(
++        digest_line, "image: pytorch/pytorch:2.14.0-cuda13.0-cudnn9-runtime"))
++    with pytest.raises(ConfigError, match="digest"):
++        load_config(path)
++
++
++def test_config_types_are_checked(tmp_path):
++    path, text = good_config(tmp_path)
++    path.write_text(text.replace("disk_gb: 40", "disk_gb: lots"))
++    with pytest.raises(ConfigError, match="disk_gb"):
++        load_config(path)
++
++
++def test_shipped_files_load():
++    assert load_queue(ROOT / "configs/vast/runs.yaml") == []
++    assert load_config(ROOT / "configs/vast/vast.yaml")
++
++
++def test_shipped_config_matches_task0():
++    config = load_config(ROOT / "configs/vast/vast.yaml")
++    assert config["image"].endswith(f"@sha256:{DIGEST}")
++    assert config["vast_cli"] == "1.12.0"
++    assert config["min_cuda"] == 13.0
++    assert config["cpu_arch"] == "amd64"
++    assert config["exclude_geolocations"] == ["CN"]
++    assert config["disk_gb"] == 40
++    assert config["max_dph"] == 0.60
++    assert config["min_reliability"] == 0.98
++    assert config["max_inet_cost"] == 0.01
++    assert config["min_duration_days"] == 1
++    assert config["low_balance"] == 1.0
++    assert config["offline_hours"] == 2
++    assert config["slack_minutes"] == 30
++    assert config["upload_minutes"] == 30
++    assert config["max_wrong_gpu"] == 3
++    assert config["scratch_bucket"] == "HeyLain/deluge-scratch"
++    assert config["label"] == "deluge"

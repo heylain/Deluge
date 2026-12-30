@@ -1,0 +1,211 @@
+# Review package: 0594ff7..HEAD
+
+## Commits
+aae4211 eval: a run with no in-run evals is unstable, and the dry run does not judge
+
+## Files changed
+ deluge/eval/m1.py        |  7 ++++---
+ scripts/m1_verdict.py    |  3 +--
+ tests/test_m1_verdict.py | 19 +++++++++++++------
+ 3 files changed, 18 insertions(+), 11 deletions(-)
+
+## Diff
+diff --git a/deluge/eval/m1.py b/deluge/eval/m1.py
+index a954d1d..70d17d8 100644
+--- a/deluge/eval/m1.py
++++ b/deluge/eval/m1.py
+@@ -32,21 +32,21 @@ A0_RUNS = ("m1-a0-cfc-s1", "m1-a0-cfc-s2", "m1-a0-xfmr")
+ EARLY_RUNS = ("m1-a1s-conv", "m1-a1s-lru")
+ A1_CFC = ("m1-a1d-cfc-s1", "m1-a1d-cfc-s2", "m1-a1d-cfc-s3")
+ A1_CONV = ("m1-a1d-conv-s1", "m1-a1d-conv-s2", "m1-a1d-conv-s3")
+ 
+ 
+ @dataclass(frozen=True)
+ class Run:
+     name: str
+     full_loss: float
+     subset_loss: float
+-    best_in_run_subset: Optional[float]      # None: no in-run evals
++    best_in_run_subset: Optional[float]      # None means no in-run evals (unstable)
+     decay_min: List[float]                   # per recurrent layer, over heads
+     decay_max: List[float]
+     steps: int
+     skipped_steps: int
+     buckets: Dict[str, Optional[float]] = field(default_factory=dict)
+ 
+ 
+ def load_run(directory: Path) -> Run:
+     final = json.loads((directory / "final_eval.json").read_text())
+     in_run: List[float] = []
+@@ -61,22 +61,23 @@ def load_run(directory: Path) -> Run:
+                decay_min=list(decay.get("min", [])), decay_max=list(decay.get("max", [])),
+                steps=int(final["step"]), skipped_steps=int(final["skipped_steps"]),
+                buckets=dict(final.get("buckets") or {}))
+ 
+ 
+ def stability(run: Run) -> List[str]:
+     """The criteria of design 7.3 a run fails; empty means stable."""
+     failures = []
+     if not math.isfinite(run.full_loss):
+         failures.append(f"final loss is {run.full_loss}")
+-    if run.best_in_run_subset is not None and not (
+-            run.subset_loss <= run.best_in_run_subset + LATE_DIVERGENCE + EPS):
++    if run.best_in_run_subset is None:
++        failures.append("no in-run evals: late divergence cannot be judged")
++    elif not (run.subset_loss <= run.best_in_run_subset + LATE_DIVERGENCE + EPS):
+         failures.append(f"late divergence: final subset loss {run.subset_loss:.4f} > "
+                         f"best in-run {run.best_in_run_subset:.4f} + {LATE_DIVERGENCE}")
+     for layer, (low, high) in enumerate(zip(run.decay_min, run.decay_max)):
+         if high < AMNESIA:
+             failures.append(f"recurrent layer {layer}: every head below a = {AMNESIA}")
+         if low > FROZEN:
+             failures.append(f"recurrent layer {layer}: every head above a = {FROZEN}")
+     if run.skipped_steps > MAX_SKIPPED * run.steps + EPS:
+         failures.append(f"{run.skipped_steps} of {run.steps} steps skipped by the "
+                         f"loss scaler, over {MAX_SKIPPED:.0%}")
+diff --git a/scripts/m1_verdict.py b/scripts/m1_verdict.py
+index 93743a4..221b1cb 100644
+--- a/scripts/m1_verdict.py
++++ b/scripts/m1_verdict.py
+@@ -21,21 +21,21 @@ out of its table rather than holding up the binding verdict.
+ """
+ 
+ import argparse
+ import sys
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
+ from deluge.eval.m1 import (A0_RUNS, A1_CFC, A1_CONV, EARLY_RUNS, a0_verdict,  # noqa: E402
+                             a1_verdict, load_run, render_a0, render_a1,
+-                            render_early, replace_block, stability)
++                            render_early, replace_block)
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ RUNS = REPO / "docs/results/runs"
+ PAGE = REPO / "docs/results/m1.md"
+ 
+ 
+ def load(root: Path, names):
+     missing = [name for name in names if not (root / name / "final_eval.json").exists()]
+     if missing:
+         raise SystemExit(f"not exported yet: {', '.join(missing)} (under {root})")
+@@ -46,21 +46,20 @@ def main(argv=None, root: Path = RUNS, page: Path = PAGE) -> int:
+     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+     parser.add_argument("verdict", nargs="?", choices=("a0", "a1"))
+     parser.add_argument("--dry-run", metavar="RUN")
+     parser.add_argument("--run", action="append", default=[], metavar="ROLE=RUN",
+                         help="read RUN in place of ROLE's run, e.g. "
+                              "m1-a0-xfmr=m1-a0-xfmr-2; repeatable")
+     args = parser.parse_args(argv)
+     if args.dry_run:
+         [run] = load(root, [args.dry_run])
+         print(run)
+-        print("stability:", stability(run) or "stable")
+         return 0
+     if args.verdict is None:
+         parser.error("name a verdict (a0, a1) or pass --dry-run RUN")
+ 
+     roles = (*A0_RUNS, *EARLY_RUNS, *A1_CFC, *A1_CONV)
+     reruns = dict(item.partition("=")[::2] for item in args.run)
+     for role, name in reruns.items():
+         if role not in roles:
+             parser.error(f"--run {role}={name}: {role} is not one of {', '.join(roles)}")
+         if not name.startswith("m1-"):
+diff --git a/tests/test_m1_verdict.py b/tests/test_m1_verdict.py
+index c001948..e7a12d1 100644
+--- a/tests/test_m1_verdict.py
++++ b/tests/test_m1_verdict.py
+@@ -10,45 +10,51 @@ import pytest
+ 
+ from deluge.chain.export import eval_row, write_csv
+ from deluge.eval.m1 import (A0_RUNS, A1_CFC, A1_CONV, EARLY_RUNS, Run, a0_verdict,
+                             a1_verdict, early_read, load_run, replace_block, stability)
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(REPO / "scripts"))
+ import m1_verdict  # noqa: E402
+ 
+ 
+-def run(name="r", loss=3.0, subset=None, best=None, low=(0.9,), high=(0.999,),
++_UNSET = object()  # Sentinel: default best_in_run_subset to subset_loss
++
++
++def run(name="r", loss=3.0, subset=None, best=_UNSET, low=(0.9,), high=(0.999,),
+         steps=1000, skipped=0):
+-    return Run(name=name, full_loss=loss, subset_loss=loss if subset is None else subset,
+-               best_in_run_subset=best, decay_min=list(low), decay_max=list(high),
++    subset_loss = loss if subset is None else subset
++    best_in_run_subset = subset_loss if best is _UNSET else best
++    return Run(name=name, full_loss=loss, subset_loss=subset_loss,
++               best_in_run_subset=best_in_run_subset, decay_min=list(low), decay_max=list(high),
+                steps=steps, skipped_steps=skipped)
+ 
+ 
+ # ---- stability (7.3) ------------------------------------------------------------ #
+ 
+ def test_a_healthy_run_is_stable():
+     assert stability(run(best=3.0)) == []
+ 
+ 
+ @pytest.mark.parametrize("loss", [math.nan, math.inf])
+ def test_a_non_finite_loss_is_unstable(loss):
+     assert stability(run(loss=loss))
+ 
+ 
+ def test_late_divergence_is_judged_at_exactly_two_hundredths():
+     assert stability(run(subset=3.02, best=3.0)) == []
+     assert stability(run(subset=3.0201, best=3.0))
+ 
+ 
+-def test_late_divergence_needs_in_run_evals():
+-    assert stability(run(subset=9.0, best=None)) == []
++def test_a_run_without_in_run_evals_is_unstable():
++    failures = stability(run(subset=9.0, best=None))
++    assert failures and any("no in-run evals" in f for f in failures)
+ 
+ 
+ def test_a_layer_with_every_head_forgetting_is_unstable():
+     assert stability(run(low=(0.9, 0.1), high=(0.999, 0.49)))
+ 
+ 
+ def test_a_layer_with_every_head_frozen_is_unstable():
+     assert stability(run(low=(0.99991,), high=(0.99999,)))
+ 
+ 
+@@ -184,21 +190,22 @@ def test_the_script_writes_the_a0_and_a1_tables(tmp_path):
+     text = page.read_text()
+     assert "**A1: GO.**" in text and "`m1-a1s-lru` - CfC: +5.00 noise0" in text
+     assert "## Caveats" in text                     # the prose is untouched
+ 
+ 
+ def test_the_dry_run_reads_any_name_and_writes_nothing(tmp_path, capsys):
+     export(tmp_path, "rehearse-m1", 3.3)
+     page = tmp_path / "m1.md"
+     page.write_text("untouched")
+     assert m1_verdict.main(["--dry-run", "rehearse-m1"], root=tmp_path, page=page) == 0
+-    assert "rehearse-m1" in capsys.readouterr().out and page.read_text() == "untouched"
++    out = capsys.readouterr().out
++    assert "rehearse-m1" in out and "stability" not in out and page.read_text() == "untouched"
+ 
+ 
+ def test_a_verdict_with_runs_missing_names_them(tmp_path):
+     with pytest.raises(SystemExit, match="m1-a0-cfc-s1"):
+         m1_verdict.main(["a0"], root=tmp_path, page=tmp_path / "m1.md")
+ 
+ 
+ def test_a_rerun_under_a_new_name_stands_in_for_its_role(tmp_path):
+     # Design 8.2-8.3 rerun a broken run under a new name; the verdict must be
+     # able to read it, and the table must say which run it read.
+
+## Full commit messages
+aae4211
+eval: a run with no in-run evals is unstable, and the dry run does not judge
+
+Stability requires all four criteria to hold; a missing in-run eval
+cadence means late divergence cannot be judged, so it is unstable.
+--dry-run parses and prints a run without judging it per spec §8.4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014aUsWk2mR3EEzk211iLJE2
+

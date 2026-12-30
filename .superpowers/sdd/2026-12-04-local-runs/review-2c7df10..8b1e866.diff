@@ -1,0 +1,170 @@
+# Review package: 2c7df10..HEAD
+
+## Commits
+8b1e866 local: no sleep block outlives a failed start
+
+## Files changed
+ deluge/local/process.py     |  6 ++++--
+ tests/test_local_process.py | 34 +++++++++++++++++++++++++++-------
+ 2 files changed, 31 insertions(+), 9 deletions(-)
+
+## Diff
+diff --git a/deluge/local/process.py b/deluge/local/process.py
+index f63b2f3..6f379df 100644
+--- a/deluge/local/process.py
++++ b/deluge/local/process.py
+@@ -25,30 +25,32 @@ class TrainProcess:
+         self.cwd = cwd
+         self.log_path = log_path
+         self.why = why
+         self.inhibit = inhibit
+         self.inhibited = False
+         self.trainer: Optional[subprocess.Popen] = None
+         self.holder: Optional[subprocess.Popen] = None
+         self._log = None
+ 
+     def start(self) -> None:
+-        if self.inhibit:
+-            self._start_holder()
++        # the log first: if it cannot be opened, no holder exists to leak
+         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+         self._log = open(self.log_path, "ab")
+         try:
++            if self.inhibit:
++                self._start_holder()
+             self.trainer = subprocess.Popen(
+                 self.cmd, cwd=str(self.cwd), stdout=self._log, stderr=self._log,
+                 stdin=subprocess.DEVNULL, start_new_session=True)
+         except BaseException:
+             self._log.close()
++            self._log = None
+             self._end_holder()
+             raise
+ 
+     def _start_holder(self) -> None:
+         try:
+             self.holder = subprocess.Popen(
+                 ["systemd-inhibit", "--what=sleep:idle", "--who=deluge-local",
+                  f"--why={self.why}", "--mode=block", "sleep", "infinity"],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, start_new_session=True)
+diff --git a/tests/test_local_process.py b/tests/test_local_process.py
+index 3ff5bce..5b5478f 100644
+--- a/tests/test_local_process.py
++++ b/tests/test_local_process.py
+@@ -1,77 +1,85 @@
+ import os
+ import shutil
++import signal
+ import subprocess
+ import sys
+ import time
++import uuid
+ from pathlib import Path
+ 
+ import pytest
+ 
+ from deluge.local.process import TrainProcess, import_check, train_command
+ 
+ FAKE = Path(__file__).parent / "fixtures" / "local_fake_trainer.py"
+ 
+ 
+ @pytest.fixture
+ def procs():
+     made = []
+     yield made
+     for p in made:
+         for proc in (p.trainer, p.holder):
+-            if proc is not None and proc.poll() is None:
+-                proc.kill()
++            if proc is not None:
++                try:
++                    os.killpg(proc.pid, signal.SIGKILL)     # the group, not just the pid
++                except (ProcessLookupError, PermissionError):
++                    pass
+                 proc.wait()
++        if p._log is not None:
++            p._log.close()
+ 
+ 
+ def make(procs, tmp_path, *args, inhibit=True):
+     p = TrainProcess([sys.executable, str(FAKE), str(tmp_path), *args], tmp_path,
+-                     tmp_path / "logs" / "train.out", "deluge test", inhibit=inhibit)
++                     tmp_path / "logs" / "train.out", f"deluge test {uuid.uuid4()}", inhibit=inhibit)
+     procs.append(p)
+     return p
+ 
+ 
+ def wait_for(path, seconds=10):
+     end = time.time() + seconds
+     while not path.exists():
+         assert time.time() < end, f"{path} never appeared"
+         time.sleep(0.02)
+ 
+ 
+-def held():
++def held(p):
++    """Is this test's own lock listed (its why is unique; a real run's is not ours)?"""
+     out = subprocess.run(["systemd-inhibit", "--list"], capture_output=True, text=True).stdout
+-    return "deluge-local" in out
++    return p.why in out
+ 
+ 
+ def test_stop_waits_for_the_trainer_to_save(procs, tmp_path):
+     p = make(procs, tmp_path, inhibit=False)
+     p.start()
+     wait_for(tmp_path / "ready")
+     assert p.poll() is None
+     p.stop()
+     p.stop()
+     assert p.wait() == 2
+     assert (tmp_path / "saved").exists()
+     p.stop()                      # safe after exit
+ 
+ 
+ @pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
+ def test_the_sleep_block_lasts_exactly_as_long_as_the_trainer(procs, tmp_path):
+     p = make(procs, tmp_path)
+     p.start()
+     wait_for(tmp_path / "ready")
+     assert p.inhibited
+-    assert held()
++    assert held(p)
+     pgid = p.holder.pid
+     p.stop()
+     assert p.wait() == 2
+-    assert not held()
++    assert not held(p)
+     with pytest.raises(ProcessLookupError):     # nothing of the holder's group lives on
+         os.killpg(pgid, 0)
+ 
+ 
+ def test_a_crash_returns_its_code(procs, tmp_path):
+     p = make(procs, tmp_path, "crash", inhibit=False)
+     p.start()
+     assert p.wait() == 1
+     assert p.poll() == 1
+     assert not p.inhibited
+@@ -109,10 +117,22 @@ def test_train_command_pins_micro_batch_and_no_deadline(tmp_path):
+ def test_import_check_reports_the_worktrees_package(tmp_path):
+     (tmp_path / "deluge").mkdir()
+     (tmp_path / "deluge" / "__init__.py").write_text("")
+     found = import_check(sys.executable, tmp_path)
+     assert found == (tmp_path / "deluge" / "__init__.py").resolve()
+ 
+ 
+ def test_import_check_raises_when_the_command_fails(tmp_path):
+     with pytest.raises(subprocess.CalledProcessError):
+         import_check("false", tmp_path)
++
++
++@pytest.mark.skipif(shutil.which("systemd-inhibit") is None, reason="no systemd-inhibit")
++def test_a_failed_start_leaves_no_sleep_block(procs, tmp_path):
++    (tmp_path / "file").write_text("")
++    p = TrainProcess([sys.executable, str(FAKE), str(tmp_path)], tmp_path,
++                     tmp_path / "file" / "train.out", f"deluge test {uuid.uuid4()}")
++    procs.append(p)
++    with pytest.raises(OSError):
++        p.start()
++    assert p.holder is None
++    assert not held(p)

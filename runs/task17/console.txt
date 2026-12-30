@@ -1,0 +1,110 @@
+[task17 11:00:48] start 2026-11-05T11:00:48+10:30, commit e12d883, dirty: 0 files
+NVIDIA GeForce RTX 5070 Ti, 564 MiB, 16303 MiB, 45, 28.39 W
+[task17 11:00:48] step 1: GPU check
+2.14.0+cu130 13.0 NVIDIA GeForce RTX 5070 Ti (12, 0)
+25.539384841918945
+STEP1 ok
+STEP3 ok (data/smoke present)
+[task17 11:00:49] step 2: pytest on the GPU
+STEP2 exit 0 : 556 passed, 8 skipped in 10.92s
+[task17 11:01:00] step 4: probes
+[task17 11:01:00] probe A0_scan_only mb=1
+A0_scan_only	1	2	-	11	7.285	42248.7
+[task17 11:02:27] probe A0_scan_only mb=2
+A0_scan_only	2	2	-	12	11.781	40932.9
+[task17 11:03:56] probe A0_scan_only mb=4
+A0_scan_only	4	1	oom	0	None	None
+[task17 11:03:59] probe A1_conv_baseline mb=1
+A1_conv_baseline	1	2	-	17	6.078	52303.1
+[task17 11:05:27] probe A1_conv_baseline mb=2
+A1_conv_baseline	2	2	-	17	9.309	51212.2
+[task17 11:06:57] probe A1_conv_baseline mb=4
+A1_conv_baseline	4	1	oom	0	None	None
+[task17 11:07:00] probe A1_lru_baseline mb=1
+A1_lru_baseline	1	2	-	15	7.168	44883.8
+[task17 11:08:32] probe A1_lru_baseline mb=2
+A1_lru_baseline	2	2	-	14	11.562	43090.7
+[task17 11:10:00] probe A1_lru_baseline mb=4
+A1_lru_baseline	4	1	oom	0	None	None
+[task17 11:10:03] probe A0_transformer_baseline mb=1
+A0_transformer_baseline	1	2	-	10	6.629	30919.9
+[task17 11:11:31] probe A0_transformer_baseline mb=2
+A0_transformer_baseline	2	2	-	10	10.086	31651.5
+[task17 11:12:57] probe A0_transformer_baseline mb=4
+A0_transformer_baseline	4	1	oom	0	None	None
+STEP4 ok: per-GPU micro-batch 2 (micro_batch 4 in base.yaml)
+[task17 11:12:59] step 5: full smokes at mb=2
+[task17 11:12:59] smoke A0_scan_only
+[train] 110.0M params (110.0M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793839381.195, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 8.2036 lr 5.40e-04 40821.5 tok/s
+[train] step 20 loss 7.3811 lr 5.78e-04 40782.6 tok/s
+[train] step 30 loss 7.1738 lr 5.08e-04 40747.9 tok/s
+[train] step 40 loss 6.9741 lr 4.02e-04 40740.3 tok/s
+[train] {'t': 1793839654.533, 'event': 'eval', 'step': 40, 'tokens_seen': 10485760, 'subset_loss': np.float64(6.914304629036451), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.956503880363016), '512-1536': np.float64(6.918459743962096), '1536-4096': np.float64(6.90420273280088)}, 'decay': {'min': [0.6497338529895309, 0.6516777986620241, 0.7948809362016284, 0.625588573309909, 0.4896282205791264, 0.4336431925446502, 0.6427892847589369, 0.5663463175476994, 0.6067596351890883], 'median': [0.9879519228593172, 0.9628993504246335, 0.9604742979260859, 0.9670905602367043, 0.955826495470393, 0.9639196254791985, 0.9606173486527849, 0.95111741767763, 0.9451363036112147], 'max': [0.9987573612366256, 0.9994687304303569, 0.9994001996690789, 0.9994984389523718, 0.9992917272058176, 0.9994456672312665, 0.9991901004322321, 0.9996177149887733, 0.9996553795026337]}, 'state_rms': [2.677370098282079, 12.889807896535904, 10.89170114525029, 11.436478659754894, 10.692098881377548, 12.60060302937617, 12.386072602428374, 12.24630696265424, 14.819923643205987]}
+[train] step 50 loss 6.6838 lr 2.82e-04 40777.3 tok/s
+[train] step 60 loss 6.5662 lr 1.71e-04 40751.9 tok/s
+[train] step 70 loss 6.4239 lr 9.22e-05 40742.7 tok/s
+[train] step 80 loss 6.4551 lr 6.03e-05 40705.7 tok/s
+[train] {'t': 1793839928.221, 'event': 'eval', 'step': 80, 'tokens_seen': 20971520, 'subset_loss': np.float64(6.444384790811037), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.487230850053478), '512-1536': np.float64(6.447430183451839), '1536-4096': np.float64(6.434597421906228)}, 'decay': {'min': [0.6112879701284087, 0.5915359592147302, 0.8030855854383134, 0.7130728838555526, 0.5684801151081668, 0.5799788944387876, 0.662624872097304, 0.6580186601003464, 0.6514902704972012], 'median': [0.98722597862414, 0.9600256582370255, 0.9577551096969028, 0.9709873623619591, 0.9627507549334964, 0.9664887071184536, 0.9660746076557247, 0.948619031447188, 0.9297117606172012], 'max': [0.9988467716715606, 0.9990997645758704, 0.9978284507244407, 0.9993493165775769, 0.9989457280248255, 0.9992492165766901, 0.9987598545394238, 0.9995982685068732, 0.9997068072849972]}, 'state_rms': [2.695926967702928, 8.944147710917425, 3.7636168481873686, 5.306097946206077, 5.741846188170011, 8.087837130319876, 7.472220322147745, 8.893862821039606, 11.814793831012288]}
+[train] {'t': 1793840117.812, 'event': 'final_eval', 'step': 80, 'tokens_seen': 20971520, 'seed': 1234, 'total_tokens': 20971520, 'seq_len': 4096, 'mixer': 'cfc', 'data': {'dataset': 'HuggingFaceFW/fineweb-edu', 'revision': '87f09149ef4734204d70ed1d046ddc9ca3f2b8f9', 'train_tokens': 2400002115}, 'full_loss': np.float64(6.449229422772068), 'full_tokens': 25313280, 'subset_loss': np.float64(6.444384790811037), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.4809983576674215), '512-1536': np.float64(6.4615223588153246), '1536-4096': np.float64(6.437958461375692)}, 'decay': {'min': [0.6100445347729644, 0.5903309569777138, 0.8006134825112624, 0.7115560754703456, 0.5665284725996282, 0.5779290714671308, 0.6626583372291781, 0.6584784372529803, 0.6511145700519902], 'median': [0.9872271164875391, 0.9599839838952264, 0.9574188245460751, 0.9706952485729424, 0.9622873585070169, 0.9662125904150889, 0.9657504483909096, 0.9484327956707324, 0.9296081575627522], 'max': [0.9988465323706237, 0.9990977835919309, 0.9978263063890189, 0.9993454143261709, 0.9989524853407241, 0.9992599058884419, 0.9987663980096055, 0.9996004308323851, 0.9997077303656349]}, 'state_rms': [2.6806283519106002, 8.828427534890407, 3.679039950934043, 5.291799592971802, 5.7712784569626105, 8.09538773402427, 7.432751178818613, 8.873266409284474, 11.760846269169285], 'skipped_steps': 0}
+[train] {'t': 1793840117.812, 'event': 'stop', 'step': 80, 'reason': 'complete', 'complete': True, 'checkpoint': 'runs/smoke-A0_scan_only/step-000000080.pt', 'elapsed_seconds': 736.6}
+[train] complete at step 80 (0.021B tokens), checkpoint runs/smoke-A0_scan_only/step-000000080.pt
+STEP5 A0_scan_only: ok exit 0; final full_loss 6.449229422772068; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 11.781; tokens/s median 40768.2; last step loss 6.455101311206818; skipped 0 at steps []; non-finite losses at []
+[task17 11:25:18] smoke A1_conv_baseline
+[train] 110.1M params (110.1M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793840119.838, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 7.9405 lr 5.40e-04 51156.6 tok/s
+[train] step 20 loss 6.7250 lr 5.78e-04 51201.6 tok/s
+[train] step 30 loss 6.3362 lr 5.08e-04 51192.3 tok/s
+[train] step 40 loss 6.0816 lr 4.02e-04 51191.0 tok/s
+[train] {'t': 1793840337.557, 'event': 'eval', 'step': 40, 'tokens_seen': 10485760, 'subset_loss': np.float64(6.040754162428761), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.071002521930056), '512-1536': np.float64(6.037421775192403), '1536-4096': np.float64(6.036037445423043)}, 'decay': None, 'state_rms': None}
+[train] step 50 loss 5.8884 lr 2.82e-04 51196.3 tok/s
+[train] step 60 loss 5.8029 lr 1.71e-04 51200.9 tok/s
+[train] step 70 loss 5.7046 lr 9.22e-05 51215.3 tok/s
+[train] step 80 loss 5.7453 lr 6.03e-05 51203.4 tok/s
+[train] {'t': 1793840555.279, 'event': 'eval', 'step': 80, 'tokens_seen': 20971520, 'subset_loss': np.float64(5.687356282381458), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(5.7249160037111615), '512-1536': np.float64(5.686097253682983), '1536-4096': np.float64(5.680347949594908)}, 'decay': None, 'state_rms': None}
+[train] {'t': 1793840702.501, 'event': 'final_eval', 'step': 80, 'tokens_seen': 20971520, 'seed': 1234, 'total_tokens': 20971520, 'seq_len': 4096, 'mixer': 'gated_conv', 'data': {'dataset': 'HuggingFaceFW/fineweb-edu', 'revision': '87f09149ef4734204d70ed1d046ddc9ca3f2b8f9', 'train_tokens': 2400002115}, 'full_loss': np.float64(5.692156933588219), 'full_tokens': 25313280, 'subset_loss': np.float64(5.687356282381458), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(5.701017231858689), '512-1536': np.float64(5.696751020660227), '1536-4096': np.float64(5.688547239105325)}, 'decay': None, 'state_rms': None, 'skipped_steps': 0}
+[train] {'t': 1793840702.501, 'event': 'stop', 'step': 80, 'reason': 'complete', 'complete': True, 'checkpoint': 'runs/smoke-A1_conv_baseline/step-000000080.pt', 'elapsed_seconds': 582.7}
+[train] complete at step 80 (0.021B tokens), checkpoint runs/smoke-A1_conv_baseline/step-000000080.pt
+STEP5 A1_conv_baseline: ok exit 0; final full_loss 5.692156933588219; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 9.309; tokens/s median 51199.3; last step loss 5.74534198641777; skipped 0 at steps []; non-finite losses at []
+[task17 11:35:02] smoke A1_lru_baseline
+[train] 109.9M params (109.9M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793840704.518, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 8.2036 lr 5.40e-04 43051.2 tok/s
+[train] step 20 loss 7.3812 lr 5.78e-04 43044.5 tok/s
+[train] step 30 loss 7.1760 lr 5.08e-04 43044.3 tok/s
+[train] step 40 loss 6.9793 lr 4.02e-04 42988.1 tok/s
+[train] {'t': 1793840963.61, 'event': 'eval', 'step': 40, 'tokens_seen': 10485760, 'subset_loss': np.float64(6.921603502347814), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.961275323325474), '512-1536': np.float64(6.925940183187658), '1536-4096': np.float64(6.911934465816346)}, 'decay': {'min': [0.651320868126175, 0.6151217836521483, 0.7808963976242497, 0.5974714871760102, 0.47463256272091375, 0.42086021704017257, 0.6415091085223279, 0.5662040919439965, 0.6057582411115052], 'median': [0.9879173025873593, 0.9630429492987183, 0.9596674387425017, 0.9661903428491144, 0.9538455699812194, 0.963746668015519, 0.9603273161536557, 0.9510466836247788, 0.9457452030249573], 'max': [0.9987539411071955, 0.9994836350104438, 0.9994302469265592, 0.9995070297024422, 0.9993122035463748, 0.999449274817017, 0.999193973309696, 0.9996213208946496, 0.9996595137317338]}, 'state_rms': [2.6639888017881113, 13.092669006253852, 11.360851895613749, 11.670919936211384, 10.912534231045207, 12.754568948120367, 12.475297902451187, 12.193433710786163, 14.711146004864426]}
+[train] step 50 loss 6.6924 lr 2.82e-04 42987.1 tok/s
+[train] step 60 loss 6.5717 lr 1.71e-04 42984.9 tok/s
+[train] step 70 loss 6.4314 lr 9.22e-05 43044.9 tok/s
+[train] step 80 loss 6.4621 lr 6.03e-05 42984.4 tok/s
+[train] {'t': 1793841222.958, 'event': 'eval', 'step': 80, 'tokens_seen': 20971520, 'subset_loss': np.float64(6.452653788758474), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.494584207951015), '512-1536': np.float64(6.455726238365611), '1536-4096': np.float64(6.443038725077111)}, 'decay': {'min': [0.6149289656095526, 0.5268348496859233, 0.7964832516836929, 0.7337441852489835, 0.6012006604851966, 0.6049992953327129, 0.6674912625187643, 0.6528831665783881, 0.6423272736886508], 'median': [0.9874082174785088, 0.9591651429172257, 0.958990848185842, 0.9715412573416808, 0.9631595627745217, 0.9675285853255945, 0.9667600747154863, 0.9490822749530963, 0.9307960573053318], 'max': [0.9988576305678638, 0.9991460102925162, 0.9982912482940778, 0.9993491308669162, 0.999010046782692, 0.9992451803255922, 0.9987844095685203, 0.9996081027212447, 0.9997114563987132]}, 'state_rms': [2.712001487857006, 9.467866976730159, 4.494874654734721, 5.30243635666175, 5.802085353702795, 8.018170402675379, 7.554483326732135, 8.930345565569205, 11.737692493884289]}
+[train] {'t': 1793841403.139, 'event': 'final_eval', 'step': 80, 'tokens_seen': 20971520, 'seed': 1234, 'total_tokens': 20971520, 'seq_len': 4096, 'mixer': 'lru', 'data': {'dataset': 'HuggingFaceFW/fineweb-edu', 'revision': '87f09149ef4734204d70ed1d046ddc9ca3f2b8f9', 'train_tokens': 2400002115}, 'full_loss': np.float64(6.456577650297387), 'full_tokens': 25313280, 'subset_loss': np.float64(6.452653788758474), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.487710517646168), '512-1536': np.float64(6.468887038007556), '1536-4096': np.float64(6.445427321743569)}, 'decay': {'min': [0.6136890068610401, 0.5262803082865921, 0.7941721389833181, 0.7319140122397371, 0.5986007208031698, 0.6024656161972082, 0.6672747481766887, 0.6531902655603764, 0.6419344904647167], 'median': [0.9874085085148172, 0.9591006744800321, 0.9586484307608955, 0.9712442413014132, 0.9626606456555655, 0.9672346236484047, 0.9664164672870105, 0.9488750988400189, 0.9306916012823861], 'max': [0.9988573512265386, 0.9991442500435034, 0.9982893038130259, 0.9993457581236944, 0.9990173781240183, 0.9992563244323849, 0.9987913728909551, 0.9996106812030161, 0.9997125216897821]}, 'state_rms': [2.6964431325208795, 9.352964822605589, 4.4069830238240435, 5.294303751223295, 5.84084843786789, 8.03920007654764, 7.525760094556222, 8.918494179333683, 11.692048501582594], 'skipped_steps': 0}
+[train] {'t': 1793841403.139, 'event': 'stop', 'step': 80, 'reason': 'complete', 'complete': True, 'checkpoint': 'runs/smoke-A1_lru_baseline/step-000000080.pt', 'elapsed_seconds': 698.6}
+[train] complete at step 80 (0.021B tokens), checkpoint runs/smoke-A1_lru_baseline/step-000000080.pt
+STEP5 A1_lru_baseline: ok exit 0; final full_loss 6.456577650297387; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 11.562; tokens/s median 43038.0; last step loss 6.462142005562782; skipped 0 at steps []; non-finite losses at []
+[task17 11:46:43] smoke A0_transformer_baseline
+[train] 110.1M params (110.1M active), 80 steps x 262144 tokens = 0.02B, 32 x micro_batch 2, dtype fp16
+[train] {'t': 1793841405.148, 'event': 'start', 'step': 0, 'total_steps': 80, 'resumed_from': None}
+[model] attention: SDPA pinned to the memory-efficient backend
+[train] step 10 loss 8.2219 lr 5.40e-04 31680.6 tok/s
+[train] step 20 loss 7.2713 lr 5.78e-04 31682.2 tok/s
+[train] step 30 loss 7.0543 lr 5.08e-04 31687.9 tok/s
+[train] step 40 loss 6.8921 lr 4.02e-04 31689.2 tok/s
+[train] {'t': 1793841755.222, 'event': 'eval', 'step': 40, 'tokens_seen': 10485760, 'subset_loss': np.float64(6.847581569317683), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.888560766842855), '512-1536': np.float64(6.848932420217308), '1536-4096': np.float64(6.838845389452799)}, 'decay': None, 'state_rms': None}
+[train] step 50 loss 6.7022 lr 2.82e-04 31672.8 tok/s
+[train] step 60 loss 6.5992 lr 1.71e-04 31672.2 tok/s
+[train] step 70 loss 6.4596 lr 9.22e-05 31685.5 tok/s
+[train] step 80 loss 6.4863 lr 6.03e-05 31672.5 tok/s
+[train] {'t': 1793842105.568, 'event': 'eval', 'step': 80, 'tokens_seen': 20971520, 'subset_loss': np.float64(6.481767209900853), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.53366007615549), '512-1536': np.float64(6.4831449631977), '1536-4096': np.float64(6.470837535331187)}, 'decay': None, 'state_rms': None}
+[train] {'t': 1793842333.93, 'event': 'final_eval', 'step': 80, 'tokens_seen': 20971520, 'seed': 1234, 'total_tokens': 20971520, 'seq_len': 4096, 'mixer': 'attention', 'data': {'dataset': 'HuggingFaceFW/fineweb-edu', 'revision': '87f09149ef4734204d70ed1d046ddc9ca3f2b8f9', 'train_tokens': 2400002115}, 'full_loss': np.float64(6.48042305600229), 'full_tokens': 25313280, 'subset_loss': np.float64(6.481767209900853), 'subset_tokens': 1998848, 'buckets': {'0-512': np.float64(6.51962813734883), '512-1536': np.float64(6.490403702150042), '1536-4096': np.float64(6.468589781273881)}, 'decay': None, 'state_rms': None, 'skipped_steps': 0}
+[train] {'t': 1793842333.93, 'event': 'stop', 'step': 80, 'reason': 'complete', 'complete': True, 'checkpoint': 'runs/smoke-A0_transformer_baseline/step-000000080.pt', 'elapsed_seconds': 928.8}
+[train] complete at step 80 (0.021B tokens), checkpoint runs/smoke-A0_transformer_baseline/step-000000080.pt
+STEP5 A0_transformer_baseline: ok exit 0; final full_loss 6.48042305600229; evals at [40, 80]; final_eval records 1; SDPA line x1; peak_reserved_gib 10.086; tokens/s median 31679.8; last step loss 6.486330687999725; skipped 0 at steps []; non-finite losses at []
+[task17 12:02:14] done 2026-11-05T12:02:14+10:30
+DONE 2026-11-05T12:02:14+10:30

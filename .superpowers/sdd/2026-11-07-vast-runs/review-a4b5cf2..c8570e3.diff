@@ -1,0 +1,472 @@
+# Review package: a4b5cf2..c8570e3
+
+## Commits
+c8570e3 export: delete a vast run's scratch only once its export.json is committed
+
+## Files changed
+ deluge/chain/export.py     |  59 ++++++++++++++----
+ deluge/vast/scratch.py     |   8 ++-
+ tests/test_chain_export.py | 149 ++++++++++++++++++++++++++++++++++++++++-----
+ tests/test_vast_scratch.py |  11 ++++
+ 4 files changed, 199 insertions(+), 28 deletions(-)
+
+## Diff
+diff --git a/deluge/chain/export.py b/deluge/chain/export.py
+index 6a767af..750ee0d 100644
+--- a/deluge/chain/export.py
++++ b/deluge/chain/export.py
+@@ -1,19 +1,21 @@
+ """Export finished runs: results into the repo, checkpoints to Hugging Face.
+ 
+ Run hourly by .github/workflows/export.yml, apart from the chain's tick so a
+ tick never waits on a multi-GB transfer (M1 design 9). Idempotent, with no
+ ledger of its own: the work is read off the done records in
+ .github/chain/state.json and .github/vast/state.json, and each of a run's two
+ steps is skipped once its marker is in the repo. A Kaggle record's files come
+ from its kernel's output; a Vast record's (platform == "vast") from its folder
+-in the scratch bucket, which the checkpoint step then deletes.
++in the scratch bucket. Each checkpoint step starts by sweeping the bucket: a
++folder is deleted only once its run's export.json is in the checkout, that is
++committed, so a failed marker commit leaves the source for the retry.
+ 
+   results     docs/results/runs/<name>/: final_eval.json (the marker),
+               evals.csv, a downsampled train.csv and platform.json (the env of
+               every session; a Vast run's GPU, image and history too), from the
+               output of the kernel that ran the last session. The workflow commits them at
+               once, so a verdict never waits on Hugging Face.
+   checkpoint  the newest step-*.pt, the full log.jsonl and a run.json to
+               <name>/ in the private HF repo configs/chain/export.yaml names;
+               then docs/results/runs/<name>/export.json (the marker).
+ 
+@@ -75,22 +77,22 @@ def read_done(*paths: Path) -> Dict[str, Any]:
+     for path in paths:
+         if Path(path).exists():
+             done += json.loads(Path(path).read_text())["done"]
+     return {"done": done}
+ 
+ 
+ def due(state: Dict[str, Any], step: str, root: Path) -> List[Dict[str, Any]]:
+     """Done records that asked for export and still lack this step's marker.
+ 
+     A Kaggle record needs its side. A Vast record's checkpoint step waits for
+-    its results marker: it ends by deleting the scratch folder, which is the
+-    results step's only source.
++    its results marker: the sweep deletes the scratch folder once the
++    checkpoint is exported, and it is the results step's only source.
+     """
+     def wanted(record: Dict[str, Any]) -> bool:
+         if not record.get("export") or record.get("skipped"):
+             return False
+         if not is_vast(record) and not record.get("side"):
+             return False
+         if (root / record["name"] / MARKERS[step]).exists():
+             return False
+         return not (is_vast(record) and step == "checkpoint"
+                     and not (root / record["name"] / MARKERS["results"]).exists())
+@@ -268,29 +270,59 @@ def export_checkpoint(record: Dict[str, Any], kaggle, upload: Callable, root: Pa
+         size, digest = (stage / newest.name).stat().st_size, sha256(stage / newest.name)
+         upload(stage, hf_repo, name)
+     source = ({"source": f"vast:{record['instance_id']}"} if is_vast(record)
+               else {"source_kernel": f"{owner}/{where}"})
+     out = root / name
+     out.mkdir(parents=True, exist_ok=True)
+     marker = out / MARKERS["checkpoint"]
+     marker.write_text(json.dumps({
+         "hf_repo": hf_repo, "path": f"{name}/{newest.name}", "sha256": digest,
+         "size": size, **source}, indent=2) + "\n")
+-    if is_vast(record):
+-        try:
+-            scratch.delete_run(name)       # only now: the checkpoint is safe on HF
+-        except Exception:
+-            marker.unlink()                # not exported until the folder is gone
+-            raise
+     return out
+ 
+ 
++def sweep_scratch(state: Dict[str, Any], root: Path, scratch, now: datetime) -> int:
++    """Delete the scratch folder of every Vast run whose export.json is already
++    in the checkout (so committed: the workflow commits after this step, and the
++    next hour's run sees it), and which the bucket still holds. Not in the run
++    that exports: if that run's commit failed, the folder is the retry's source.
++    A failure is reported and retried next hour; the exit code is 1 only for a
++    run past GRACE, as for an export."""
++    exported = [r for r in state["done"] if is_vast(r)
++                and (root / r["name"] / MARKERS["checkpoint"]).exists()]
++    if not exported:
++        return 0
++    code = 0
++    try:
++        if scratch is None:
++            raise ExportError("no scratch bucket (is HF_TOKEN set?)")
++        held = scratch.run_names()
++    except Exception as error:  # noqa: BLE001
++        late = any(overdue(r, now) for r in exported)
++        print(f"[export] scratch sweep failed{' (overdue)' if late else ''}: {error!r}",
++              file=sys.stderr)
++        return 1 if late else 0
++    for record in exported:
++        if record["name"] not in held:
++            continue
++        try:
++            scratch.delete_run(record["name"])
++        except Exception as error:  # noqa: BLE001
++            late = overdue(record, now)
++            print(f"[export] {record['name']}: scratch sweep failed"
++                  f"{' (overdue)' if late else ''}: {error!r}", file=sys.stderr)
++            code = 1 if late else code
++            continue
++        print(f"[export] {record['name']}: scratch folder deleted")
++    return code
++
++
+ # ---- one run of the workflow step ------------------------------------------- #
+ 
+ def queue_entry(text: str, name: str) -> Optional[Dict[str, Any]]:
+     """The run's entry in runs.yaml's text, unvalidated: a typo in a later
+     entry must not block exporting an earlier run."""
+     runs = (yaml.safe_load(text) or {}).get("runs") or []
+     return next((run for run in runs if isinstance(run, dict) and run.get("name") == name), None)
+ 
+ 
+ def pinned_entry(record: Dict[str, Any], queue: Path,
+@@ -302,21 +334,21 @@ def pinned_entry(record: Dict[str, Any], queue: Path,
+     the queue's place in the repo: the chain's or the Vast one."""
+     commit = record.get("commit")
+     text = show(commit, path.as_posix()) if commit else queue.read_text()
+     return queue_entry(text, record["name"])
+ 
+ 
+ def run_step(step: str, state: Dict[str, Any], kaggle, root: Path, now: datetime,
+              upload: Callable = hf_upload, hf_repo: Optional[str] = None,
+              queue: Path = QUEUE, owner: str = "", show: Callable = git_show,
+              scratch=None, vast_queue: Path = VAST_QUEUE) -> int:
+-    code = 0
++    code = sweep_scratch(state, root, scratch, now) if step == "checkpoint" else 0
+     for record in due(state, step, root):
+         name = record["name"]
+         try:
+             if step == "results":
+                 export_results(record, kaggle, root, scratch)
+             else:
+                 entry = (pinned_entry(record, vast_queue, show, VAST_QUEUE) if is_vast(record)
+                          else pinned_entry(record, queue, show))
+                 export_checkpoint(record, kaggle, upload, root, hf_repo, entry, owner,
+                                   scratch)
+@@ -356,20 +388,23 @@ def main(argv=None) -> int:
+     parser.add_argument("--config", type=Path, default=CONFIG)
+     parser.add_argument("--root", type=Path, default=RESULTS)
+     args = parser.parse_args(argv)
+ 
+     owner = os.environ.get("KAGGLE_USERNAME")
+     if not owner:
+         parser.error("KAGGLE_USERNAME is not set (a repo secret, in the workflow)")
+     config = yaml.safe_load(args.config.read_text()) or {}
+     state = read_done(args.state, args.vast_state)
+     scratch = None
+-    if any(is_vast(record) for record in due(state, args.step, args.root)):
+-        scratch = make_scratch(args.vast_config)
++    if any(is_vast(record) for record in state["done"]):
++        try:
++            scratch = make_scratch(args.vast_config)
++        except Exception as error:  # noqa: BLE001 - Kaggle records still export
++            print(f"[export] no scratch bucket: {error!r}", file=sys.stderr)
+     return run_step(args.step, state, KaggleCLI(owner), args.root,
+                     datetime.now(timezone.utc), hf_repo=config.get("hf_repo"),
+                     queue=args.queue, owner=owner, scratch=scratch,
+                     vast_queue=args.vast_queue)
+ 
+ 
+ if __name__ == "__main__":
+     sys.exit(main())
+diff --git a/deluge/vast/scratch.py b/deluge/vast/scratch.py
+index 6e9b72a..278ba69 100644
+--- a/deluge/vast/scratch.py
++++ b/deluge/vast/scratch.py
+@@ -3,40 +3,46 @@
+ Instances write checkpoints, log.jsonl and session.json here; the watcher reads
+ session.json, and export fetches from it and deletes the folder. A bucket is
+ not versioned, so an overwrite or a delete frees storage at once. Each call
+ below is a single request; there are no commits.
+ """
+ 
+ import json
+ import re
+ import tempfile
+ from pathlib import Path
+-from typing import List, Optional
++from typing import List, Optional, Set
+ 
+ CHECKPOINT = re.compile(r"step-(\d{9})\.pt")
+ SESSION = "session.json"
+ 
+ 
+ class Scratch:
+     def __init__(self, bucket: str, api):
+         self.bucket = bucket
+         self.api = api
+ 
+     def _files(self, name: str) -> List[str]:
+         """Paths of the files under `<name>/`, relative to it."""
+         prefix = f"{name}/"
+         # No server-side prefix: only the unprefixed recursive listing was
+         # exercised on the real Hub (Task 0), so filter client-side.
+         entries = self.api.list_bucket_tree(self.bucket, recursive=True)
+         return [e.path[len(prefix):] for e in entries
+                 if e.type == "file" and e.path.startswith(prefix)]
+ 
++    def run_names(self) -> Set[str]:
++        """The run folders the bucket holds, from one listing."""
++        entries = self.api.list_bucket_tree(self.bucket, recursive=True)
++        return {e.path.split("/", 1)[0] for e in entries
++                if e.type == "file" and "/" in e.path}
++
+     def upload(self, name: str, files: List[Path]) -> None:
+         """Add the files flat under `<name>/`, then drop superseded checkpoints.
+ 
+         The delete runs only once the add has returned, so a failure in between
+         leaves two checkpoints, never none.
+         """
+         files = [Path(f) for f in files]
+         self.api.batch_bucket_files(
+             self.bucket, add=[(f, f"{name}/{f.name}") for f in files])
+         kept = {f.name for f in files if CHECKPOINT.fullmatch(f.name)}
+diff --git a/tests/test_chain_export.py b/tests/test_chain_export.py
+index f5c9a35..614e9e7 100644
+--- a/tests/test_chain_export.py
++++ b/tests/test_chain_export.py
+@@ -299,22 +299,27 @@ def test_a_record_with_no_commit_falls_back_to_todays_queue(tmp_path):
+ VAST = {"name": "v1-run", "run_id": "v1-run@t", "commit": "def456", "sessions": 2,
+         "finished": (NOW - timedelta(hours=1)).isoformat(timespec="seconds"),
+         "export": True, "platform": "vast", "instance_id": 4242, "machine_id": 7,
+         "dph": 0.3, "gpu": "RTX 5070 Ti", "image": "pytorch/pytorch@sha256:abc",
+         "history": [{"session": 1, "image": "pytorch/pytorch@sha256:abc"}]}
+ 
+ 
+ class FakeScratch:
+     """Serves a run's files from memory, flat, like Scratch.fetch."""
+ 
+-    def __init__(self, files, error=None):
++    def __init__(self, files, error=None, held=None):
+         self.files, self.error, self.calls, self.deleted = files, error, [], []
++        self.held, self.listings = {"v1-run"} if held is None else held, 0
++
++    def run_names(self):
++        self.listings += 1
++        return set(self.held)
+ 
+     def fetch(self, name, dest, pattern):
+         import re
+         self.calls.append((name, pattern))
+         if self.error:
+             raise self.error
+         for rel, content in self.files.items():
+             if re.search(pattern, rel):
+                 (Path(dest) / rel).parent.mkdir(parents=True, exist_ok=True)
+                 (Path(dest) / rel).write_bytes(
+@@ -392,41 +397,116 @@ def test_platform_json_has_every_sessions_env(tmp_path):
+     assert platform["env"] == envs
+     assert platform["gpu"] == "RTX 5070 Ti" and platform["image"] == VAST["image"]
+     assert platform["history"] == VAST["history"]
+ 
+ 
+ def test_a_kaggle_platform_json_has_only_env(tmp_path):
+     out = export_results(DONE, FakeKaggle(kernel_files()), tmp_path)
+     assert json.loads((out / "platform.json").read_text()) == {"env": [None]}
+ 
+ 
+-def test_scratch_deleted_only_after_checkpoint_export_succeeds(tmp_path):
+-    def broken(*_):
+-        raise RuntimeError("HF is down")
+-
++def test_the_export_run_does_not_delete_scratch(tmp_path):
+     scratch = FakeScratch(vast_files())
+-    with pytest.raises(RuntimeError):
+-        export_checkpoint(VAST, None, broken, tmp_path, "r/r", None, "o", scratch=scratch)
+-    assert scratch.deleted == [] and not (tmp_path / "v1-run" / "export.json").exists()
+     export_checkpoint(VAST, None, lambda *a: None, tmp_path, "r/r", None, "o", scratch=scratch)
++    assert scratch.deleted == [] and (tmp_path / "v1-run" / "export.json").exists()
++
++
++def checkpoint_step(tmp_path, records, scratch, kaggle=None, now=NOW):
++    return run_step("checkpoint", state(*records), kaggle or FakeKaggle(kernel_files()),
++                    tmp_path, now, upload=lambda *a: None, hf_repo="r/r", owner="o",
++                    scratch=scratch, show=lambda commit, path: "runs: []")
++
++
++def mark(tmp_path, name, *markers):
++    (tmp_path / name).mkdir(parents=True, exist_ok=True)
++    for marker in markers:
++        (tmp_path / name / marker).write_text("{}")
++
++
++def test_scratch_deleted_only_after_checkpoint_export_succeeds(tmp_path):
++    scratch = FakeScratch(vast_files())
++    mark(tmp_path, "v1-run", "final_eval.json")
++    # The step that exports it leaves the folder alone ...
++    assert checkpoint_step(tmp_path, [VAST], scratch) == 0
++    assert (tmp_path / "v1-run" / "export.json").exists() and scratch.deleted == []
++    # ... a failed export (no marker) never deletes ...
++    (tmp_path / "v1-run" / "export.json").unlink()
++    broken = FakeScratch({})
++    checkpoint_step(tmp_path, [VAST], broken)
++    assert broken.deleted == []
++    # ... and a later step, export.json now in the checkout, does.
++    (tmp_path / "v1-run" / "export.json").write_text("{}")
++    assert checkpoint_step(tmp_path, [VAST], scratch) == 0
+     assert scratch.deleted == ["v1-run"]
+ 
+ 
+-def test_a_failed_scratch_delete_leaves_no_marker(tmp_path):
++def test_the_sweep_only_deletes_folders_scratch_still_holds(tmp_path):
++    scratch = FakeScratch(vast_files(), held=set())
++    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
++    checkpoint_step(tmp_path, [VAST], scratch)
++    assert scratch.deleted == [] and scratch.listings == 1
++
++
++def test_a_record_without_export_json_or_a_kaggle_one_is_never_swept(tmp_path):
++    scratch = FakeScratch(vast_files(), held={"v1-run", DONE["name"]})
++    mark(tmp_path, "v1-run", "final_eval.json")
++    mark(tmp_path, DONE["name"], "final_eval.json", "export.json")
++    checkpoint_step(tmp_path, [VAST, DONE], scratch)
++    assert scratch.deleted == []
++
++
++def test_a_results_step_does_not_sweep(tmp_path):
++    scratch = FakeScratch(vast_files())
++    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
++    run_step("results", state(VAST), FakeKaggle({}), tmp_path, NOW, scratch=scratch)
++    assert scratch.deleted == []
++
++
++def test_a_sweep_failure_does_not_block_a_kaggle_export_and_is_quiet_until_overdue(
++        tmp_path, capsys):
++    class Down(FakeScratch):
++        def run_names(self):
++            raise RuntimeError("HF is down")
++
++    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
++    kaggle = FakeKaggle(kernel_files())
++    assert checkpoint_step(tmp_path, [VAST, DONE], Down({}), kaggle) == 0
++    assert (tmp_path / DONE["name"] / "export.json").exists()
++    assert "sweep" in capsys.readouterr().err
++    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
++    assert checkpoint_step(tmp_path, [late], Down({})) == 1
++
++
++def test_a_failed_delete_is_reported_and_the_rest_are_swept(tmp_path):
+     class Stuck(FakeScratch):
+         def delete_run(self, name):
+-            raise RuntimeError("bucket is down")
+-
+-    with pytest.raises(RuntimeError):
+-        export_checkpoint(VAST, None, lambda *a: None, tmp_path, "r/r", None, "o",
+-                          scratch=Stuck(vast_files()))
+-    assert not (tmp_path / "v1-run" / "export.json").exists()
++            if name == "v1-run":
++                raise RuntimeError("bucket is down")
++            super().delete_run(name)
++
++    other = {**VAST, "name": "v2-run"}
++    scratch = Stuck(vast_files(), held={"v1-run", "v2-run"})
++    for name in ("v1-run", "v2-run"):
++        mark(tmp_path, name, "final_eval.json", "export.json")
++    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
++    assert checkpoint_step(tmp_path, [late, other], scratch) == 1
++    assert scratch.deleted == ["v2-run"]
++
++
++def test_no_scratch_with_an_exported_vast_record_fails_only_vast_work(tmp_path):
++    mark(tmp_path, "v1-run", "final_eval.json", "export.json")
++    late = {**VAST, "finished": (NOW - GRACE - timedelta(minutes=1)).isoformat()}
++    kaggle = FakeKaggle(kernel_files())
++    assert checkpoint_step(tmp_path, [DONE], None, kaggle) == 0       # Kaggle only
++    assert checkpoint_step(tmp_path, [late, {**DONE, "name": "k2"}], None,
++                           FakeKaggle(kernel_files())) == 1
++    assert (tmp_path / "k2" / "export.json").exists()
+ 
+ 
+ def test_vast_checkpoint_waits_for_the_results_marker(tmp_path):
+     assert due(state(VAST), "checkpoint", tmp_path) == []
+     assert due(state(VAST), "results", tmp_path) == [VAST]
+     (tmp_path / "v1-run").mkdir()
+     (tmp_path / "v1-run" / "final_eval.json").write_text("{}")
+     assert due(state(VAST), "checkpoint", tmp_path) == [VAST]
+     assert due(state(VAST), "results", tmp_path) == []
+ 
+@@ -488,10 +568,49 @@ def test_main_builds_the_scratch_only_for_a_due_vast_record(tmp_path, monkeypatc
+     (tmp_path / "r" / "v1-run" / "final_eval.json").write_text("{}")
+     # The vast record's results are done, its checkpoint is due: scratch is built.
+     export.main(["--step", "checkpoint", *base])
+     assert len(built) == 1
+     built.clear()
+     (tmp_path / "r" / "v1-run" / "export.json").write_text("{}")
+     export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
+                  "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r"),
+                  "--vast-state", str(tmp_path / "none.json")])
+     assert built == []
++
++
++def test_main_without_hf_token_still_exports_kaggle_records(tmp_path, monkeypatch, capsys):
++    from deluge.chain import export
++
++    kaggle = FakeKaggle(kernel_files())
++    monkeypatch.setenv("KAGGLE_USERNAME", "o")
++    monkeypatch.delenv("HF_TOKEN", raising=False)
++    monkeypatch.setattr(export, "KaggleCLI", lambda owner: kaggle)
++    (tmp_path / "chain.json").write_text(json.dumps(state(DONE)))
++    recent = {**VAST, "finished": datetime.now(timezone.utc).isoformat()}
++    (tmp_path / "vast.json").write_text(json.dumps(state(recent)))
++    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
++    (tmp_path / "vast.yaml").write_text("scratch_bucket: b/b\n")
++    code = export.main(["--step", "results", "--state", str(tmp_path / "chain.json"),
++                        "--vast-state", str(tmp_path / "vast.json"),
++                        "--config", str(tmp_path / "export.yaml"),
++                        "--vast-config", str(tmp_path / "vast.yaml"),
++                        "--root", str(tmp_path / "r")])
++    assert code == 0 and (tmp_path / "r" / DONE["name"] / "final_eval.json").exists()
++    assert "HF_TOKEN" in capsys.readouterr().err
++
++
++def test_main_builds_the_scratch_for_an_exported_vast_record_awaiting_the_sweep(
++        tmp_path, monkeypatch):
++    from deluge.chain import export
++
++    built = []
++    monkeypatch.setenv("KAGGLE_USERNAME", "o")
++    monkeypatch.setattr(export, "KaggleCLI", lambda owner: FakeKaggle({}))
++    monkeypatch.setattr(export, "make_scratch", lambda config: built.append(config))
++    (tmp_path / "chain.json").write_text(json.dumps(state()))
++    (tmp_path / "vast.json").write_text(json.dumps(state(VAST)))
++    (tmp_path / "export.yaml").write_text("hf_repo: r/r\n")
++    mark(tmp_path / "r", "v1-run", "final_eval.json", "export.json")
++    export.main(["--step", "checkpoint", "--state", str(tmp_path / "chain.json"),
++                 "--vast-state", str(tmp_path / "vast.json"),
++                 "--config", str(tmp_path / "export.yaml"), "--root", str(tmp_path / "r")])
++    assert len(built) == 1
+diff --git a/tests/test_vast_scratch.py b/tests/test_vast_scratch.py
+index 92cc706..dd952db 100644
+--- a/tests/test_vast_scratch.py
++++ b/tests/test_vast_scratch.py
+@@ -131,10 +131,21 @@ def test_newest_checkpoint_orders_by_step(api, scratch):
+     api.files["run-a/log.jsonl"] = b""
+     api.files["ab/step-000000900.pt"] = b""
+     assert scratch.newest_checkpoint("run-a") == "step-000000200.pt"
+ 
+ 
+ def test_delete_run_removes_only_that_folder(api, scratch):
+     api.files.update({"a/log.jsonl": b"", "a/step-000000020.pt": b"", "ab/log.jsonl": b""})
+     scratch.delete_run("a")
+     assert sorted(api.files) == ["ab/log.jsonl"]
+     scratch.delete_run("a")     # already empty: no error
++
++
++def test_run_names_lists_the_top_level_folders_once():
++    api = FakeApi()
++    api.files = {"a/step-000000001.pt": b"x", "a/log.jsonl": b"y", "b/session.json": b"z",
++                 "stray.txt": b"w"}
++    calls = []
++    real = api.list_bucket_tree
++    api.list_bucket_tree = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
++    assert Scratch(BUCKET, api).run_names() == {"a", "b"}
++    assert len(calls) == 1
