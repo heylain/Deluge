@@ -2,7 +2,16 @@
 
     h_{t,h} = exp(log_a_{t,h}) * rot(h_{t-1,h}, omega_{t,h}) + bv_{t,h}
 
-Pure PyTorch token-by-token ground truth in fp32.
+One scalar decay per head, and one rotation angle per adjacent channel pair
+(2m, 2m + 1) of that head. bv and h are laid out head-major like
+kernels/head_scan.py: head j owns channels j*P .. (j+1)*P - 1, so pair m of
+head j is channels j*P + 2m and j*P + 2m + 1.
+
+sequential_oscillator_scan is the loop over time that kernels/oscillator_scan.py
+is held to forwards and backwards, and rotate_2d is the one rotation both scans
+(and the DeltaRule scans of §5.3) share. Like kernels/reference/scan.py it is
+deliberately plain: fp32, or float64 when handed float64, so a test can measure
+the fp32 scans against a float64 ground truth.
 """
 
 import torch
@@ -11,7 +20,14 @@ __all__ = ["rotate_2d", "sequential_oscillator_scan"]
 
 
 def rotate_2d(x: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
-    """Apply 2x2 planar rotation R(angle) to adjacent pairs along x's last dim."""
+    """rot(x, angle): a 2x2 rotation of each adjacent pair along x's last dim.
+
+    x: [..., 2M]. angle: [..., M], broadcast against x's pairs
+    [..., M, 2] (a [B, H, 1, M] angle rotates every row of a [B, H, P, 2M]
+    matrix state). Pair m becomes
+    (x_2m cos a_m - x_2m+1 sin a_m, x_2m sin a_m + x_2m+1 cos a_m).
+    Returns x's shape.
+    """
     if x.shape[-1] % 2:
         raise ValueError(f"rotate_2d needs an even trailing dim, got {tuple(x.shape)}")
     pairs = x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2)
@@ -28,14 +44,20 @@ def sequential_oscillator_scan(
     bv: torch.Tensor,
     h0: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Token-by-token 2D damped-oscillator recurrence in fp32."""
+    """The recurrence, one token at a time.
+
+    log_a: [B, T, H], <= 0. omega: [B, T, H, P/2]. bv: [B, T, H*P].
+    h0: [B, H*P]. Returns (h for every t [B, T, H*P], h after the last t
+    [B, H*P]), in fp32 -- or float64 when log_a is float64.
+    """
     _check_oscillator_inputs(log_a, omega, bv, h0)
+    work = torch.float64 if log_a.dtype == torch.float64 else torch.float32
     batch, time, heads = log_a.shape
     per_head = bv.shape[-1] // heads
-    a = torch.exp(log_a.float())
-    om = omega.float()
-    u = bv.float().reshape(batch, time, heads, per_head)
-    h = h0.float().reshape(batch, heads, per_head)
+    a = torch.exp(log_a.to(work))
+    om = omega.to(work)
+    u = bv.to(work).reshape(batch, time, heads, per_head)
+    h = h0.to(work).reshape(batch, heads, per_head)
 
     states = []
     for t in range(time):

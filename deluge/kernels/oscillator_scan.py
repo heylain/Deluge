@@ -1,10 +1,28 @@
 """Head-batched chunked 2D damped-oscillator scan in real fp32 (M2 stage 2 §5.2).
 
-Because 2x2 rotations commute with scalar per-head decay a_t = exp(log_a_t),
-transforming each chunk into its chunk-local co-rotating frame (cumulative
-phase Phi_t resetting to 0 at every chunk boundary) reduces the intra-chunk
-work to one real batched [C, C] @ [C, P] matmul per head, with zero complex
-tensors and zero cumulative phase drift across long sequences.
+    h_{t,h} = exp(log_a_{t,h}) * rot(h_{t-1,h}, omega_{t,h}) + bv_{t,h}
+
+kernels/head_scan.py's SSD-style chunked scan, plus rotations. A 2x2 rotation
+commutes with a scalar head decay, so inside a chunk with chunk-local
+cumulative phase Phi_t = omega_0 + ... + omega_t,
+
+    h_t = exp(L_t) rot(h_start, Phi_t) + rot(sum_{s<=t} exp(L_t - L_s) rot(bv_s, -Phi_s), Phi_t)
+
+and in the co-rotating frame (rot by -Phi) the intra-chunk work is again one
+real [C, C] decay matrix per head applied to all P channels by one batched
+matmul (design R9):
+
+  1. intra-chunk, every chunk at once: pre-rotate x~ = rot(bv, -Phi), take
+     within = rot(decay @ x~, +Phi) with decay[t, s] = exp(L_t - L_s), s <= t
+  2. inter-chunk: a loop over the N chunks carries
+     state = exp(L_end) rot(state, Phi_end) + within_end
+  3. combine: states = within + exp(L_t) rot(h_start, Phi_t)
+
+Phi restarts at 0 in every chunk, so the angles fed to sin/cos stay within
+C * max|omega| and no phase drifts across a 4096-token sequence, with no complex
+tensors and no phase field in MixerState. Same numerics as head_scan.py: fp32
+with autocast off, decay formed as a difference of logs. tests/test_oscillator_scan.py
+holds it to sequential_oscillator_scan forwards and backwards.
 """
 
 import torch
@@ -22,7 +40,15 @@ def head_oscillator_scan(
     h0: torch.Tensor,
     chunk: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunk-parallel 2D damped-oscillator scan in fp32."""
+    """The oscillator recurrence, parallel within chunks.
+
+    log_a: [B, T, H], <= 0. omega: [B, T, H, P/2], one angle per channel pair.
+    bv: [B, T, H*P], head-major. h0: [B, H*P]. Returns (states [B, T, H*P],
+    h after the last t [B, H*P]), both fp32.
+
+    log_a <= 0 is the caller's invariant (log_a = -Delta * softplus(...)) and
+    is not checked here: the check is a GPU sync per layer per step.
+    """
     _check_oscillator_inputs(log_a, omega, bv, h0)
     if chunk < 1:
         raise ValueError(f"chunk must be at least 1, got {chunk}")
@@ -35,6 +61,8 @@ def head_oscillator_scan(
         log_a, omega, bv, h = log_a.float(), omega.float(), bv.float(), h0.float()
         pad = (-time) % chunk
         if pad:
+            # log a = 0, omega = 0 and bv = 0 leave the state where it is, so
+            # padding the ragged final chunk cannot move any real position.
             log_a = F.pad(log_a, (0, 0, 0, pad))
             omega = F.pad(omega, (0, 0, 0, 0, 0, pad))
             bv = F.pad(bv, (0, 0, 0, pad))
@@ -49,9 +77,13 @@ def head_oscillator_scan(
         cumulative = torch.cumsum(la, dim=-1)                                          # [B,H,N,C]
         exponent = cumulative.unsqueeze(-1) - cumulative.unsqueeze(-2)                 # [B,H,N,C,C]
         causal = torch.tril(torch.ones(chunk, chunk, dtype=torch.bool, device=la.device))
+        # -inf before the exp, never a mask after it: above the diagonal the
+        # exponent is positive and overflows.
         decay = torch.exp(exponent.masked_fill(~causal, float("-inf")))
         within = rotate_2d(decay @ x_rot, phi)                                         # [B,H,N,C,P]
 
+        # Slice the chunk ends before the loop: indexing inside allocates a
+        # full-size zero gradient for each select, making the loop's backward O(N·|within|).
         carry = torch.exp(cumulative[..., -1]).unbind(-1)                              # N x [B,H]
         phi_ends = phi[:, :, :, -1].unbind(2)                                          # N x [B,H,M]
         ends = within[:, :, :, -1].unbind(2)                                           # N x [B,H,P]
