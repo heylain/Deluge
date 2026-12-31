@@ -37,7 +37,8 @@ class Block(nn.Module):
                 summary_states: Optional[Sequence[torch.Tensor]] = None) -> torch.Tensor:
         """stats, when given, collects the monitors of a recurrent mixer:
         decay_lambda [batch, heads], the mean lambda over the sequence, and
-        state_rms [batch], the RMS of h at the last position.
+        state_rms [batch], the RMS of h at the last position (over every
+        element, for a matrix state too).
 
         summary_states goes to an attention mixer with summaries on, always as
         the keyword: the attention-mass measure's forward pre-hooks read it
@@ -68,6 +69,8 @@ class Block(nn.Module):
             # decay() again rather than a side channel out of forward(): one
             # [d_model, heads] matmul, and only on the eval path.
             stats["decay_lambda"].append(self.mixer.decay(normed).mean(dim=1))
-            stats["state_rms"].append(state.h.float().pow(2).mean(dim=-1).sqrt())
+            # flatten(1): every element of the state, so a [B, d_inner] vector
+            # state reduces exactly as before and a [B, H, P, d_state] matrix too.
+            stats["state_rms"].append(state.h.float().flatten(1).pow(2).mean(dim=-1).sqrt())
         x = x + y
         return x + self.ffn(self.norm2(x))

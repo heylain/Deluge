@@ -2,14 +2,16 @@
 
 from torch import nn
 
-from ...config import (AttentionMixer, CfCMixer, GatedConvMixer, LRUMixer,
-                       ModelConfig)
+from ...config import (AttentionMixer, CfCDeltaMixer, CfCMixer, CfCV3Mixer,
+                       GatedConvMixer, LRUMixer, ModelConfig)
 from .attention import Attention
 from .cfc import CfC
+from .cfc_delta import CfCDelta
+from .cfc_v3 import CfCV3
 from .gated_conv import GatedConv
 from .lru import LRU
 
-__all__ = ["Attention", "CfC", "GatedConv", "LRU", "make_mixer"]
+__all__ = ["Attention", "CfC", "CfCDelta", "CfCV3", "GatedConv", "LRU", "make_mixer"]
 
 
 def make_mixer(cfg: ModelConfig, slot: str, out_std: float,
@@ -22,6 +24,10 @@ def make_mixer(cfg: ModelConfig, slot: str, out_std: float,
         raise ValueError(f"full applies to attention only, not to {mixer!r}")
     if isinstance(mixer, CfCMixer):
         return CfC(cfg.d_model, mixer, out_std)
+    if isinstance(mixer, CfCV3Mixer):
+        return CfCV3(cfg.d_model, mixer, out_std)
+    if isinstance(mixer, CfCDeltaMixer):
+        return CfCDelta(cfg.d_model, mixer, out_std)
     if isinstance(mixer, LRUMixer):
         return LRU(cfg.d_model, mixer, out_std)
     if isinstance(mixer, GatedConvMixer):

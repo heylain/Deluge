@@ -20,11 +20,13 @@ import torch
 class MixerState:
     """State one mixer block carries between tokens.
 
-    h            recurrent state, [batch, d_inner]. None for a stateless mixer
+    h            recurrent state, [batch, d_inner]; for cfc_delta's matrix state
+                 [batch, H, P, d_state]. None for a stateless mixer
                  (B3's gated conv), which is why chunk summaries fall back to
                  the residual stream in that arm.
-    conv_buf     the last k-1 inputs to the depthwise conv, [batch, k-1, d_inner].
-                 None for a mixer without a conv (B4's LRU).
+    conv_buf     the last k-1 inputs to the depthwise conv, [batch, k-1, d_inner]
+                 ([batch, k-1, d_inner + 2 H d_state] for cfc_delta's fused
+                 [v, q, k] conv). None for a mixer without a conv (B4's LRU).
     gap          tokens skipped since this block last processed one, [batch].
                  Spec 6: the next processed token uses Delta = 1 + gap. Always
                  present, and zero when MoD is off, so the Delta path is one

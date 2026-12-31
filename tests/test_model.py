@@ -15,7 +15,7 @@ from deluge.model.mixers import attention
 
 REPO = Path(__file__).resolve().parents[1]
 ARMS = ["A0_scan_only", "A1_conv_baseline", "A1_lru_baseline", "A0_transformer_baseline",
-        "A2_chunk_summary", "A2_global_layer"]
+        "A2_chunk_summary", "A2_global_layer", "S2_cfc_v3", "S2_cfc_delta"]
 
 TINY = dict(d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=16, chunk=8,
             summary_sources=[], global_layers=[], vocab_size=128, tie_embeddings=True, n_units=1,
@@ -26,6 +26,11 @@ TINY_MIXERS = {
     "lru": {"type": "lru", "d_inner": 48, "n_decay_heads": 4, "a_min": 0.9, "a_max": 0.999},
     "gated_conv": {"type": "gated_conv", "d_inner": 48, "conv_kernel": 3},
     "attention": {"type": "attention"},
+    "cfc_v3": {"type": "cfc_v3", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
+               "delta_aware": True, "a_min": 0.9, "a_max": 0.999, "period_max": 4096.0},
+    "cfc_delta": {"type": "cfc_delta", "d_inner": 48, "n_decay_heads": 4, "d_state": 8,
+                  "conv_kernel": 4, "delta_aware": True, "a_min": 0.9, "a_max": 0.999,
+                  "period_max": 4096.0},
 }
 
 
@@ -291,5 +296,37 @@ def test_a2_trains_a_step_under_fp16_autocast():
         assert torch.isfinite(loss)
         for name, p in model.named_parameters():
             assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        scaler.step(optimizer)
+        scaler.update()
+
+
+def test_cfc_delta_places_s0_in_no_weight_decay_and_reports_4d_state_rms():
+    model = build(tiny("cfc_delta"))
+    names = model.no_weight_decay()
+    assert "blocks.0.mixer.S0" in names
+    assert "blocks.0.mixer.conv_buf0" in names
+    inputs, targets = batch()
+    losses, stats = model(inputs, targets, "none")
+    assert losses.shape == (2, 32)
+    assert stats["decay_lambda"].shape == (2, 3, 4)
+    assert stats["state_rms"].shape == (2, 3) and torch.isfinite(stats["state_rms"]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("kind", ["cfc_v3", "cfc_delta"])
+def test_s2_mixers_train_a_step_under_fp16_autocast(kind):
+    with sdpa_backends_restored():
+        torch.manual_seed(0)
+        model = build(tiny(kind)).cuda()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cuda")
+        inputs, targets = (t.cuda() for t in batch())
+        with torch.autocast("cuda", dtype=torch.float16):
+            loss, _ = model(inputs, targets)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        assert torch.isfinite(loss)
+        for name, p in model.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"{kind}: {name}"
         scaler.step(optimizer)
         scaler.update()

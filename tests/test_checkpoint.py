@@ -167,3 +167,34 @@ def test_a2_checkpoint_round_trips(tmp_path):
         expected, _ = model(tokens[:, :-1], tokens[:, 1:], "none")
         got, _ = fresh(tokens[:, :-1], tokens[:, 1:], "none")
     assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("mixer", [
+    {"type": "cfc_v3", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
+     "delta_aware": True, "a_min": 0.9, "a_max": 0.999, "period_max": 4096.0},
+    {"type": "cfc_delta", "d_inner": 48, "n_decay_heads": 4, "d_state": 8,
+     "conv_kernel": 4, "delta_aware": True, "a_min": 0.9, "a_max": 0.999,
+     "period_max": 4096.0},
+])
+def test_s2_checkpoint_round_trips(tmp_path, mixer):
+    torch = pytest.importorskip("torch")
+    from deluge.config import ModelConfig
+    from deluge.model import build
+
+    cfg = ModelConfig.from_dict({**TINY_A2, "summary_sources": [], "global_layers": [1],
+                                 "mixer": mixer})
+    torch.manual_seed(0)
+    model = build(cfg)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    torch.manual_seed(1)
+    fresh = build(cfg)
+    Checkpointer(tmp_path).save(1, {"model": model}, {})
+    Checkpointer(tmp_path).load_latest({"model": fresh})
+    tokens = torch.randint(0, 128, (2, 33), generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        expected, _ = model(tokens[:, :-1], tokens[:, 1:], "none")
+        got, _ = fresh(tokens[:, :-1], tokens[:, 1:], "none")
+    assert torch.equal(got, expected)
+    assert torch.equal(fresh.blocks[0].mixer.theta, model.blocks[0].mixer.theta)

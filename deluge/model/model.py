@@ -27,8 +27,9 @@ from .mixers import make_mixer
 from .norm import RMSNorm
 
 # Learned state rather than weights (spec 15's baked-in prompt); 2-D or 3-D,
-# so the trainer's ndim rule alone would decay them toward zero.
-NO_DECAY_SUFFIXES = ("conv_buf0", "sink_k", "sink_v")
+# so the trainer's ndim rule alone would decay them toward zero. S0 is
+# cfc_delta's initial matrix state [H, P, d_state] (M2 stage 2 design 5.5).
+NO_DECAY_SUFFIXES = ("conv_buf0", "sink_k", "sink_v", "S0")
 
 
 def plan_summaries(cfg: ModelConfig) -> Dict[int, Tuple[int, ...]]:
