@@ -138,7 +138,7 @@ deluge/
 │       ├── m1.py               # the pre-registered A0/A1 rules (M1 design 7.3, 8.3)
 │       ├── m2.py               # the pre-registered A2 rule (M2 stage 1 design 7)
 │       ├── m2_s2.py            # the pre-registered S2 rule (M2 stage 2 design 7)
-│       ├── probes.py           # passkey, context curve, attention mass (M2 stage 1 design 8)
+│       ├── probes.py           # M2 design 8 probes: passkey, context, attention mass; S2 overwrite, clamp, gates
 │       ├── perplexity.py
 │       ├── tasks/              # lm-eval-harness adapters
 │       ├── niah.py             # needle placement inside vs outside window, multi-needle

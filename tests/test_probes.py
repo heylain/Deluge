@@ -16,8 +16,9 @@ import torch
 import torch.nn as nn
 
 from deluge.config import ModelConfig
-from deluge.eval.probes import (answer_logprob, attention_mass, context_losses,
-                                passkey_gain, passkey_trial)
+from deluge.eval.probes import (answer_logprob, attention_mass, clamped_attention_windows,
+                                context_losses, gate_telemetry, overwrite_gains,
+                                overwrite_trial, passkey_gain, passkey_trial)
 from deluge.model import build
 
 TINY = dict(d_model=64, n_heads=4, n_kv_heads=2, head_dim=16, window=16, chunk=8,
@@ -227,3 +228,135 @@ def test_attention_mass_counts_the_keys_under_uniform_attention(make):
     for layer, mass in zip(layers, got):
         expected = uniform_mass(queries, 48, cfg, full=layer.window is None)
         assert mass == pytest.approx(expected, abs=1e-6)
+
+
+# ---- M2 stage 2 (design 8) ---------------------------------------------------- #
+
+class LastWriteCopier(nn.Module):
+    """Copies only the MOST RECENT 5-digit block (preceded by marker token 99),
+    erasing any older 5-digit block after marker 99 -- mimicking targeted erasure."""
+
+    def forward(self, inputs, targets, reduction):
+        assert reduction == "none"
+        b, t = inputs.shape
+        out = torch.full(targets.shape, math.log(10))
+        for row in range(b):
+            seq = inputs[row].tolist()
+            markers = [idx for idx, tok in enumerate(seq[:-6]) if tok == 99]
+            if markers:
+                last = markers[-1]
+                active = set(seq[last + 1:last + 6])
+                for pos in range(t - 5, t):
+                    if int(targets[row, pos]) in active:
+                        out[row, pos] = 0.0
+        return out, {}
+
+
+def test_overwrite_trial_layout_and_overlap_guard():
+    stale, updated = [10, 11, 12, 13, 14], [15, 16, 17, 18, 19]
+    p1, s1 = [20, 99], [22]
+    p2, s2 = [23, 24, 99], [25]
+    q = [30, 31, 99]
+    inp, tgt, ans = overwrite_trial(haystack(128), stale, updated, p1, s1, p2, s2, q,
+                                    d_first=50, d_update=20, with_keys=True,
+                                    answer_ids=updated, length=80)
+    assert inp.shape == (80,) and tgt[ans].tolist() == updated
+    assert inp[ans[0] + 1 - 50:ans[0] + 1 - 45].tolist() == stale
+    assert inp[ans[0] + 1 - 20:ans[0] + 1 - 15].tolist() == updated
+    # Overlapping blocks (d_first too close to d_update) raise ValueError.
+    with pytest.raises(ValueError, match="overlap|fit"):
+        overwrite_trial(haystack(128), stale, updated, p1, s1, p2, s2, q,
+                        d_first=24, d_update=20, with_keys=True,
+                        answer_ids=updated, length=80)
+
+
+def test_overwrite_gains_distinguish_superposition_erasure_and_amnesia():
+    rng = np.random.default_rng(0)
+    hay = rng.integers(100, 1000, size=(4, 4097))
+    # Disjoint 5-digit keys per trial so Copier vs LastWriteCopier separate cleanly.
+    stale = np.array([[0, 1, 2, 3, 4]] * 4)
+    updated = np.array([[5, 6, 7, 8, 9]] * 4)
+    p1, s1 = [50, 99], [52]
+    p2, s2 = [53, 99], [54]
+    q = [60, 61]
+
+    # Blind -> amnesia (0, 0, 0)
+    assert overwrite_gains(Blind(), hay, stale, updated, p1, s1, p2, s2, q,
+                           384, 128, 2, torch.device("cpu")) == (0.0, 0.0, 0.0)
+    # Copier -> linear superposition (+ln 10, +ln 10, 0)
+    g_u, g_s, diff = overwrite_gains(Copier(), hay, stale, updated, p1, s1, p2, s2, q,
+                                     384, 128, 2, torch.device("cpu"))
+    assert g_u == pytest.approx(math.log(10)) and g_s == pytest.approx(math.log(10))
+    assert diff == pytest.approx(0.0, abs=1e-6)
+    # LastWriteCopier -> targeted erasure (+ln 10, 0, +ln 10)
+    g_u2, g_s2, diff2 = overwrite_gains(LastWriteCopier(), hay, stale, updated, p1, s1, p2, s2, q,
+                                        384, 128, 2, torch.device("cpu"))
+    assert g_u2 == pytest.approx(math.log(10)) and g_s2 == pytest.approx(0.0, abs=1e-6)
+    assert diff2 == pytest.approx(math.log(10))
+
+
+def test_clamped_attention_windows_restores_global_layers_and_gate_telemetry_reads_v3():
+    g_model = build(tiny_g()).eval()
+    assert g_model.blocks[7].mixer.window is None
+    with clamped_attention_windows(g_model, 16):
+        assert all(g_model.blocks[i].mixer.window == 16 for i in (3, 7))
+    assert g_model.blocks[7].mixer.window is None and g_model.blocks[3].mixer.window == 16
+
+    v3_cfg = ModelConfig.from_dict({
+        **TINY, "global_layers": [1],
+        "mixer": {"type": "cfc_delta", "d_inner": 48, "n_decay_heads": 4, "d_state": 8,
+                  "conv_kernel": 4, "delta_aware": True, "a_min": 0.9, "a_max": 0.999,
+                  "period_max": 4096.0},
+    })
+    v3_model = build(v3_cfg).eval()
+    inputs = torch.randint(0, 128, (2, 24), generator=torch.Generator().manual_seed(0))
+    g_tel = gate_telemetry(g_model, inputs)
+    m_tel = gate_telemetry(v3_model, inputs)
+    assert len(g_tel) == len(m_tel) == 6
+    assert g_tel[0]["beta_mean"] is None and g_tel[0]["a_mean"] > 0.9
+    assert 0.0 < m_tel[0]["beta_mean"] < 1.0 and m_tel[0]["gamma_abs_mean"] == 0.0
+
+
+def test_without_keys_the_overwrite_control_is_haystack_then_query():
+    stale, updated = [10, 11, 12, 13, 14], [15, 16, 17, 18, 19]
+    q = [30, 31, 99]
+    inp, tgt, ans = overwrite_trial(haystack(128), stale, updated, [20, 99], [22],
+                                    [23, 24, 99], [25], q, d_first=50, d_update=20,
+                                    with_keys=False, answer_ids=stale, length=80)
+    query_start = ans[0] + 1 - len(q)
+    assert inp[:query_start].tolist() == haystack(128)[:query_start].tolist()
+    assert inp[query_start:ans[0] + 1].tolist() == q and tgt[ans].tolist() == stale
+    # The control exists only where its keyed trial fits.
+    with pytest.raises(ValueError, match="overlap|fit"):
+        overwrite_trial(haystack(128), stale, updated, [20, 99], [22], [23, 24, 99], [25],
+                        q, d_first=24, d_update=20, with_keys=False,
+                        answer_ids=stale, length=80)
+    with pytest.raises(ValueError, match="exceed"):
+        overwrite_trial(haystack(128), stale, updated, [20, 99], [22], [23, 24, 99], [25],
+                        q, d_first=20, d_update=20, with_keys=True,
+                        answer_ids=stale, length=80)
+
+
+def test_gate_telemetry_in_batches_equals_one_pass():
+    # p95 and correlations do not average over batches: batched telemetry must
+    # pool every token first, and come out as one pass over all of them does.
+    cfg = ModelConfig.from_dict({
+        **TINY, "global_layers": [1],
+        "mixer": {"type": "cfc_v3", "d_inner": 48, "n_decay_heads": 4, "conv_kernel": 4,
+                  "delta_aware": True, "a_min": 0.9, "a_max": 0.999, "period_max": 4096.0},
+    })
+    torch.manual_seed(0)
+    model = build(cfg).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    inputs = torch.randint(0, 128, (5, 24), generator=torch.Generator().manual_seed(1))
+    whole = gate_telemetry(model, inputs)
+    batched = gate_telemetry(model, inputs, batch=2)
+    assert len(whole) == len(batched) == 6
+    for w, b in zip(whole, batched):
+        assert w.keys() == b.keys()
+        for key in w:
+            assert b[key] == pytest.approx(w[key], rel=1e-5, abs=1e-6), key
+    # Perturbed gates move per token: a nonzero velocity and within-head correlation.
+    assert whole[0]["gamma_abs_mean"] > 0 and -1 <= whole[0]["corr_beta_a_head"] <= 1
