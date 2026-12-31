@@ -50,3 +50,11 @@
 - Task 2: minor (deferred, plan-mandated): the "strictly decreasing" test comment has no `ratios < 1` assertion; the `write_bias` test partly reuses the implementation's expression.
 - Task 2: minor (deferred): the `init.py` / `norm.py` module docstrings do not list `b_beta`, `theta_m`, `HeadRMSNorm`.
 - Task 2: complete (commits 0c1d8ec..a08aa46, review clean)
+- Cloud session (2026-12-30/31, Claude Opus 5.5 xhigh, branch `claude/project-thread-51dwy3` from `m2-s2` at `b14957b`): re-checked Tasks 1-2. Task 1 clean (params re-derived by hand). Task 2: the three deferred minors above fixed in `55742f5`.
+- Task 3: reviewed and finished (`d4c0334`): docstrings, float64-preserving reference, head-shape and float64 ground-truth tests. See `task-3-report.md`.
+- Task 4: complete (`9d45dca`). Deviation: stress-test `log_a` grad tolerance 5e-4 (WY cancellation on collinear keys). See `task-4-report.md`.
+- Task 5: complete (`57c9b80`). A0 CPU digest identical to `master`; CUDA fp16 tests open for the owner. See `task-5-report.md`.
+- Task 6: complete (`8f466e6`). See `task-6-report.md`.
+- Task 7: complete (`6772f1e`). gate_telemetry pools exact stats and adds per-head corr; overwrite keys differ in every digit. See `task-7-report.md`.
+- Task 8 steps 1-2: CPU checks green apart from two container-only failures; whole-branch review found nothing Critical/Important. See `task-8-report.md`.
+- Open for the owner: `.venv-cuda` suite, A0 identity (CPU and CUDA) against the stored fixtures, fp16 GradScaler tests; then Task 8 step 3 (merge) with this handoff material dropped.

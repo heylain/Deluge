@@ -12,3 +12,15 @@
 - `.superpowers/` and `runs/` are force-added only for this handoff. Drop that commit before
   merging `m2-s2` into `master`.
 - Not pushed: venvs, `data/` (regenerable), the vast spike dump (account data).
+
+## Cloud session result (2026-12-31)
+
+- Branch `claude/project-thread-51dwy3` = `m2-s2` (`b14957b`) + Tasks 2-3 review
+  fixes, Tasks 4-7, and a second handoff commit with these reports. Tasks 1-7 and
+  Task 8 steps 1-2 are done; reports `task-3-report.md` .. `task-8-report.md`.
+- To take it: `git checkout m2-s2 && git merge --ff-only origin/claude/project-thread-51dwy3`.
+- Before merging into `master`, drop both handoff commits (`b14957b` and the
+  "handoff: cloud session reports" one); no code commit touches `.superpowers/`
+  or `runs/`.
+- Run on the owner's machine: `.venv-cuda/bin/python -m pytest -q` and
+  `.venv/bin/python -m pytest -q` (incl. `tests/test_a0_identity.py`).
