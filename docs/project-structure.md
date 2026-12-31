@@ -61,6 +61,8 @@ deluge/
 │   │   ├── mixers/
 │   │   │   ├── base.py         # Mixer interface: forward(x, state, delta) -> (y, state)
 │   │   │   ├── cfc.py          # CfC-mix (the layer under test)
+│   │   │   ├── cfc_v3.py       # v0.3 vector CfC: decoupled write gate, 2D oscillators (M2 stage 2)
+│   │   │   ├── cfc_delta.py    # v0.3 matrix CfC: continuous-time DeltaRule state (M2 stage 2)
 │   │   │   ├── gated_conv.py   # LFM2-style baseline, same interface
 │   │   │   ├── lru.py          # plain LRU baseline, same interface
 │   │   │   └── attention.py    # SWA + chunk summaries; global flag for diagnostics
@@ -69,17 +71,22 @@ deluge/
 │   │   │   └── moe.py          # experts, router, bias-balancing, dropless dispatch
 │   │   ├── mod.py              # Mixture-of-Depths: train router, causal predictor, gap counter
 │   │   ├── mtp.py              # MTP head
-│   │   ├── norm.py             # RMSNorm
+│   │   ├── norm.py             # RMSNorm; HeadRMSNorm, the v0.3 per-head readout norm
 │   │   ├── rope.py
 │   │   ├── state.py            # SequenceState dataclass: per-layer h, conv_buf, kv ring,
 │   │   │                       #   summaries, mod gaps; snapshot()/restore(); tensor-only, pickle-safe
-│   │   └── init.py             # decay init (log-uniform a∈[0.9,0.999]), gate init, conv identity
+│   │   └── init.py             # decay init (log-uniform a∈[0.9,0.999]), gate init, conv identity,
+│   │                           #   v0.3 write bias and oscillator frequencies
 │   │
 │   ├── kernels/
 │   │   ├── head_scan.py        # M1's training scan: per-head chunked, plain torch
+│   │   ├── oscillator_scan.py  # cfc_v3's training scan: chunked, co-rotating frame, plain torch
+│   │   ├── delta_scan.py       # cfc_delta's training scan: chunked decayed WY, plain torch
 │   │   ├── registry.py         # M3: get("scan") -> reference or triton, chosen by env/config
 │   │   ├── reference/
 │   │   │   ├── scan.py         # sequential + chunked scan in plain torch
+│   │   │   ├── oscillator_scan.py  # rotate_2d + sequential oscillator scan (cfc_v3's twin)
+│   │   │   ├── delta_scan.py   # sequential DeltaRule scan (cfc_delta's twin)
 │   │   │   ├── cfc_step.py     # single-token step
 │   │   │   ├── summary_mask.py # brute-force mask builder — the oracle
 │   │   │   └── grouped_mm.py   # for-loop-over-experts MoE
@@ -130,6 +137,7 @@ deluge/
 │   └── eval/
 │       ├── m1.py               # the pre-registered A0/A1 rules (M1 design 7.3, 8.3)
 │       ├── m2.py               # the pre-registered A2 rule (M2 stage 1 design 7)
+│       ├── m2_s2.py            # the pre-registered S2 rule (M2 stage 2 design 7)
 │       ├── probes.py           # passkey, context curve, attention mass (M2 stage 1 design 8)
 │       ├── perplexity.py
 │       ├── tasks/              # lm-eval-harness adapters
@@ -141,8 +149,9 @@ deluge/
 │   ├── prepare_data.py         # corpus -> uint16 .bin + provenance .json (measure, long, stream)
 │   ├── kaggle_prep.py          # renders the Kaggle CPU kernel that runs prepare_data.py long
 │   ├── m1_verdict.py           # writes the M1 verdict tables into docs/results/m1.md
-│   ├── m2_verdict.py           # writes the A2 verdict table into docs/results/m2.md
+│   ├── m2_verdict.py           # writes the A2 and S2 verdict tables into docs/results/m2.md
 │   ├── m2_a2_analysis.py       # A2's reported measures on the exported checkpoints (design 8)
+│   ├── m2_s2_analysis.py       # S2's reported measures on the exported checkpoints (stage 2 design 8)
 │   ├── export.py
 │   ├── bench.py
 │   ├── run_ladder.sh           # runs A0..A5 in order on the dev config
